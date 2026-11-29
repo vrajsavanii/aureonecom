@@ -1,7 +1,9 @@
 @echo off
 setlocal
 title Content Studio - Pixii automation
-set "PROJECT=C:\Users\vrajs\Desktop\Personal\Tech\ECOM FREEBUFF"
+set "PROJECT=%~dp0"
+rem Strip trailing backslash (batch quirk)
+if "%PROJECT:~-1%"=="\" set "PROJECT=%PROJECT:~0,-1%"
 set "PORT=4173"
 set "URL=http://127.0.0.1:%PORT%/"
 
