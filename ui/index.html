@@ -1,0 +1,1085 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Content Studio</title>
+    <style>
+      :root {
+        --bg: #08080a;
+        --surface: #101014;
+        --surface-2: #16161c;
+        --line: #24242c;
+        --line-soft: #1b1b22;
+        --text: #f3f3f6;
+        --muted: #84848f;
+        --accent: #7c5cff;
+        --accent-soft: rgba(124, 92, 255, 0.14);
+        --ok: #38d9a0;
+        --warn: #f4b740;
+        --err: #ff5f6d;
+        --r: 12px;
+      }
+
+      * { box-sizing: border-box; }
+      [hidden] { display: none !important; }
+
+      html, body { height: 100%; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      /* ------------------------------------------------------------ top bar */
+      .bar {
+        height: 58px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 20px;
+        border-bottom: 1px solid var(--line-soft);
+        position: sticky;
+        top: 0;
+        background: rgba(8, 8, 10, 0.86);
+        backdrop-filter: blur(14px);
+        z-index: 10;
+      }
+      .brand { display: flex; align-items: center; gap: 10px; font-weight: 550; letter-spacing: 0.1px; }
+      .logo {
+        width: 9px; height: 9px; border-radius: 3px;
+        background: linear-gradient(150deg, var(--accent), #b39bff);
+        box-shadow: 0 0 14px rgba(124, 92, 255, 0.6);
+      }
+      .bar-right { display: flex; align-items: center; gap: 12px; }
+      .status { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--muted); }
+      .status i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+      .status.ok i { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+      .status.busy i { background: var(--accent); animation: blink 1.2s infinite; }
+      .status.warn i { background: var(--warn); }
+      .status-btn {
+        background: transparent; border: 1px solid transparent; padding: 5px 10px;
+        border-radius: 999px; font: inherit; cursor: default; transition: 0.15s;
+      }
+      .status-btn.clickable { cursor: pointer; border-color: var(--line); background: var(--surface); }
+      .status-btn.clickable:hover { border-color: var(--accent); color: var(--text); }
+      .bgrun {
+        margin-top: 20px; padding: 14px 16px; border: 1px solid rgba(124, 92, 255, 0.38);
+        background: rgba(124, 92, 255, 0.08); border-radius: 14px; display: grid; gap: 9px;
+      }
+      .bgrun-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+      .bgrun-title { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 14px; }
+      .bgrun-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
+      .bgjobs { display: grid; gap: 8px; margin-top: 4px; }
+      .bgjob {
+        display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+        padding: 9px 11px; border-radius: 10px; border: 1px solid var(--line);
+        background: rgba(16, 16, 20, 0.72); font-size: 12.5px;
+      }
+      .bgjob.done { border-color: rgba(56, 217, 160, 0.35); }
+      .bgjob.err { border-color: rgba(255, 95, 109, 0.35); }
+      .bgjob-asin { font-family: ui-monospace, monospace; font-weight: 650; letter-spacing: 0.3px; }
+      .batch-box {
+        margin-top: 12px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px;
+        background: var(--surface);
+      }
+      .batch-box summary { cursor: pointer; font-size: 13px; color: var(--muted); user-select: none; }
+      .batch-area {
+        margin-top: 10px; width: 100%; min-height: 78px; resize: vertical; font: inherit; font-size: 13px;
+        padding: 10px 12px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--line); color: var(--text);
+      }
+      .batch-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+      .batch-row select {
+        padding: 7px 10px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--line);
+        color: var(--text); font: inherit; font-size: 12.5px;
+      }
+      .pjobs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+      .pjob-tab {
+        padding: 5px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line);
+        background: var(--surface); color: var(--muted); cursor: pointer; font: inherit;
+      }
+      .pjob-tab.on { border-color: var(--accent); color: var(--text); background: var(--accent-soft); }
+      .bar-btn { padding: 6px 12px; font-size: 13px; color: var(--muted); }
+      .bar-btn:hover { color: var(--text); }
+      @keyframes blink { 50% { opacity: 0.2; } }
+
+      .icon {
+        background: transparent; border: 1px solid transparent; color: var(--muted);
+        width: 34px; height: 34px; border-radius: 9px; cursor: pointer; font-size: 15px;
+        display: grid; place-items: center; transition: 0.15s;
+      }
+      .icon:hover { color: var(--text); background: var(--surface-2); border-color: var(--line); }
+
+      /* ------------------------------------------------------------ views */
+      main { display: grid; }
+      .view { width: 100%; max-width: 560px; margin: 0 auto; padding: 56px 20px 80px; }
+      .view.wide { max-width: 1080px; }
+
+      h1 { font-size: 25px; line-height: 1.25; font-weight: 600; letter-spacing: -0.3px; margin: 0 0 8px; }
+      h2 { font-size: 19px; font-weight: 600; margin: 0; letter-spacing: -0.2px; }
+      h3 { font-size: 15px; font-weight: 600; margin: 0; }
+      h4 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); margin: 0 0 8px; }
+      p { margin: 0; }
+
+      .sub { color: var(--muted); font-size: 14px; margin-bottom: 26px; }
+
+      /* ------------------------------------------------------------ start */
+      .gen { display: flex; gap: 10px; }
+      input[type="text"], input[type="password"] {
+        width: 100%;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        color: var(--text);
+        border-radius: var(--r);
+        padding: 14px 16px;
+        font: inherit;
+        transition: 0.15s;
+      }
+      input[type="text"]::placeholder, input[type="password"]::placeholder { color: #5c5c68; }
+      input[type="text"]:focus, input[type="password"]:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+      .btn {
+        font: inherit; cursor: pointer;
+        background: var(--surface-2);
+        border: 1px solid var(--line);
+        color: var(--text);
+        border-radius: 10px;
+        padding: 10px 16px;
+        transition: 0.15s;
+        white-space: nowrap;
+      }
+      .btn:hover:not(:disabled) { border-color: #35353f; background: #1d1d25; }
+      .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+      .btn.primary {
+        background: var(--accent);
+        border-color: transparent;
+        color: #fff;
+        font-weight: 550;
+        padding: 10px 22px;
+      }
+      .btn.primary:hover:not(:disabled) { background: #8a6dff; }
+      .btn.ghost { background: transparent; }
+      .btn.link { background: none; border: none; color: var(--accent); padding: 0; font-size: 13.5px; }
+      .btn.link:hover { text-decoration: underline; }
+
+      .foot { margin-top: 18px; font-size: 13px; color: var(--muted); display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+      .err-line { margin-top: 16px; color: var(--err); font-size: 13.5px; border: 1px solid rgba(255, 95, 109, 0.3); background: rgba(255, 95, 109, 0.07); border-radius: 10px; padding: 10px 13px; }
+
+      /* ------------------------------------------------------------ progress */
+      .pcard {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        padding: 22px 22px 18px;
+        margin-top: 12px;
+      }
+      .phead { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
+      .eyebrow { font-size: 11.5px; text-transform: uppercase; letter-spacing: 1px; color: var(--accent); margin-bottom: 4px; }
+      .elapsed { font-variant-numeric: tabular-nums; font-size: 13px; color: var(--muted); padding-top: 16px; }
+
+      .steps { list-style: none; margin: 0 0 18px; padding: 0; display: grid; gap: 2px; }
+      .step { display: flex; align-items: center; gap: 12px; padding: 9px 0; font-size: 14.5px; color: #6c6c78; }
+      .step .mark {
+        width: 18px; height: 18px; border-radius: 50%; flex: none;
+        border: 1.5px solid #2f2f39; display: grid; place-items: center; font-size: 10px;
+      }
+      .step.active { color: var(--text); }
+      .step.active .mark { border-color: var(--accent); }
+      .step.active .mark::after {
+        content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: blink 1.2s infinite;
+      }
+      .step.done { color: #b9b9c4; }
+      .step.done .mark { border-color: transparent; background: rgba(56, 217, 160, 0.16); color: var(--ok); }
+      .step.done .mark::after { content: "✓"; }
+      .step.skipped { color: #5d5d68; }
+      .step.skipped .mark { border-color: #2a2a33; }
+      .step.skipped .mark::after { content: "–"; color: #5d5d68; }
+
+      .note { display: flex; align-items: center; gap: 9px; font-size: 13.5px; color: var(--muted); border-top: 1px solid var(--line-soft); padding-top: 14px; }
+      .spinner { width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid #2f2f39; border-top-color: var(--accent); animation: spin 0.9s linear infinite; flex: none; }
+      @keyframes spin { to { transform: rotate(360deg); } }
+      .note.err { color: var(--err); }
+      .note.err .spinner { border-color: rgba(255, 95, 109, 0.3); border-top-color: var(--err); }
+
+      .logbox { margin-top: 18px; }
+      .logbox > summary { cursor: pointer; color: var(--muted); font-size: 12.5px; list-style: none; user-select: none; }
+      .logbox > summary::-webkit-details-marker { display: none; }
+      .logbox > summary::before { content: "▸ "; }
+      .logbox[open] > summary::before { content: "▾ "; }
+      pre#log {
+        margin: 10px 0 0;
+        max-height: 220px;
+        overflow: auto;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+        line-height: 1.6;
+        white-space: pre-wrap;
+        word-break: break-word;
+        color: #7d7d89;
+        border-left: 1px solid var(--line);
+        padding-left: 12px;
+      }
+      .l-warn { color: var(--warn); }
+      .l-error { color: var(--err); }
+
+      /* ------------------------------------------------------------ shared header */
+      .rhead { display: flex; align-items: center; gap: 14px; padding: 6px 0 18px; border-bottom: 1px solid var(--line-soft); }
+      .rtitle { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+      .rtitle h2 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .muted { color: var(--muted); font-size: 13px; }
+      .rhead select {
+        margin-left: auto; background: transparent; color: var(--muted); border: 1px solid var(--line);
+        border-radius: 8px; padding: 6px 9px; font: inherit; font-size: 12.5px; max-width: 230px;
+      }
+
+      /* ------------------------------------------------------------ type chooser */
+      .types { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px; padding-top: 20px; }
+      .tcard {
+        text-align: left; padding: 0; overflow: hidden; cursor: pointer;
+        background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+        transition: 0.15s; font: inherit; color: var(--text);
+      }
+      .tcard:hover:not(:disabled) { border-color: #3b3b47; transform: translateY(-1px); }
+      .tcard:disabled { opacity: 0.45; cursor: not-allowed; }
+      .tcover { display: flex; gap: 6px; padding: 12px; background: #0b0b0f; height: 172px; overflow: hidden; }
+      .tcover > * { flex: 1; min-width: 0; border-radius: 8px; overflow: hidden; background: #000; }
+      .tcover img, .tcover video { width: 100%; height: 100%; object-fit: cover; display: block; }
+      .tcover .wide { flex: 1.6; }
+      .tcover .tnone { display: grid; place-items: center; color: #55555f; font-size: 12.5px; background: #0e0e12; }
+      .tbody { display: flex; align-items: baseline; justify-content: space-between; padding: 12px 14px; border-top: 1px solid var(--line-soft); }
+      .tname { font-weight: 550; font-size: 15px; }
+      .tcount { color: var(--muted); font-size: 13px; }
+
+      /* ------------------------------------------------------------ history */
+      .asins { display: grid; grid-template-columns: repeat(auto-fill, minmax(248px, 1fr)); gap: 14px; padding-top: 20px; }
+      .acard {
+        text-align: left; padding: 0; overflow: hidden; cursor: pointer; font: inherit; color: var(--text);
+        background: var(--surface); border: 1px solid var(--line); border-radius: 14px; transition: 0.15s;
+      }
+      .acard:hover { border-color: #3b3b47; transform: translateY(-1px); }
+      .acover { display: flex; gap: 6px; padding: 10px; background: #0b0b0f; height: 142px; overflow: hidden; }
+      .acover > * { flex: 1; min-width: 0; border-radius: 8px; overflow: hidden; background: #000; }
+      .acover img, .acover video { width: 100%; height: 100%; object-fit: cover; display: block; }
+      .abody { padding: 12px 14px 14px; display: grid; gap: 3px; border-top: 1px solid var(--line-soft); }
+      .aitem { font-weight: 600; font-size: 14.5px; letter-spacing: 0.3px; }
+      .ameta { color: var(--muted); font-size: 12.5px; }
+
+      /* ------------------------------------------------------------ selection strip */
+      .strip {
+        display: flex; gap: 10px; overflow-x: auto; padding: 14px 10px; min-height: 112px;
+        border: 1px dashed var(--line); border-radius: 12px; background: rgba(16, 16, 20, 0.55);
+        margin-bottom: 16px; transition: 0.15s;
+      }
+      .strip.drop-active { border-color: var(--accent); background: var(--accent-soft); }
+      .strip-empty { color: #71717f; font-size: 13.5px; align-self: center; margin: 0 auto; }
+      .scard {
+        position: relative; width: 90px; height: 104px; flex: none;
+        border-radius: 9px; overflow: hidden; background: var(--surface-2);
+        border: 1px solid var(--line); cursor: grab; transition: 0.15s;
+      }
+      .scard.dragging { opacity: 0.35; }
+      .scard.over { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); transform: scale(1.03); }
+      .scard img, .scard video { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
+      .scard video { object-fit: contain; background: #000; }
+      .scard .num {
+        position: absolute; left: 5px; top: 5px; min-width: 18px; height: 18px; border-radius: 6px;
+        background: var(--accent); color: #fff; font-size: 11px; font-weight: 600;
+        display: grid; place-items: center; padding: 0 4px; pointer-events: none;
+      }
+      .scard .rm {
+        position: absolute; right: 4px; top: 4px; width: 18px; height: 18px; border-radius: 6px;
+        background: rgba(0, 0, 0, 0.72); color: #cfcfd8; border: none; font-size: 10px; cursor: pointer;
+        display: grid; place-items: center; opacity: 0; transition: 0.15s;
+      }
+      .scard .mv {
+        position: absolute; bottom: 4px; width: 20px; height: 18px; border-radius: 5px;
+        background: rgba(0, 0, 0, 0.72); color: #e2e2eb; border: none; font-size: 10px; cursor: pointer;
+        display: grid; place-items: center; opacity: 0; transition: 0.15s;
+      }
+      .scard .mv.left { left: 4px; }
+      .scard .mv.right { right: 4px; }
+      .scard:hover .rm, .scard:hover .mv { opacity: 1; }
+
+      /* ------------------------------------------------------------ media grid */
+      .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 12px; }
+      .grid.reels { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+      .tile {
+        position: relative; padding: 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+        background: var(--surface); cursor: pointer; aspect-ratio: 4 / 5; transition: 0.15s;
+      }
+      .grid.reels .tile { aspect-ratio: 9 / 16; }
+      .tile:hover { border-color: #34343f; }
+      .tile img, .tile video { width: 100%; height: 100%; object-fit: contain; background: #0d0d12; display: block; }
+      .tile.video img, .tile.video video { object-fit: contain; background: #000; }
+      .tile .check {
+        position: absolute; right: 7px; top: 7px; width: 21px; height: 21px; border-radius: 50%;
+        border: 1.5px solid rgba(255, 255, 255, 0.42); background: rgba(0, 0, 0, 0.42);
+        display: grid; place-items: center; font-size: 11px; color: transparent; transition: 0.15s;
+      }
+      .tile.on { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+      .tile.on .check { background: var(--accent); border-color: transparent; color: #fff; }
+      .tile .order {
+        position: absolute; left: 7px; top: 7px; min-width: 20px; height: 20px; padding: 0 5px;
+        border-radius: 6px; background: var(--accent); color: #fff; font-size: 11px; font-weight: 600;
+        display: grid; place-items: center;
+      }
+      .tile .peek {
+        position: absolute; left: 7px; bottom: 7px; width: 24px; height: 24px; border-radius: 7px;
+        background: rgba(0, 0, 0, 0.6); border: 1px solid rgba(255, 255, 255, 0.12); color: #e6e6ee;
+        font-size: 10px; display: grid; place-items: center; cursor: pointer; opacity: 0; transition: 0.15s;
+      }
+      .tile:hover .peek { opacity: 1; }
+
+      .lightbox {
+        position: fixed; inset: 0; z-index: 60; background: rgba(4, 4, 6, 0.94);
+        display: grid; place-items: center; padding: 34px; cursor: zoom-out;
+      }
+      .lightbox img, .lightbox video {
+        max-width: calc(100vw - 68px);
+        max-height: calc(100vh - 68px);
+        border-radius: 10px;
+      }
+
+      /* ------------------------------------------------------------ shell */
+      .app { display: grid; grid-template-columns: 244px minmax(0, 1fr); align-items: start; }
+      .rail {
+        position: sticky; top: 58px; height: calc(100vh - 58px);
+        border-right: 1px solid var(--line-soft);
+        padding: 16px 12px; display: flex; flex-direction: column; gap: 3px;
+      }
+      .rbtn {
+        display: flex; align-items: center; gap: 10px; width: 100%;
+        padding: 9px 11px; border-radius: 9px; border: 1px solid transparent;
+        background: none; color: var(--muted); font: inherit; font-size: 13.5px;
+        cursor: pointer; text-align: left; transition: 0.15s; white-space: nowrap;
+      }
+      .rbtn:hover { background: var(--surface-2); color: var(--text); }
+      .rbtn.on { background: var(--accent-soft); color: var(--text); border-color: rgba(124, 92, 255, 0.28); }
+      .rail .spacer { flex: 1; }
+      .igcard { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); padding: 11px; display: grid; gap: 8px; }
+      .igrow { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 550; min-width: 0; }
+      .igrow span:last-child { overflow: hidden; text-overflow: ellipsis; }
+      .igdot { width: 7px; height: 7px; border-radius: 50%; background: #55555f; flex: none; }
+      .igdot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(56, 217, 160, 0.6); }
+      .igerr { font-size: 11.5px; line-height: 1.45; color: var(--warn); }
+      .igform { display: grid; gap: 6px; }
+      .igform input { padding: 8px 9px; font-size: 12.5px; }
+      .btn.small { padding: 7px 11px; font-size: 12.5px; }
+
+      /* ------------------------------------------------------------ posts */
+      .posts { display: grid; grid-template-columns: 264px minmax(0, 1fr); gap: 20px; padding-top: 20px; align-items: start; }
+      .plist { display: flex; flex-direction: column; gap: 7px; max-height: 62vh; overflow-y: auto; padding-right: 4px; }
+      .pitem {
+        display: flex; align-items: center; gap: 10px; padding: 7px; width: 100%;
+        border: 1px solid var(--line); border-radius: 10px; background: var(--surface);
+        color: var(--text); font: inherit; cursor: pointer; text-align: left; transition: 0.15s;
+      }
+      .pitem:hover { border-color: #35353f; }
+      .pitem.on { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+      .pthumb { width: 36px; height: 46px; flex: none; border-radius: 6px; overflow: hidden; background: #000; }
+      .pthumb img, .pthumb video { width: 100%; height: 100%; object-fit: cover; display: block; }
+      .pmeta { display: grid; gap: 1px; min-width: 0; }
+      .pname { font-size: 12.5px; font-weight: 600; letter-spacing: 0.2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .pcount { font-size: 11.5px; color: var(--muted); }
+      .pgroup {
+        display: grid; gap: 6px; padding: 8px;
+        border: 1px solid var(--line-soft); border-radius: 12px; background: rgba(18, 18, 24, 0.55);
+      }
+      .pgroup-head {
+        display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 1px 3px 3px;
+      }
+      .pgroup-asin { font-size: 12px; font-weight: 650; letter-spacing: 0.4px; font-family: ui-monospace, monospace; }
+      .pgroup-count { font-size: 11px; color: var(--muted); }
+      .composer-gen {
+        font-size: 11.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px;
+        padding: 2px 9px; font-family: ui-monospace, monospace;
+      }
+      .asin-groups { display: grid; gap: 22px; padding-top: 20px; }
+      .asin-group { display: grid; gap: 10px; }
+      .asin-group-head {
+        display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+        padding-bottom: 6px; border-bottom: 1px solid var(--line-soft);
+      }
+      .asin-group-head h3 { margin: 0; font-size: 14.5px; letter-spacing: 0.4px; }
+      .asin-group .asins { padding-top: 2px; }
+      .composer { display: grid; gap: 14px; min-width: 0; }
+      .mode-tabs {
+        margin-left: auto; display: inline-flex; padding: 3px; border-radius: 10px;
+        background: var(--surface); border: 1px solid var(--line); gap: 3px;
+      }
+      .mtab {
+        border: none; background: transparent; color: var(--muted); font: inherit; font-size: 13px;
+        padding: 6px 13px; border-radius: 7px; cursor: pointer; transition: 0.15s; white-space: nowrap;
+      }
+      .mtab:hover:not(:disabled) { color: var(--text); }
+      .mtab.on { background: var(--accent); color: #fff; font-weight: 550; }
+      .mtab:disabled { opacity: 0.35; cursor: not-allowed; }
+      .carousel-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+      .carousel-bar .spacer { flex: 1; }
+      .reel-stage { display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); gap: 16px; align-items: start; }
+      .reel-player {
+        border: 1px solid var(--line); border-radius: 12px; background: #000; overflow: hidden;
+        aspect-ratio: 9 / 16; max-height: 440px; width: 100%; display: grid; place-items: center;
+      }
+      .reel-player video { width: 100%; height: 100%; object-fit: contain; display: block; }
+      .reel-picker { display: grid; gap: 8px; }
+      .rcard {
+        display: flex; align-items: center; gap: 12px; padding: 9px 11px; width: 100%;
+        border: 1px solid var(--line); border-radius: 11px; background: var(--surface);
+        color: var(--text); font: inherit; cursor: pointer; text-align: left; transition: 0.15s;
+      }
+      .rcard:hover { border-color: #35353f; }
+      .rcard.on { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+      .rthumb { width: 42px; height: 58px; flex: none; border-radius: 7px; overflow: hidden; background: #000; }
+      .rthumb video { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
+      .pub-history { display: grid; gap: 7px; margin-top: 4px; }
+      .pub-item {
+        display: flex; align-items: center; gap: 9px; flex-wrap: wrap; font-size: 12.5px;
+        padding: 8px 11px; border-radius: 10px; border: 1px solid var(--line-soft); background: var(--surface);
+      }
+      .pub-item a { color: var(--accent); margin-left: auto; }
+      .asin-card {
+        display: grid; gap: 10px; padding: 12px 14px; margin-bottom: 16px;
+        border-radius: 12px; border: 1px solid var(--line); background: var(--surface);
+      }
+      .asin-card.ready { border-color: rgba(124, 92, 255, 0.35); }
+      .asin-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+      .asin-card-info { display: flex; gap: 11px; align-items: center; min-width: 0; flex: 1 1 260px; }
+      .asin-card-thumb {
+        width: 46px; height: 46px; flex: none; border-radius: 8px;
+        border: 1px solid var(--line); background: #fff; object-fit: contain;
+      }
+      .asin-card-title { font-size: 13.5px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+      .asin-card-meta { font-size: 12px; color: var(--muted); margin-top: 2px; }
+      .asin-card-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      input[type="text"].asin-input {
+        width: 122px; flex: none; padding: 6px 9px; font-size: 12.5px;
+        font-family: ui-monospace, monospace; text-transform: uppercase; letter-spacing: 0.4px;
+      }
+      .asin-auto { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
+      .asin-details { border-top: 1px solid var(--line-soft); padding-top: 8px; }
+      .asin-details summary { font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
+      .asin-bullets {
+        margin: 8px 0 0; padding-left: 17px; display: grid; gap: 4px;
+        font-size: 12.5px; color: #c9c9d2; max-height: 130px; overflow: auto;
+      }
+      @media (max-width: 760px) { .reel-stage { grid-template-columns: 1fr; } }
+      .caption-box { display: grid; gap: 8px; }
+      textarea#caption {
+        width: 100%; min-height: 138px; resize: vertical;
+        background: var(--surface); border: 1px solid var(--line); border-radius: var(--r);
+        color: var(--text); padding: 12px 14px; font: inherit; font-size: 14px; line-height: 1.6;
+      }
+      textarea#caption::placeholder { color: #5c5c68; }
+      textarea#caption:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+      .captrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+      .pubbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; border-top: 1px solid var(--line-soft); padding-top: 14px; }
+      .pubnote { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+      .pubnote a { color: var(--accent); }
+      .pub-blocker {
+        display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+        padding: 9px 12px; border-radius: 10px; font-size: 12.5px; line-height: 1.45;
+        border: 1px solid rgba(255, 193, 7, 0.28); background: rgba(255, 193, 7, 0.08); color: var(--warn);
+      }
+      .pub-blocker span { flex: 1 1 240px; overflow-wrap: anywhere; }
+      @media (max-width: 900px) {
+        .app { grid-template-columns: minmax(0, 1fr); }
+        .rail {
+          position: static; height: auto; flex-direction: row; align-items: center;
+          border-right: none; border-bottom: 1px solid var(--line-soft); padding: 9px 10px; overflow-x: auto;
+        }
+        .rail .spacer, .igcard { display: none; }
+        .igcard:has(#igForm:not([hidden])) { display: grid; min-width: 240px; }
+        .posts { grid-template-columns: minmax(0, 1fr); }
+      }
+
+      /* ------------------------------------------------------------ amazon scrape */
+      .scrapes { display: grid; grid-template-columns: 264px minmax(0, 1fr); gap: 20px; padding-top: 20px; align-items: start; }
+      .scrapedetail { display: grid; gap: 16px; min-width: 0; }
+      .sd-head { display: flex; gap: 16px; align-items: flex-start; }
+      .sd-cover { width: 140px; height: 140px; flex: none; border-radius: 12px; border: 1px solid var(--line); background: #fff; overflow: hidden; }
+      .sd-cover img { width: 100%; height: 100%; object-fit: contain; }
+      .sd-info { display: grid; gap: 8px; min-width: 0; }
+      .sd-title { font-size: 16px; font-weight: 600; line-height: 1.4; }
+      .sd-price { display: flex; align-items: baseline; gap: 10px; }
+      .sd-price b { font-size: 22px; font-weight: 650; }
+      .sd-price s { color: var(--muted); font-size: 14px; }
+      .sd-tags { display: flex; gap: 7px; flex-wrap: wrap; }
+      .sd-gallery { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
+      .sd-gallery img { width: 88px; height: 88px; flex: none; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); background: #fff; }
+      .sd-section { display: grid; gap: 8px; }
+      .sd-features { margin: 0; padding-left: 18px; display: grid; gap: 6px; font-size: 13.5px; color: #c9c9d2; }
+      .sd-attrs { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px 18px; font-size: 13px; }
+      .sd-attrs div { display: flex; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--line-soft); padding-bottom: 5px; }
+      .sd-attrs span:first-child { color: var(--muted); }
+      .sd-desc { font-size: 13.5px; color: #c2c2cc; max-height: 190px; overflow: auto; white-space: pre-wrap; }
+      .sd-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+      .sd-actions a { text-decoration: none; }
+      .scrape-stage { display: flex; align-items: center; gap: 9px; margin-top: 14px; font-size: 13px; color: var(--accent); }
+      .raw { max-height: 260px; overflow: auto; font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #7d7d89; border-left: 1px solid var(--line); padding-left: 12px; white-space: pre-wrap; word-break: break-word; }
+      @media (max-width: 900px) { .scrapes { grid-template-columns: minmax(0, 1fr); } }
+
+      /* ------------------------------------------------------------ drawer */
+      .scrim { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); z-index: 40; }
+      .drawer {
+        position: fixed; top: 0; right: 0; bottom: 0; width: 400px; max-width: 92vw; z-index: 50;
+        background: var(--surface); border-left: 1px solid var(--line);
+        display: flex; flex-direction: column;
+      }
+      .dhead { display: flex; align-items: center; justify-content: space-between; padding: 16px 18px; border-bottom: 1px solid var(--line-soft); }
+      .dbody { padding: 18px; overflow-y: auto; display: grid; gap: 26px; align-content: start; }
+      .dbody section { display: grid; gap: 10px; }
+      .dbody .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+      .dbody input[type="text"] { padding: 10px 12px; font-size: 13.5px; }
+      .small { font-size: 12.5px; }
+      .chip { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; }
+      .chip.ok { color: var(--ok); border-color: rgba(56, 217, 160, 0.3); }
+      .chip.accent { color: #c7b8ff; border-color: rgba(124, 92, 255, 0.45); background: var(--accent-soft); }
+      .chip.warn { color: var(--warn); border-color: rgba(244, 183, 64, 0.35); }
+      .chip.used { color: #cbd5e1; border-color: rgba(148, 163, 184, 0.35); background: rgba(148, 163, 184, 0.12); }
+      .dbody details > summary { cursor: pointer; font-size: 13px; color: var(--muted); list-style: none; }
+      .dbody details > summary::-webkit-details-marker { display: none; }
+      .dbody details > summary::before { content: "▸ "; }
+      .dbody details[open] > summary::before { content: "▾ "; }
+      .fields { display: grid; gap: 12px; margin: 14px 0; }
+      .field label { display: block; font-size: 11.5px; color: var(--muted); margin-bottom: 4px; }
+
+      /* ------------------------------------------------------------ accounts pool */
+      .pool-bar {
+        display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+        margin-top: 18px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface);
+      }
+      .toggle-row { display: flex; align-items: center; gap: 9px; font-size: 13.5px; cursor: pointer; user-select: none; }
+      .toggle-row input { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+      .acc-form { display: grid; grid-template-columns: 1fr 1.2fr 1fr auto; gap: 8px; margin-top: 16px; }
+      .acc-form input { padding: 10px 12px; font-size: 13.5px; }
+      .bulk-box { margin-top: 12px; }
+      .bulk-box summary { cursor: pointer; font-size: 13px; color: var(--muted); user-select: none; }
+      .bulk-area {
+        width: 100%; min-height: 92px; margin-top: 10px; resize: vertical;
+        background: var(--surface); border: 1px solid var(--line); border-radius: var(--r);
+        color: var(--text); padding: 10px 12px; font: 12.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      .acc-list { display: grid; gap: 10px; margin-top: 18px; }
+      .acc-card {
+        display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+        padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface);
+      }
+      .acc-card.next { border-color: rgba(124, 92, 255, 0.55); box-shadow: 0 0 0 2px var(--accent-soft); }
+      .acc-card.off { opacity: 0.6; }
+      .acc-info { display: grid; gap: 5px; min-width: 0; }
+      .acc-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 600; font-size: 14.5px; }
+      .acc-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
+      .acc-actions { display: flex; gap: 7px; flex-wrap: wrap; }
+      @media (max-width: 820px) { .acc-form { grid-template-columns: 1fr; } }
+
+      /* ------------------------------------------------------------ assistant chatbot */
+      .chat-wrap { display: grid; grid-template-rows: auto auto minmax(320px, 54vh) auto; gap: 14px; }
+      .chat-starters { display: flex; gap: 8px; flex-wrap: wrap; }
+      .chat-feed {
+        border: 1px solid var(--line); border-radius: 16px; background: var(--surface);
+        padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;
+      }
+      .chat-welcome {
+        margin: auto; max-width: 520px; text-align: center; display: grid; gap: 10px;
+        padding: 20px; color: var(--muted); font-size: 13.5px;
+      }
+      .chat-welcome strong { color: var(--text); }
+      .chat-examples { display: grid; gap: 6px; text-align: left; background: var(--surface-2); border: 1px solid var(--line-soft); border-radius: 12px; padding: 12px 14px; font-size: 12.5px; }
+      .cmsg {
+        max-width: 86%; padding: 11px 14px; border-radius: 14px; font-size: 14px; line-height: 1.55;
+        display: grid; gap: 8px; word-break: break-word; white-space: pre-wrap;
+      }
+      .cmsg.user {
+        align-self: flex-end; background: var(--accent-soft); border: 1px solid rgba(124, 92, 255, 0.38);
+      }
+      .cmsg.bot {
+        align-self: flex-start; background: var(--surface-2); border: 1px solid var(--line);
+      }
+      .cmsg a { color: #b39bff; text-decoration: underline; word-break: break-all; }
+      .cactions { display: flex; gap: 6px; flex-wrap: wrap; }
+      .cact {
+        font-size: 11.5px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line);
+        color: var(--muted); background: rgba(16, 16, 20, 0.7);
+      }
+      .cact.ok { color: var(--ok); border-color: rgba(56, 217, 160, 0.35); }
+      .cact.err { color: var(--err); border-color: rgba(255, 95, 109, 0.35); }
+      .chat-typing { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); padding: 4px 8px; }
+      .chat-form { display: flex; gap: 10px; align-items: flex-end; }
+      .chat-form textarea {
+        flex: 1; min-height: 52px; max-height: 180px; resize: vertical;
+        background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+        color: var(--text); padding: 12px 14px; font: inherit; font-size: 14px; line-height: 1.45;
+      }
+      .chat-form textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+      /* ------------------------------------------------------------ reel auto-dm */
+      .dm-banner {
+        margin-top: 14px; padding: 11px 14px; border-radius: 12px; font-size: 13px;
+        border: 1px solid rgba(244, 183, 64, 0.35); background: rgba(244, 183, 64, 0.08); color: #f6d58f;
+      }
+      .dm-banner.ok {
+        border-color: rgba(56, 217, 160, 0.35); background: rgba(56, 217, 160, 0.08); color: #a7f3d0;
+      }
+      .dm-list { display: grid; gap: 14px; margin-top: 18px; }
+      .dm-card {
+        display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 16px;
+        padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface);
+      }
+      .dm-card.on { border-color: rgba(124, 92, 255, 0.45); }
+      .dm-thumb {
+        width: 96px; height: 150px; border-radius: 10px; overflow: hidden; background: #000;
+        border: 1px solid var(--line-soft); display: grid; place-items: center; color: var(--muted); font-size: 12px;
+      }
+      .dm-thumb img, .dm-thumb video { width: 100%; height: 100%; object-fit: cover; display: block; }
+      .dm-body { display: grid; gap: 10px; min-width: 0; }
+      .dm-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      .dm-caption {
+        font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+      .dm-fields { display: grid; gap: 8px; }
+      .dm-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+      .dm-fields input[type="text"], .dm-fields input[type="url"], .dm-fields textarea {
+        width: 100%; padding: 9px 11px; font-size: 13px; border-radius: 10px;
+        background: var(--surface-2); border: 1px solid var(--line); color: var(--text); font-family: inherit;
+      }
+      .dm-fields textarea { min-height: 70px; resize: vertical; }
+      .dm-vars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      .dm-varbox { display: grid; gap: 4px; }
+      .dm-varlabel { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); }
+      .dm-fields textarea.dm-creply-input { min-height: 58px; font-size: 12.5px; }
+      @media (max-width: 780px) { .dm-vars { grid-template-columns: minmax(0, 1fr); } }
+      .dm-logs { margin-top: 16px; display: grid; gap: 6px; font-size: 12.5px; }
+      .dm-log { padding: 8px 11px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line-soft); display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
+      @media (max-width: 680px) { .dm-card { grid-template-columns: minmax(0, 1fr); } .dm-thumb { width: 100%; height: 180px; } }
+    </style>
+  </head>
+  <body>
+    <header class="bar">
+      <div class="brand"><span class="logo"></span> Content Studio</div>
+      <div class="bar-right">
+        <button class="status status-btn" id="status" type="button" title="Open background generation progress"><i></i><span id="statusText">Ready</span></button>
+        <button class="btn ghost bar-btn" id="openHistory">History</button>
+        <button class="icon" id="openSettings" title="Settings" aria-label="Settings">⚙</button>
+      </div>
+    </header>
+
+    <div class="app">
+      <aside class="rail" id="rail">
+        <button class="rbtn" type="button" data-goto="start">＋ Studio</button>
+        <button class="rbtn" type="button" data-goto="chat">✦ Assistant</button>
+        <button class="rbtn" type="button" data-goto="accounts">⇄ Accounts</button>
+        <button class="rbtn" type="button" data-goto="scrape">⌕ Amazon Scraping Studio</button>
+        <button class="rbtn" type="button" data-goto="posts">▦ Posts</button>
+        <button class="rbtn" type="button" data-goto="autodm">💬 Reel Auto-DM</button>
+        <button class="rbtn" type="button" data-goto="history">◷ History</button>
+        <div class="spacer"></div>
+        <div class="igcard">
+          <div class="igrow"><span class="igdot" id="igDot"></span><span id="igWho">Instagram</span></div>
+          <p class="igerr" id="igErr" hidden></p>
+          <button class="btn ghost small" id="igToggle" type="button">Connect account</button>
+          <form class="igform" id="igForm" hidden>
+            <input type="password" id="igToken" placeholder="Access token" autocomplete="off" />
+            <input type="text" id="igId" placeholder="IG user id (optional)" autocomplete="off" />
+            <details style="font-size: 11.5px; color: var(--muted);">
+              <summary style="cursor: pointer;">60-day exchange (optional)</summary>
+              <div style="display: grid; gap: 6px; margin-top: 6px;">
+                <input type="text" id="igAppId" placeholder="Meta App ID" autocomplete="off" />
+                <input type="password" id="igAppSecret" placeholder="Meta App Secret" autocomplete="off" />
+              </div>
+            </details>
+            <div class="captrow">
+              <button class="btn primary small" type="submit">Save</button>
+              <button class="btn ghost small" type="button" id="igCancel">Cancel</button>
+            </div>
+          </form>
+        </div>
+      </aside>
+      <main>
+      <!-- ------------------------------------------------ start -->
+      <section class="view" id="viewStart">
+        <p class="eyebrow" style="margin-bottom: 6px">Studio</p>
+        <h1>Turn an ASIN into ready-to-post content</h1>
+        <p class="sub">Paste one Amazon ASIN or queue several in parallel — each runs on its own Pixii account.</p>
+        <form class="gen" id="genForm">
+          <input
+            type="text"
+            id="asin"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="B0HS9XKTQT (or B0AAA, B0BBB)"
+            aria-label="Amazon ASIN"
+          />
+          <button class="btn primary" id="generate" type="submit">Generate</button>
+        </form>
+        <details class="batch-box" id="batchBox">
+          <summary>⚡ Parallel batch — process up to 5 ASINs at the same time</summary>
+          <textarea class="batch-area" id="batchAsins" placeholder="Paste multiple ASINs (one per line or space/comma-separated):&#10;B0HS9XKTQT&#10;B0HN1X7HLV&#10;B0HS84CF1R&#10;B0HM9MTP19&#10;B0HMDCLDBB"></textarea>
+          <div class="batch-row">
+            <label class="muted small" for="concurrencySel">Parallel workers</label>
+            <select id="concurrencySel">
+              <option value="5" selected>5 at once (max)</option>
+              <option value="4">4 at once</option>
+              <option value="3">3 at once</option>
+              <option value="2">2 at once</option>
+              <option value="1">1 (sequential)</option>
+            </select>
+            <button class="btn primary small" id="batchStartBtn" type="button">Run parallel batch</button>
+            <span class="muted small">Requires 1 unused Pixii account per concurrent worker.</span>
+          </div>
+          <label class="toggle-row small" style="margin-top: 8px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer;">
+            <input type="checkbox" id="autoVerifyCheck" checked />
+            <span>Verify images &amp; reels after completion and auto-rerun if anything is missing</span>
+          </label>
+        </details>
+        <div class="err-line" id="startError" hidden></div>
+        <div class="bgrun" id="bgRunCard" hidden>
+          <div class="bgrun-head">
+            <span class="bgrun-title"><span class="spinner"></span><span id="bgRunTitle">Generating in background…</span></span>
+            <span class="muted small" id="bgRunElapsed">0:00</span>
+          </div>
+          <div class="muted small" id="bgRunNote">Running in the background — you can queue more ASINs or use Posts, History, Scrape, and Accounts freely.</div>
+          <div class="bgjobs" id="bgJobsList"></div>
+          <div class="bgrun-actions">
+            <button class="btn primary small" id="bgRunPosts" type="button">Open Posts →</button>
+            <button class="btn small" id="bgRunProgress" type="button">View progress</button>
+          </div>
+        </div>
+        <div class="foot">
+          <span id="studioSummary">Amazon IN · 1 image set + 3 reels · up to 5 parallel</span>
+          <button class="btn link" id="studioAccountLink" type="button" hidden></button>
+          <button class="btn link" id="verifyIncompleteBtn" type="button" hidden></button>
+          <button class="btn link" id="homeChatLink" type="button">Ask Assistant →</button>
+          <button class="btn link" id="historyLink" hidden>History →</button>
+        </div>
+      </section>
+
+      <!-- ------------------------------------------------ pixii accounts pool -->
+      <section class="view wide" id="viewAccounts" hidden>
+        <div class="rhead">
+          <div class="rtitle">
+            <h2>Pixii Accounts</h2>
+            <span class="muted" id="accMeta"></span>
+          </div>
+          <div style="margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap;">
+            <button class="btn small" id="accImportDefault" type="button">Import current profile</button>
+            <button class="btn small" id="accRotateBtn" type="button">Switch next</button>
+          </div>
+        </div>
+
+        <div class="pool-bar">
+          <label class="toggle-row">
+            <input type="checkbox" id="accAutoRotate" checked />
+            <span>Switch to the next Pixii account automatically after every new generation</span>
+          </label>
+          <button class="btn ghost small" id="accCloseBrowser" type="button" hidden>Save &amp; close browser</button>
+        </div>
+
+        <form class="acc-form" id="accAddForm">
+          <input type="text" id="accLabel" placeholder="Label (e.g. Pixii #1)" autocomplete="off" />
+          <input type="text" id="accEmail" placeholder="Pixii account email" autocomplete="off" />
+          <input type="password" id="accPass" placeholder="Password (optional — for auto-login)" autocomplete="off" />
+          <button class="btn primary" type="submit">Add account</button>
+        </form>
+
+        <details class="bulk-box">
+          <summary>Bulk paste multiple accounts (one per line: email:password or label | email | password)</summary>
+          <textarea class="bulk-area" id="accBulkText" placeholder="pixii1@example.com:password123&#10;pixii2@example.com:password456"></textarea>
+          <div style="margin-top: 8px; display: flex; gap: 8px; align-items: center;">
+            <button class="btn small" id="accBulkBtn" type="button">Import list</button>
+            <span class="muted small">Stored locally in accounts.local.json (git-ignored).</span>
+          </div>
+        </details>
+
+        <div class="err-line" id="accError" hidden></div>
+        <div class="acc-list" id="accList"></div>
+      </section>
+
+      <!-- ------------------------------------------------ progress -->
+      <section class="view" id="viewProgress" hidden>
+        <div class="pjobs" id="pJobsBar" hidden></div>
+        <div class="pcard">
+          <div class="phead">
+            <div>
+              <div class="eyebrow" id="pEyebrow">Generating</div>
+              <h2 id="pTitle">—</h2>
+            </div>
+            <div class="elapsed" id="elapsed">0:00</div>
+          </div>
+          <ol class="steps" id="steps"></ol>
+          <div class="note" id="pNoteRow"><span class="spinner"></span><span id="pNote">Starting…</span></div>
+          <div class="row" style="margin-top: 14px; display: flex; gap: 8px; flex-wrap: wrap;">
+            <button class="btn primary" id="pBgPosts" type="button" hidden>Use Posts in background →</button>
+            <button class="btn ghost" id="pBgHome" type="button" hidden>Run in background</button>
+            <button class="btn ghost" id="pBack" hidden>Start over</button>
+          </div>
+        </div>
+        <details class="logbox" id="logBox">
+          <summary>Details</summary>
+          <pre id="log"></pre>
+        </details>
+      </section>
+
+      <!-- ------------------------------------------------ amazon scraping studio -->
+      <section class="view wide" id="viewScrape" hidden>
+        <div class="rhead">
+          <div class="rtitle">
+            <h2>Amazon Scraping Studio</h2>
+            <span class="muted" id="scrapeMeta"></span>
+          </div>
+          <span class="muted" style="margin-left: auto">Apify · 1–2 min per ASIN</span>
+        </div>
+        <form class="gen" id="scrapeForm" style="margin-top: 20px; max-width: 560px">
+          <input type="text" id="scrapeAsin" autocomplete="off" spellcheck="false" placeholder="B0HS9XKTQT" aria-label="Amazon ASIN" />
+          <button class="btn primary" id="scrapeGo" type="submit">Scrape product</button>
+        </form>
+        <div class="scrape-stage" id="scrapeStage" hidden><span class="spinner"></span><span id="scrapeStageText"></span></div>
+        <div class="err-line" id="scrapeError" hidden></div>
+        <div class="scrapes">
+          <div class="plist" id="scrapeList"></div>
+          <div class="scrapedetail" id="scrapeDetail"></div>
+        </div>
+      </section>
+
+      <!-- ------------------------------------------------ posts -->
+      <section class="view wide" id="viewPosts" hidden>
+        <div class="rhead">
+          <div class="rtitle">
+            <h2>Posts</h2>
+            <span class="muted" id="postMeta"></span>
+          </div>
+          <span class="muted" id="postHint" style="margin-left: auto">Carousel &amp; Reels · Instagram</span>
+        </div>
+        <div class="posts">
+          <div class="plist" id="postList"></div>
+          <div class="composer" id="composer" hidden>
+            <div class="rhead" style="padding: 0 0 14px; flex-wrap: wrap;">
+              <div class="rtitle">
+                <h3 id="composerTitle">—</h3>
+                <span class="composer-gen" id="composerGen" hidden></span>
+                <span class="chip" id="composerVerifyChip" hidden></span>
+                <span class="muted" id="composerMeta"></span>
+              </div>
+              <div style="margin-left: auto; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                <button class="btn ghost small" id="composerRerunBtn" type="button" title="Recover missing files or rerun Pixii automation for this ASIN">↻ Rerun ASIN</button>
+                <div class="mode-tabs" role="tablist" aria-label="Post format">
+                  <button class="mtab on" id="tabCarousel" type="button" role="tab" aria-selected="true">▦ Carousel (Images)</button>
+                  <button class="mtab" id="tabReel" type="button" role="tab" aria-selected="false">▶ Reel (Videos)</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="asin-card" id="asinCard">
+              <div class="asin-card-head">
+                <div class="asin-card-info">
+                  <img class="asin-card-thumb" id="asinCardThumb" alt="" hidden referrerpolicy="no-referrer" />
+                  <div style="min-width: 0">
+                    <div class="asin-card-title" id="asinCardTitle">Product data for AI captions &amp; CTA</div>
+                    <div class="asin-card-meta" id="asinCardMeta">Checking Apify product cache…</div>
+                  </div>
+                </div>
+                <div class="asin-card-actions">
+                  <input class="asin-input" id="asinScrapeInput" type="text" maxlength="10" placeholder="B0..." aria-label="Amazon ASIN for Apify scrape" />
+                  <button class="btn ghost small" id="asinFetchBtn" type="button">⌕ Fetch ASIN data</button>
+                  <label class="asin-auto">
+                    <input type="checkbox" id="useApifyCaption" checked />
+                    <span>Auto Apify for AI</span>
+                  </label>
+                </div>
+              </div>
+              <div class="muted small" id="asinScrapeNote" hidden></div>
+              <details class="asin-details" id="asinDetails" hidden>
+                <summary id="asinDetailsSummary">Scraped Amazon details powering AI caption &amp; CTA</summary>
+                <ul class="asin-bullets" id="asinBullets"></ul>
+              </details>
+            </div>
+
+            <div id="carouselPane">
+              <div class="carousel-bar">
+                <span class="muted small" id="carouselCount">0 / 10 in carousel · drag cards or tiles to arrange</span>
+                <span class="spacer"></span>
+                <button class="btn ghost small" id="btnAllImages" type="button">All images</button>
+                <button class="btn ghost small" id="btnClearCarousel" type="button">Clear</button>
+              </div>
+              <div class="strip" id="postStrip"></div>
+              <div class="grid" id="postGrid"></div>
+            </div>
+
+            <div id="reelPane" hidden>
+              <div class="reel-stage">
+                <div class="reel-player" id="reelPlayerWrap">
+                  <div class="muted small">No reel selected</div>
+                </div>
+                <div class="reel-picker" id="reelPicker"></div>
+              </div>
+            </div>
+
+            <div class="caption-box">
+              <h4 id="captionLabel">Carousel Caption</h4>
+              <textarea id="caption" placeholder="Write the caption, or let AI draft one from the product."></textarea>
+              <div class="captrow">
+                <button class="btn" id="aiCaption" type="button">✨ Write AI caption</button>
+                <span class="muted small" id="capCount">0 / 2200</span>
+                <input type="text" id="productName" placeholder="Product name (optional — helps the AI)" style="flex: 1; min-width: 180px; padding: 8px 10px; font-size: 13px" />
+              </div>
+            </div>
+            <div class="pubbar">
+              <button class="btn primary" id="publish" type="button">Publish Carousel to Instagram</button>
+              <span class="pubnote" id="pubNote"></span>
+            </div>
+            <div class="pub-blocker" id="pubBlocker" hidden></div>
+            <div class="pub-history" id="pubHistory" hidden></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ------------------------------------------------ history -->
+      <section class="view wide" id="viewHistory" hidden>
+        <div class="rhead" style="flex-wrap: wrap; gap: 10px;">
+          <button class="btn ghost" id="historyNew">← New ASIN</button>
+          <div class="rtitle">
+            <h2>History</h2>
+            <span class="muted" id="hMeta"></span>
+          </div>
+          <button class="btn small" id="verifyAllBtn" type="button" style="margin-left: auto">🔍 Verify &amp; complete missing</button>
+        </div>
+        <div class="muted small" id="verifyStatusNote" hidden style="margin-top: 8px;"></div>
+        <div class="asin-groups" id="asinCards"></div>
+      </section>
+
+      <!-- ------------------------------------------------ type chooser -->
+      <section class="view wide" id="viewTypes" hidden>
+        <div class="rhead" style="flex-wrap: wrap; gap: 10px;">
+          <button class="btn ghost" id="backHistory">← History</button>
+          <div class="rtitle">
+            <h2 id="tTitle">—</h2>
+            <span class="chip" id="typeVerifyChip" hidden></span>
+            <span class="muted" id="tMeta"></span>
+          </div>
+          <button class="btn small" id="typeRerunBtn" type="button" style="margin-left: auto">↻ Rerun ASIN</button>
+        </div>
+        <div class="types" id="typeCards"></div>
+      </section>
+
+      <!-- ------------------------------------------------ content -->
+      <section class="view wide" id="viewContent" hidden>
+        <div class="rhead">
+          <button class="btn ghost" id="backToTypes">← Back</button>
+          <div class="rtitle">
+            <h2 id="cTitle">—</h2>
+            <span class="muted" id="cMeta"></span>
+          </div>
+          <span class="muted" id="cHint" style="margin-left: auto"></span>
+          <button class="btn primary small" id="sendToPosts" type="button">Compose post →</button>
+        </div>
+        <div class="strip" id="strip"></div>
+        <div class="grid" id="grid"></div>
+      </section>
+
+      <!-- ------------------------------------------------ chatbot assistant -->
+      <section class="view wide" id="viewChat" hidden>
+        <div class="chat-wrap">
+          <div class="rhead" style="padding-bottom: 14px;">
+            <div class="rtitle">
+              <h2>✦ Studio Assistant</h2>
+              <span class="muted" id="chatPipelineMeta">Add mails · generate · share ASIN on Instagram</span>
+            </div>
+            <button class="btn ghost small" id="chatResetBtn" type="button" style="margin-left: auto">Clear chat</button>
+          </div>
+
+          <div class="chat-starters" id="chatStarters">
+            <button class="btn ghost small" type="button" data-chat-send="Show current Pixii pool accounts, active runs, and generated ASINs">📊 Status &amp; pool</button>
+            <button class="btn ghost small" type="button" data-chat-fill="add these pixii accounts:&#10;mail1@example.com:password123&#10;mail2@example.com:password456">📥 Add mails template</button>
+            <button class="btn ghost small" type="button" data-chat-fill="Generate B0HSJPVDPQ and post carousel on Instagram">⚡ Generate &amp; post ASIN</button>
+            <button class="btn ghost small" type="button" data-chat-send="Post B0HS84CF1R carousel on Instagram">📲 Post B0HS84CF1R Carousel</button>
+          </div>
+
+          <div class="chat-feed" id="chatFeed"></div>
+
+          <div>
+            <div class="chat-typing" id="chatTyping" hidden><span class="spinner"></span><span id="chatTypingText">Assistant is working…</span></div>
+            <form class="chat-form" id="chatForm">
+              <textarea id="chatInput" placeholder="Ask anything — e.g. paste email:password mails, 'generate B0...', or 'share B0HS84CF1R on Instagram' (Enter to send, Shift+Enter for new line)"></textarea>
+              <button class="btn primary" id="chatSendBtn" type="submit">Send</button>
+            </form>
+            <div class="err-line" id="chatError" hidden></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ------------------------------------------------ published reels auto-dm -->
+      <section class="view wide" id="viewAutoDm" hidden>
+        <div class="rhead">
+          <div class="rtitle">
+            <h2>Published Reels · Auto-DM</h2>
+            <span class="muted" id="dmMeta">Map one product link &amp; DM message per published Reel</span>
+          </div>
+          <div style="margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap;">
+            <button class="btn small" id="dmRefreshBtn" type="button">↻ Sync published Reels</button>
+            <button class="btn primary small" id="dmRunBtn" type="button">⚡ Check comments &amp; send</button>
+          </div>
+        </div>
+
+        <div class="pool-bar">
+          <label class="toggle-row">
+            <input type="checkbox" id="dmPollToggle" />
+            <span>Auto-check published Reels for new comments every 30s</span>
+          </label>
+          <span class="muted small" id="dmLastRun">Not run yet</span>
+        </div>
+
+        <div class="dm-banner" id="dmCapBanner" hidden></div>
+        <div class="err-line" id="dmError" hidden></div>
+        <div class="muted small" id="dmNote" style="margin-top: 10px" hidden></div>
+        <div class="dm-list" id="dmReelList"></div>
+
+        <details class="bulk-box" style="margin-top: 20px;" open>
+          <summary>Recent Auto-DM comment activity (<span id="dmLogCount">0</span>)</summary>
+          <div class="dm-logs" id="dmLogs"></div>
+        </details>
+      </section>
+      </main>
+    </div>
+
+    <div class="scrim" id="scrim" hidden></div>
+    <aside class="drawer" id="drawer" hidden>
+      <div class="dhead">
+        <h3>Settings</h3>
+        <button class="icon" id="closeSettings" aria-label="Close settings">✕</button>
+      </div>
+      <div class="dbody">
+        <section>
+          <h4>Pixii session</h4>
+          <p class="muted small">Sign in once in the browser window. The session stays on this computer and every run reuses it.</p>
+          <div class="row"><span class="chip" id="sessionChip">…</span></div>
+          <div class="row">
+            <button class="btn" id="openBrowser">Open sign-in</button>
+            <button class="btn ghost" id="closeBrowser">Save &amp; close</button>
+          </div>
+        </section>
+
+        <section>
+          <h4>Reels per listing</h4>
+          <input type="text" id="fVideoFormats" placeholder="Talking UGC, Talking UGC, Listing Video" />
+          <p class="muted small">One video per entry, generated in this order.</p>
+        </section>
+
+        <details>
+          <summary>Advanced</summary>
+          <div class="fields" id="fields"></div>
+        </details>
+
+        <div>
+          <button class="btn primary" id="saveCfg">Save settings</button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="lightbox" id="lightbox" hidden></div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

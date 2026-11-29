@@ -1,0 +1,297 @@
+/**
+ * Cloudflare Worker entrypoint for 24/7 Instagram Reel Auto-DM + Comment Replies.
+ *
+ * - Scheduled Cron (`* * * * *`): polls active Reel rules cleanly within Meta & KV quotas.
+ * - `GET / POST /webhook`: Meta verification + real-time HMAC-verified comment pushes.
+ * - `GET /privacy`, `/terms`, `/data-deletion`: App Review compliance endpoints.
+ * - `GET /api/state`, `POST /api/sync`, `POST /api/run`: Bearer-protected sync & control.
+ */
+import type { Env } from "../cloudflare.config";
+import {
+  handleWebhookComment,
+  loadWorkerLogs,
+  loadWorkerState,
+  runWorkerPollCycle,
+  syncStateFromLocal,
+  type ReelAutoDmRule,
+} from "./engine";
+
+async function timingSafeStringEqual(provided: string, expected: string): Promise<boolean> {
+  if (!provided || !expected) return false;
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(provided)),
+    crypto.subtle.digest("SHA-256", enc.encode(expected)),
+  ]);
+  const subtle = crypto.subtle as SubtleCrypto & {
+    timingSafeEqual?: (a: BufferSource, b: BufferSource) => boolean;
+  };
+  if (typeof subtle.timingSafeEqual === "function") {
+    return subtle.timingSafeEqual(a, b);
+  }
+  const va = new Uint8Array(a);
+  const vb = new Uint8Array(b);
+  if (va.length !== vb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < va.length; i++) diff |= va[i] ^ vb[i];
+  return diff === 0;
+}
+
+async function verifyMetaSignature(rawBody: ArrayBuffer, headerSig: string | null, appSecret: string): Promise<boolean> {
+  if (!headerSig || !headerSig.startsWith("sha256=")) return false;
+  const hexProvided = headerSig.slice(7).trim().toLowerCase();
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(appSecret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sigBuf = await crypto.subtle.sign("HMAC", key, rawBody);
+  const hexExpected = Array.from(new Uint8Array(sigBuf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return timingSafeStringEqual(hexProvided, hexExpected);
+}
+
+async function isAuthorizedAdmin(request: Request, env: Env): Promise<boolean> {
+  const expected = (env.ADMIN_API_KEY ?? "").trim();
+  if (!expected) return false;
+  const auth = request.headers.get("authorization") ?? "";
+  const token = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+  return timingSafeStringEqual(token, expected);
+}
+
+function htmlPage(title: string, bodyHtml: string): Response {
+  return new Response(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>body{font-family:system-ui,-apple-system,sans-serif;max-width:720px;margin:48px auto;padding:0 20px;line-height:1.6;color:#111;background:#fafafa}h1{font-size:1.6rem}code{background:#eee;padding:2px 6px;border-radius:4px}</style></head><body>${bodyHtml}</body></html>`,
+    { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
+  );
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    const brand = (env.BRAND_HANDLE || "aurnecom").replace(/^@+/, "");
+    const igUserId = env.META_IG_USER_ID || "";
+    const version = env.META_GRAPH_VERSION || "v23.0";
+
+    try {
+      if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
+        const state = await loadWorkerState(env.AUTODM_KV, { brand, igUserId });
+        const enabledRules = Object.values(state.rules).filter((r) => r.enabled).length;
+        return Response.json({
+          ok: true,
+          service: "aureon-autodm",
+          pollingEnabled: state.pollingEnabled,
+          brand: state.brand,
+          activeRules: enabledRules,
+          totalRules: Object.keys(state.rules).length,
+          lastPollAt: state.lastPollAt,
+          lastError: state.lastError,
+          hasMetaToken: Boolean(env.META_ACCESS_TOKEN),
+          hasWebhookSecret: Boolean(env.META_APP_SECRET),
+          endpoints: ["/webhook", "/privacy", "/terms", "/data-deletion", "/api/state", "/api/sync", "/api/run"],
+        });
+      }
+
+      // Meta App Review compliance pages
+      if (request.method === "GET" && url.pathname === "/privacy") {
+        return htmlPage(
+          `Privacy Policy — ${brand}`,
+          `<h1>Privacy Policy</h1><p>This automation service operates exclusively for the Instagram Professional account <strong>@${brand}</strong> via official Meta Graph API endpoints.</p><h2>Data We Process</h2><ul><li>Public Instagram Reel comments (comment ID, username, comment text, and timestamp) strictly to deliver the requested product link DM and public confirmation reply within Meta's 7-day Private Reply window.</li><li>Comment ID deduplication records retained temporarily (up to 8 days) so users receive at most one automated reply per comment.</li></ul><h2>Data Sharing & Retention</h2><p>No user data is sold, rented, or shared with third-party data brokers. Automated deduplication entries expire automatically after 8 days.</p><h2>Contact & Deletion Requests</h2><p>To request immediate data removal, visit <code>${url.origin}/data-deletion</code> or message <strong>@${brand}</strong> directly on Instagram.</p>`,
+        );
+      }
+
+      if (request.method === "GET" && url.pathname === "/terms") {
+        return htmlPage(
+          `Terms of Service — ${brand}`,
+          `<h1>Terms of Service</h1><p>Automated Instagram replies from <strong>@${brand}</strong> provide requested product links and information in direct response to user comments on published Reels, subject to Instagram Platform Terms and rate limits.</p>`,
+        );
+      }
+
+      if (url.pathname === "/data-deletion") {
+        if (request.method === "POST") {
+          const code = `del-${crypto.randomUUID().slice(0, 12)}`;
+          return Response.json({
+            url: `${url.origin}/data-deletion?code=${code}`,
+            confirmation_code: code,
+          });
+        }
+        return htmlPage(
+          `User Data Deletion — ${brand}`,
+          `<h1>User Data Deletion</h1><p>Reply deduplication logs expire automatically within 8 days. To remove all cached entries immediately, DM <strong>@${brand}</strong> on Instagram or contact the page administrator.</p>`,
+        );
+      }
+
+      // Meta Webhook verification
+      if (request.method === "GET" && url.pathname === "/webhook") {
+        const mode = url.searchParams.get("hub.mode") ?? "";
+        const token = url.searchParams.get("hub.verify_token") ?? "";
+        const challenge = url.searchParams.get("hub.challenge") ?? "";
+        const expectedVerify = (env.META_VERIFY_TOKEN ?? "").trim();
+        if (mode === "subscribe" && expectedVerify && (await timingSafeStringEqual(token, expectedVerify))) {
+          return new Response(challenge, { status: 200, headers: { "content-type": "text/plain" } });
+        }
+        return new Response("Forbidden", { status: 403 });
+      }
+
+      // Meta real-time Instagram `comments` Webhook event
+      if (request.method === "POST" && url.pathname === "/webhook") {
+        const rawBuf = await request.arrayBuffer();
+        const appSecret = (env.META_APP_SECRET ?? "").trim();
+        if (appSecret) {
+          const sig = request.headers.get("x-hub-signature-256");
+          const valid = await verifyMetaSignature(rawBuf, sig, appSecret);
+          if (!valid) {
+            console.error(JSON.stringify({ event: "webhook_invalid_signature" }));
+            return new Response("Invalid signature", { status: 401 });
+          }
+        }
+
+        const body = JSON.parse(new TextDecoder().decode(rawBuf) || "{}") as {
+          object?: string;
+          entry?: Array<{
+            changes?: Array<{
+              field?: string;
+              value?: {
+                id?: string;
+                text?: string;
+                from?: { id?: string; username?: string };
+                media?: { id?: string };
+              };
+            }>;
+          }>;
+        };
+
+        const token = (env.META_ACCESS_TOKEN ?? "").trim();
+        if (body.object === "instagram" && token && Array.isArray(body.entry)) {
+          ctx.waitUntil(
+            (async () => {
+              for (const ent of body.entry ?? []) {
+                for (const change of ent.changes ?? []) {
+                  if (change.field !== "comments") continue;
+                  const val = change.value;
+                  const mediaId = String(val?.media?.id ?? "").trim();
+                  const commentId = String(val?.id ?? "").trim();
+                  if (!mediaId || !commentId) continue;
+                  await handleWebhookComment({
+                    kv: env.AUTODM_KV,
+                    token,
+                    version,
+                    defaults: { brand, igUserId },
+                    mediaId,
+                    comment: {
+                      id: commentId,
+                      text: typeof val?.text === "string" ? val.text : "",
+                      username: typeof val?.from?.username === "string" ? val.from.username : "",
+                      fromId: typeof val?.from?.id === "string" ? val.from.id : null,
+                      name: null,
+                      timestamp: new Date().toISOString(),
+                    },
+                  });
+                }
+              }
+            })().catch((err) => {
+              console.error(JSON.stringify({ event: "webhook_process_error", error: err instanceof Error ? err.message : String(err) }));
+            }),
+          );
+        }
+        return Response.json({ received: true });
+      }
+
+      // Admin APIs (require ADMIN_API_KEY Bearer auth)
+      if (url.pathname.startsWith("/api/")) {
+        if (!(await isAuthorizedAdmin(request, env))) {
+          return Response.json({ error: "Unauthorized" }, { status: 401 });
+        }
+
+        if (request.method === "GET" && url.pathname === "/api/state") {
+          const [state, logs] = await Promise.all([
+            loadWorkerState(env.AUTODM_KV, { brand, igUserId }),
+            loadWorkerLogs(env.AUTODM_KV),
+          ]);
+          return Response.json({ state, logs });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/sync") {
+          const payload = (await request.json().catch(() => ({}))) as {
+            pollingEnabled?: boolean;
+            brand?: string;
+            igUserId?: string;
+            rules?: Record<string, Partial<ReelAutoDmRule>>;
+            repliedCommentIds?: Record<string, string>;
+          };
+          const res = await syncStateFromLocal(env.AUTODM_KV, { brand, igUserId }, payload);
+          console.log(JSON.stringify({ event: "synced_rules", syncedRules: res.syncedRules, seededRepliedIds: res.seededRepliedIds }));
+          return Response.json(res);
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/run") {
+          const token = (env.META_ACCESS_TOKEN ?? "").trim();
+          if (!token) return Response.json({ error: "META_ACCESS_TOKEN secret is not configured" }, { status: 400 });
+          const body = (await request.json().catch(() => ({}))) as { dryRun?: boolean };
+          const report = await runWorkerPollCycle({
+            kv: env.AUTODM_KV,
+            token,
+            version,
+            defaults: { brand, igUserId },
+            source: "manual",
+            dryRun: body.dryRun === true,
+            allRules: true,
+          });
+          console.log(JSON.stringify({ event: "manual_run", ...report, entriesCount: report.entries.length }));
+          return Response.json({ report });
+        }
+
+        return Response.json({ error: "Not found" }, { status: 404 });
+      }
+
+      return Response.json({ error: "Not found" }, { status: 404 });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(JSON.stringify({ event: "fetch_error", path: url.pathname, error: msg }));
+      return Response.json({ error: "Internal server error" }, { status: 500 });
+    }
+  },
+
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    const token = (env.META_ACCESS_TOKEN ?? "").trim();
+    if (!token) {
+      console.log(JSON.stringify({ event: "cron_skipped", reason: "missing_meta_token" }));
+      return;
+    }
+    const brand = (env.BRAND_HANDLE || "aurnecom").replace(/^@+/, "");
+    const igUserId = env.META_IG_USER_ID || "";
+    const version = env.META_GRAPH_VERSION || "v23.0";
+
+    ctx.waitUntil(
+      (async () => {
+        const state = await loadWorkerState(env.AUTODM_KV, { brand, igUserId });
+        if (!state.pollingEnabled) return;
+        const report = await runWorkerPollCycle({
+          kv: env.AUTODM_KV,
+          token,
+          version,
+          defaults: { brand, igUserId },
+          source: "cron",
+          dryRun: false,
+          allRules: false,
+        });
+        console.log(
+          JSON.stringify({
+            event: "cron_poll",
+            checkedRules: report.checkedRules,
+            checkedComments: report.checkedComments,
+            sent: report.sent,
+            commentReplied: report.commentReplied,
+            failed: report.failed,
+          }),
+        );
+      })().catch((err) => {
+        console.error(JSON.stringify({ event: "cron_error", error: err instanceof Error ? err.message : String(err) }));
+      }),
+    );
+  },
+} satisfies ExportedHandler<Env>;

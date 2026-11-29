@@ -1,0 +1,1170 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { chromium } from "playwright";
+
+const PROJECT_ROOT = path.resolve(import.meta.dir, "..");
+const BUN_BIN = process.execPath;
+
+async function createIsolatedProject(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "content-studio-e2e-"));
+  await cp(path.join(PROJECT_ROOT, "src"), path.join(dir, "src"), { recursive: true });
+  await cp(path.join(PROJECT_ROOT, "ui"), path.join(dir, "ui"), { recursive: true });
+  await cp(path.join(PROJECT_ROOT, "package.json"), path.join(dir, "package.json"));
+  await cp(path.join(PROJECT_ROOT, "tsconfig.json"), path.join(dir, "tsconfig.json"));
+  await symlink(path.join(PROJECT_ROOT, "node_modules"), path.join(dir, "node_modules"), "junction");
+  await mkdir(path.join(dir, "out"), { recursive: true });
+  await writeFile(path.join(dir, ".env"), "IG_BRAND=aureonclips\n", "utf8");
+  return dir;
+}
+
+async function makeSampleAssets(): Promise<{ png: Buffer; jpg: Buffer; mp4: Buffer }> {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    const { pngB64, jpgB64 } = await page.evaluate(() => {
+      const c = document.createElement("canvas");
+      c.width = 640;
+      c.height = 800;
+      const ctx = c.getContext("2d")!;
+      const grad = ctx.createLinearGradient(0, 0, 640, 800);
+      grad.addColorStop(0, "#7c5cff");
+      grad.addColorStop(1, "#38d9a0");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 640, 800);
+      ctx.fillStyle = "#fff";
+      ctx.font = "40px sans-serif";
+      ctx.fillText("TEST ASSET", 180, 400);
+      return {
+        pngB64: c.toDataURL("image/png").split(",")[1],
+        jpgB64: c.toDataURL("image/jpeg", 0.92).split(",")[1],
+      };
+    });
+    return {
+      png: Buffer.from(pngB64, "base64"),
+      jpg: Buffer.from(jpgB64, "base64"),
+      mp4: Buffer.alloc(12_000, 0x41),
+    };
+  } finally {
+    await browser.close();
+  }
+}
+
+/** Mock Pixii Listing Builder server with login gate, Fresh Flow, Recent Work reuse, and Video panel. */
+function startMockPixii(assets: { png: Buffer; jpg: Buffer; mp4: Buffer }) {
+  let freshFlows = 0;
+  let reuseFlows = 0;
+  const logins: string[] = [];
+
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://127.0.0.1");
+    const cookieHeader = req.headers.cookie ?? "";
+    const authed = cookieHeader.includes("pixii_user=");
+    const currentUser = (/pixii_user=([^;]+)/.exec(cookieHeader)?.[1] ?? "").trim();
+
+    if (u.pathname === "/assets/logo.svg") {
+      res.writeHead(200, { "content-type": "image/svg+xml" });
+      res.end("<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'></svg>");
+      return;
+    }
+    if (u.pathname === "/media/gen-1.png") {
+      res.writeHead(200, { "content-type": "image/png" });
+      res.end(assets.png);
+      return;
+    }
+    if (u.pathname === "/media/gen-2.jpg") {
+      res.writeHead(200, { "content-type": "image/jpeg" });
+      res.end(assets.jpg);
+      return;
+    }
+    if (u.pathname === "/media/vid-1.mp4" || u.pathname === "/media/vid-2.mp4") {
+      res.writeHead(200, { "content-type": "video/mp4" });
+      res.end(assets.mp4);
+      return;
+    }
+    if (u.pathname === "/login") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><html><body>
+        <h1>Pixii Login</h1>
+        <input type="email" id="em" />
+        <input type="password" id="pw" />
+        <button type="button" onclick="doLogin()">Login</button>
+        <script>
+          function doLogin() {
+            const email = document.getElementById('em').value;
+            document.cookie = 'pixii_user=' + encodeURIComponent(email) + '; path=/';
+            fetch('/track-login?email=' + encodeURIComponent(email)).then(() => {
+              location.href = '/listing-builder';
+            });
+          }
+        </script>
+      </body></html>`);
+      return;
+    }
+    if (u.pathname === "/track-login") {
+      logins.push(u.searchParams.get("email") ?? "");
+      res.writeHead(200);
+      res.end("ok");
+      return;
+    }
+
+    if (u.pathname === "/listing-builder" && u.searchParams.get("requireAuth") === "1" && !authed) {
+      res.writeHead(302, { location: "/login" });
+      res.end();
+      return;
+    }
+
+    if (u.pathname === "/campaign") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><html><body>
+        <main>
+          <img src="/assets/logo.svg" />
+          <img src="https://m.media-amazon.com/images/I/ignored.jpg" />
+          <img src="/media/gen-1.png" />
+          <img src="/media/gen-2.jpg" />
+          <div id="videos"></div>
+        </main>
+        <aside>
+          <p>5 min install stainless mesh drain guard</p>
+          <button type="button" id="btnVideo" onclick="document.getElementById('vpanel').hidden=false">Video</button>
+          <div id="vpanel" hidden>
+            <div><span>Format</span><button type="button" id="fmtTrigger" onclick="document.getElementById('fmtMenu').hidden=false">Talking UGC</button></div>
+            <div id="fmtMenu" role="menu" hidden>
+              <button type="button" role="menuitem" onclick="selectFmt('Talking UGC')">Talking UGC</button>
+              <button type="button" role="menuitem" onclick="selectFmt('Listing Video')">Listing Video</button>
+            </div>
+            <textarea aria-label="Describe your idea"></textarea>
+            <div id="banner"></div>
+            <button type="button" onclick="genVideo()">Generate Video</button>
+          </div>
+        </aside>
+        <script>
+          let vc = 0;
+          function selectFmt(name) {
+            document.getElementById('fmtTrigger').textContent = name;
+            document.getElementById('fmtMenu').hidden = true;
+          }
+          function genVideo() {
+            vc++;
+            const b = document.getElementById('banner');
+            b.textContent = 'Rendering · 1 min left';
+            setTimeout(() => {
+              b.textContent = '';
+              const w = document.createElement('div');
+              const v = document.createElement('video');
+              v.src = '/media/vid-' + vc + '.mp4';
+              w.appendChild(v);
+              document.getElementById('videos').appendChild(w);
+            }, 250);
+          }
+        </script>
+      </body></html>`);
+      return;
+    }
+
+    const showRecent = u.searchParams.get("recent") === "1";
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><html><body>
+      <div id="who">${currentUser}</div>
+      <nav id="sidebar">
+        ${showRecent ? `<a href="/campaign?recent=1" onclick="fetch('/track-reuse')">Listing - B0MOCK1234</a>` : ""}
+      </nav>
+      <main id="app">
+        <div id="step1"><button type="button" onclick="goStep2()">Listings</button></div>
+        <div id="step2" hidden><button type="button" onclick="goStep3()">Amazon</button></div>
+        <div id="step3" hidden>
+          <div role="combobox" aria-label="Amazon country" id="countryChip" onclick="document.getElementById('cOpts').hidden=false">US</div>
+          <div id="cOpts" hidden>
+            <div role="option" onclick="pickCountry('India')">India</div>
+            <div role="option" onclick="pickCountry('United States')">United States</div>
+          </div>
+          <input type="text" placeholder="Enter Amazon ASIN or product URL" id="asinBox" />
+          <button type="button" onclick="goStep4()">Continue</button>
+        </div>
+        <div id="step4" hidden>
+          <textarea aria-label="Describe what you want to generate" id="promptBox"></textarea>
+          <button type="button" aria-label="Generate visuals" onclick="goAnalyze()">Generate visuals</button>
+        </div>
+        <div id="step5" hidden>
+          <p id="analyzing">Analyzing your product...</p>
+          <button type="button" id="goVis" hidden onclick="location.href='/campaign'">Go to Visuals</button>
+        </div>
+      </main>
+      <script>
+        function goStep2() { document.getElementById('step1').hidden=true; document.getElementById('step2').hidden=false; }
+        function goStep3() { document.getElementById('step2').hidden=true; document.getElementById('step3').hidden=false; }
+        function pickCountry(name) { document.getElementById('countryChip').textContent = name; document.getElementById('cOpts').hidden=true; }
+        function goStep4() { document.getElementById('step3').hidden=true; document.getElementById('step4').hidden=false; }
+        function goAnalyze() {
+          fetch('/track-fresh');
+          document.getElementById('step4').hidden=true;
+          document.getElementById('step5').hidden=false;
+          setTimeout(() => {
+            document.getElementById('analyzing').hidden = true;
+            document.getElementById('goVis').hidden = false;
+          }, 200);
+        }
+      </script>
+    </body></html>`);
+  });
+
+  srv.on("request", (req) => {
+    if (req.url === "/track-fresh") freshFlows++;
+    if (req.url === "/track-reuse") reuseFlows++;
+  });
+
+  return new Promise<{ url: string; close: () => Promise<void>; stats: () => { freshFlows: number; reuseFlows: number; logins: string[] } }>((resolve) => {
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address() as { port: number };
+      resolve({
+        url: `http://127.0.0.1:${addr.port}`,
+        close: () => new Promise<void>((r) => srv.close(() => r())),
+        stats: () => ({ freshFlows, reuseFlows, logins }),
+      });
+    });
+  });
+}
+
+describe("E2E: src/run.ts Playwright automation + account login + cookie persistence", () => {
+  let sandbox = "";
+  let assets: { png: Buffer; jpg: Buffer; mp4: Buffer };
+  let pixii: Awaited<ReturnType<typeof startMockPixii>>;
+  const origCwd = process.cwd();
+
+  beforeAll(async () => {
+    sandbox = await createIsolatedProject();
+    assets = await makeSampleAssets();
+    pixii = await startMockPixii(assets);
+  }, 30_000);
+
+  afterAll(async () => {
+    process.chdir(origCwd);
+    await pixii?.close();
+    if (sandbox) await rm(sandbox, { recursive: true, force: true });
+  });
+
+  test("generateOne completes fresh flow + flat <main> images + videos + writes meta.json", async () => {
+    process.chdir(sandbox);
+    const { defaultConfig } = await import(`${pathToFileURL(path.join(sandbox, "src/config.ts")).href}?t=${Date.now()}`);
+    const { generateOne, launch } = await import(`${pathToFileURL(path.join(sandbox, "src/run.ts")).href}?t=${Date.now()}`);
+
+    const cfg = defaultConfig();
+    cfg.url = `${pixii.url}/listing-builder`;
+    cfg.country = "IN";
+    cfg.selectors.recentWorkItem = ""; // skip 40s sidebar wait to exercise direct Fresh Flow fast
+    cfg.videoFormats = ["Talking UGC", "Listing Video"];
+    cfg.timing.settleMs = 200;
+    cfg.timing.resultTimeoutMs = 30_000;
+    cfg.timing.videoTimeoutMs = 30_000;
+
+    const events: string[] = [];
+    const ctx = await launch(false, 1280, 800, path.join(sandbox, ".browser-profile"));
+    try {
+      const res = await generateOne(ctx, cfg, "B0MOCK1234", path.join(sandbox, "out"), false, "Focus on durability", (e) =>
+        events.push(`${e.kind}:${"step" in e ? e.step : e.detail}`),
+      );
+      expect(res.asin).toBe("B0MOCK1234");
+      expect(res.reused).toBe(false);
+      expect(res.newVideos).toBe(2);
+      expect(res.didGenerate).toBe(true);
+      expect(res.carousels).toEqual(["carousels/01-carousel.png", "carousels/02-carousel.jpg"]);
+      expect(res.reels).toEqual(["reels/01-reel.mp4", "reels/02-reel.mp4"]);
+      expect(res.files).toEqual([
+        "carousels/01-carousel.png",
+        "carousels/02-carousel.jpg",
+        "reels/01-reel.mp4",
+        "reels/02-reel.mp4",
+      ]);
+      const meta = JSON.parse(await readFile(path.join(res.dir, "meta.json"), "utf8"));
+      expect(meta.input).toBe("B0MOCK1234");
+      expect(meta.asin).toBe("B0MOCK1234");
+      expect(meta.carousels).toEqual(["carousels/01-carousel.png", "carousels/02-carousel.jpg"]);
+      expect(meta.reels).toEqual(["reels/01-reel.mp4", "reels/02-reel.mp4"]);
+      expect(meta.reused).toBe(false);
+      expect(events).toContain("finish:images");
+      expect(events).toContain("finish:video-1");
+      expect(events).toContain("finish:video-2");
+      expect(events).toContain("finish:save");
+    } finally {
+      await ctx.close();
+    }
+  }, 60_000);
+
+  test("generateOne auto-logs in an account, extends 25y cookies, and handles Recent Work reuse", async () => {
+    process.chdir(sandbox);
+    const { defaultConfig } = await import(`${pathToFileURL(path.join(sandbox, "src/config.ts")).href}?t=${Date.now()}`);
+    const { generateOne, launch } = await import(`${pathToFileURL(path.join(sandbox, "src/run.ts")).href}?t=${Date.now()}`);
+    const { addAccount, extendContextCookies25Years, resolveProfileDir } = await import(
+      `${pathToFileURL(path.join(sandbox, "src/accounts.ts")).href}?t=${Date.now()}`
+    );
+
+    const { account } = addAccount({ email: "pool1@example.com", password: "pw1", label: "Pool 1" });
+    const profileDir = resolveProfileDir(account);
+
+    const cfg = defaultConfig();
+    cfg.url = `${pixii.url}/listing-builder?requireAuth=1`;
+    cfg.selectors.recentWorkItem = "";
+    cfg.videoFormats = [];
+    cfg.timing.settleMs = 100;
+
+    const ctx = await launch(false, 1280, 800, profileDir);
+    try {
+      const res = await generateOne(ctx, cfg, "B0MOCK1234", path.join(sandbox, "out"), false, "", () => {}, account);
+      expect(res.carousels).toEqual(["carousels/01-carousel.png", "carousels/02-carousel.jpg"]);
+      expect(res.reels).toEqual([]);
+      expect(res.files).toEqual(["carousels/01-carousel.png", "carousels/02-carousel.jpg"]);
+      const cookiesCount = await extendContextCookies25Years(ctx, profileDir);
+      expect(cookiesCount).toBeGreaterThan(0);
+      const session = JSON.parse(await readFile(path.join(profileDir, "session.json"), "utf8"));
+      expect(session.cookies[0].expires).toBeGreaterThan(Math.floor(Date.now() / 1000) + 20 * 365 * 24 * 3600);
+      expect(pixii.stats().logins).toContain("pool1@example.com");
+    } finally {
+      await ctx.close();
+    }
+
+    // Recent Work reuse returns didGenerate = false when 0 new videos run
+    const cfgReuse = defaultConfig();
+    cfgReuse.url = `${pixii.url}/listing-builder?recent=1`;
+    cfgReuse.videoFormats = [];
+    cfgReuse.timing.settleMs = 100;
+    const ctx2 = await launch(false, 1280, 800, path.join(sandbox, ".browser-profile"));
+    try {
+      const res2 = await generateOne(ctx2, cfgReuse, "B0MOCK1234", path.join(sandbox, "out"), false);
+      expect(res2.reused).toBe(true);
+      expect(res2.didGenerate).toBe(false);
+    } finally {
+      await ctx2.close();
+    }
+  }, 60_000);
+});
+
+describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
+  let sandbox = "";
+  let port = 0;
+  let serverProc: ReturnType<typeof Bun.spawn> | null = null;
+  let assets: { png: Buffer; jpg: Buffer; mp4: Buffer };
+  let pixii: Awaited<ReturnType<typeof startMockPixii>>;
+
+  beforeAll(async () => {
+    sandbox = await createIsolatedProject();
+    assets = await makeSampleAssets();
+    pixii = await startMockPixii(assets);
+
+    const runDir = path.join(sandbox, "out", "20261128-120000-b0test1234");
+    await mkdir(runDir, { recursive: true });
+    await writeFile(path.join(runDir, "01-result.png"), assets.png);
+    await writeFile(path.join(runDir, "01-result.ig.jpg"), assets.jpg); // should be ignored by listRuns!
+    await writeFile(path.join(runDir, "02-result.webp"), assets.png); // should be classified as image!
+    await writeFile(path.join(runDir, "03-result.mp4"), assets.mp4);
+    await writeFile(
+      path.join(runDir, "meta.json"),
+      JSON.stringify({
+        input: "B0TEST1234",
+        prompt: "B0TEST1234",
+        country: "IN",
+        site: "Pixii — Listing Builder",
+        savedAt: "2026-11-28T12:00:00.000Z",
+        files: ["01-result.png", "02-result.webp", "03-result.mp4"],
+      }),
+    );
+
+    // Seed a structured multi-generation ASIN: two independent generations with separated carousels/ and reels/
+    const multiGen1 = path.join(sandbox, "out", "B0MULTI999", "20261127-100000");
+    await mkdir(path.join(multiGen1, "carousels"), { recursive: true });
+    await mkdir(path.join(multiGen1, "reels"), { recursive: true });
+    await writeFile(path.join(multiGen1, "carousels", "01-carousel.png"), assets.png);
+    await writeFile(path.join(multiGen1, "reels", "01-reel.mp4"), assets.mp4);
+    await writeFile(
+      path.join(multiGen1, "meta.json"),
+      JSON.stringify({
+        input: "B0MULTI999",
+        asin: "B0MULTI999",
+        generationId: "20261127-100000",
+        savedAt: "2026-11-27T10:00:00.000Z",
+      }),
+    );
+
+    const multiGen2 = path.join(sandbox, "out", "B0MULTI999", "20261128-110000");
+    await mkdir(path.join(multiGen2, "carousels"), { recursive: true });
+    await mkdir(path.join(multiGen2, "reels"), { recursive: true });
+    await writeFile(path.join(multiGen2, "carousels", "01-carousel.jpg"), assets.jpg);
+    await writeFile(path.join(multiGen2, "carousels", "02-carousel.png"), assets.png);
+    await writeFile(path.join(multiGen2, "reels", "01-reel.mp4"), assets.mp4);
+    await writeFile(
+      path.join(multiGen2, "meta.json"),
+      JSON.stringify({
+        input: "B0MULTI999",
+        asin: "B0MULTI999",
+        generationId: "20261128-110000",
+        savedAt: "2026-11-28T11:00:00.000Z",
+      }),
+    );
+
+    const scrapeDir = path.join(sandbox, "out", "scrape");
+    await mkdir(scrapeDir, { recursive: true });
+    await writeFile(
+      path.join(scrapeDir, "B0TEST1234.json"),
+      JSON.stringify({
+        asin: "B0TEST1234",
+        url: "https://www.amazon.in/dp/B0TEST1234",
+        scrapedAt: "2026-11-28T11:50:00.000Z",
+        summary: {
+          asin: "B0TEST1234",
+          title: "Test Stainless Steel Strainer",
+          brand: "AUREON",
+          url: "https://www.amazon.in/dp/B0TEST1234",
+          scrapedAt: "2026-11-28T11:50:00.000Z",
+          price: 265,
+          currency: "₹",
+          listPrice: 699,
+          inStock: true,
+          stockText: "In stock",
+          stars: 4.7,
+          reviews: 42,
+          category: "Home > Hardware",
+          thumbnail: "",
+          imageCount: 0,
+          seller: "AUREON",
+        },
+        item: {
+          features: ["Rust-resistant steel", "Tool-free fit"],
+          attributes: [{ key: "Material", value: "Stainless Steel" }],
+          description: "Detailed description for E2E test.",
+        },
+      }),
+    );
+
+    // Point sandbox server config to mock Pixii without video formats for fast server rotation test
+    await writeFile(
+      path.join(sandbox, "config.local.json"),
+      JSON.stringify({
+        name: "Mock Pixii",
+        url: `${pixii.url}/listing-builder`,
+        country: "IN",
+        selectors: {
+          recentWorkItem: "",
+        },
+        videoFormats: [],
+      }),
+    );
+
+    port = await new Promise<number>((resolve) => {
+      const s = http.createServer();
+      s.listen(0, "127.0.0.1", () => {
+        const p = (s.address() as { port: number }).port;
+        s.close(() => resolve(p));
+      });
+    });
+
+    serverProc = Bun.spawn([BUN_BIN, "run", "src/server.ts"], {
+      cwd: sandbox,
+      env: { ...process.env, PORT: String(port), PIXII_HEADLESS: "1", META_ACCESS_TOKEN: "", GEMINI_API_KEY: "", GROQ_API_KEY: "", APIFY_TOKEN: "" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/api/state`);
+        if (res.ok) break;
+      } catch {
+        // retry
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }, 30_000);
+
+  afterAll(async () => {
+    await fetch(`http://127.0.0.1:${port}/api/browser/close`, { method: "POST" }).catch(() => {});
+    serverProc?.kill();
+    await serverProc?.exited.catch(() => {});
+    await new Promise((r) => setTimeout(r, 400));
+    await pixii?.close();
+    if (sandbox) await rm(sandbox, { recursive: true, force: true });
+  });
+
+  test("HTTP API fixes: scrape excluded, .ig.jpg ignored, .webp=image, caption uses cached scrape", async () => {
+    const base = `http://127.0.0.1:${port}`;
+
+    const results = await (await fetch(`${base}/api/results`)).json();
+    // out/scrape must NOT appear in /api/results
+    expect(results.some((r: any) => r.id === "scrape")).toBe(false);
+
+    const run = results.find((r: any) => r.id === "20261128-120000-b0test1234");
+    expect(run).toBeDefined();
+    expect(run.files.some((f: any) => f.name === "01-result.ig.jpg")).toBe(false);
+    expect(run.files.find((f: any) => f.name === "02-result.webp")?.kind).toBe("image");
+    expect(run.carousels.map((f: any) => f.name)).toEqual(["01-result.png", "02-result.webp"]);
+    expect(run.reels.map((f: any) => f.name)).toEqual(["03-result.mp4"]);
+
+    // Duplicate ASIN generation (B0MULTI999/20261127-100000) is auto-removed, keeping ONLY the latest 1 per ASIN
+    const lib = await (await fetch(`${base}/api/library`)).json();
+    const multiEntry = lib.find((e: any) => e.asin === "B0MULTI999");
+    expect(multiEntry?.generationCount).toBe(1);
+    expect(multiEntry?.generations.map((g: any) => g.runId)).toEqual(["B0MULTI999/20261128-110000"]);
+    expect(multiEntry?.generations[0].carousels.map((f: any) => f.name)).toEqual([
+      "carousels/01-carousel.jpg",
+      "carousels/02-carousel.png",
+    ]);
+    expect(multiEntry?.generations[0].reels.map((f: any) => f.name)).toEqual(["reels/01-reel.mp4"]);
+    expect(existsSync(path.join(sandbox, "out", "B0MULTI999", "20261127-100000"))).toBe(false);
+    expect(existsSync(path.join(sandbox, "out", "B0MULTI999", "20261128-110000"))).toBe(true);
+
+    const traversal = await fetch(`${base}/api/media?p=${encodeURIComponent("../package.json")}`);
+    expect(traversal.status).toBe(403);
+
+    // Byte-range 206 streaming for media/videos (including nested ASIN/gen/reels path)
+    const rangeRes = await fetch(`${base}/api/media?p=${encodeURIComponent("20261128-120000-b0test1234/03-result.mp4")}`, {
+      headers: { range: "bytes=0-1023" },
+    });
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get("content-range")).toContain("bytes 0-1023/");
+
+    // Reel publish validation rejects images; Carousel publish validation rejects videos
+    const badReelImg = await fetch(`${base}/api/instagram/publish`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ runId: "20261128-120000-b0test1234", mode: "reel", files: ["01-result.png"], caption: "hi" }),
+    });
+    expect(badReelImg.status).toBe(400);
+
+    const badCarouselVid = await fetch(`${base}/api/instagram/publish`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        runId: "B0MULTI999/20261128-110000",
+        mode: "carousel",
+        files: ["carousels/01-carousel.jpg", "reels/01-reel.mp4"],
+        caption: "hi",
+      }),
+    });
+    expect(badCarouselVid.status).toBe(400);
+    expect((await badCarouselVid.json()).error).toContain("generated images only");
+
+    // Structured nested runId + carousels/ path passes format validation up to IG auth
+    const structuredValid = await fetch(`${base}/api/instagram/publish`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        runId: "B0MULTI999/20261128-110000",
+        mode: "carousel",
+        files: ["carousels/01-carousel.jpg"],
+        caption: "hi",
+      }),
+    });
+    expect(structuredValid.status).toBe(400);
+    expect((await structuredValid.json()).error).toContain("Connect an Instagram account first");
+
+    // Caption endpoint without product name automatically pulls title & Apify facts from cached out/scrape/B0TEST1234.json
+    const capRes = await fetch(`${base}/api/caption`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ asin: "B0TEST1234", count: 2, mode: "reel" }),
+    });
+    const capJson = await capRes.json();
+    expect(capJson.provider).toBe("template");
+    expect(capJson.product).toBe("Test Stainless Steel Strainer");
+    expect(capJson.usedScrape).toBe(true);
+    expect(capJson.cta).toContain("B0TEST1234");
+    expect(capJson.scrape?.summary?.brand).toBe("AUREON");
+    expect(capJson.text).toContain("Watch it in action");
+  });
+
+  test("Playwright UI E2E exercises Accounts pool, Scrape, History, Content, Posts, and Settings", async () => {
+    const base = `http://127.0.0.1:${port}`;
+    const browser = await chromium.launch({ headless: true });
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+      page.on("console", (msg) => {
+        if (msg.type() === "error") consoleErrors.push(msg.text());
+      });
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+
+      await page.goto(base, { waitUntil: "networkidle" });
+      await page.waitForSelector("#status.ok");
+
+      // 1. Accounts view: add two accounts, verify Next up badge, rotate manually
+      await page.click('button[data-goto="accounts"]');
+      await page.waitForSelector("#viewAccounts:not([hidden])");
+      await page.fill("#accLabel", "Pixii One");
+      await page.fill("#accEmail", "one@example.com");
+      await page.fill("#accPass", "secret1");
+      await page.click('#accAddForm button[type="submit"]');
+      await page.waitForSelector(".acc-card");
+
+      await page.fill("#accLabel", "Pixii Two");
+      await page.fill("#accEmail", "two@example.com");
+      await page.click('#accAddForm button[type="submit"]');
+      await page.waitForFunction(() => document.querySelectorAll(".acc-card").length === 2);
+
+      // Next up is Pixii One initially -> click Switch next -> becomes Pixii Two
+      expect(await page.textContent(".acc-card.next")).toContain("Pixii One");
+      await page.click("#accRotateBtn");
+      await page.waitForFunction(() => document.querySelector(".acc-card.next")?.textContent?.includes("Pixii Two"));
+
+      // Mark Pixii Two as Used -> shows Used badge & auto-switches Next up back to Pixii One; Mark unused resets it
+      await page.locator(".acc-card", { hasText: "Pixii Two" }).locator(".acc-used-btn").click();
+      await page.waitForFunction(() => document.querySelector(".acc-card.next")?.textContent?.includes("Pixii One"));
+      expect(await page.locator(".acc-card", { hasText: "Pixii Two" }).locator(".chip.used").textContent()).toBe("Used");
+      await page.locator(".acc-card", { hasText: "Pixii Two" }).locator(".acc-used-btn").click();
+      await page.waitForFunction(() => document.querySelectorAll(".chip.used").length === 0);
+
+      // 2. Amazon Scraping Studio
+      await page.click('button[data-goto="scrape"]');
+      await page.waitForSelector("#viewScrape:not([hidden])");
+      expect(await page.textContent("#scrapeDetail")).toContain("Test Stainless Steel Strainer");
+
+      // 3. History must NOT contain "scrape" and keeps only the latest generation per ASIN
+      await page.click('button[data-goto="history"]');
+      await page.waitForSelector("#viewHistory:not([hidden])");
+      expect(await page.locator("#asinCards .asin-group").count()).toBe(2);
+      const historyTitles = await page.locator("#asinCards .aitem").allTextContents();
+      expect(historyTitles).toEqual(["B0TEST1234", "B0MULTI999"]);
+
+      // Open Types -> Images (2 images: png + webp!) -> Select + Lightbox
+      await page.locator("#asinCards .acard", { hasText: "B0TEST1234" }).click();
+      await page.waitForSelector("#viewTypes:not([hidden])");
+      await page.locator("#typeCards .tcard", { hasText: "Images" }).click();
+      await page.waitForSelector("#viewContent:not([hidden])");
+      expect(await page.locator("#grid .tile").count()).toBe(2);
+
+      await page.locator("#grid .tile").first().click();
+      expect(await page.locator("#strip .scard").count()).toBe(1);
+      await page.locator("#grid .tile .peek").first().click();
+      await page.waitForSelector("#lightbox:not([hidden])");
+      await page.locator("#lightbox").click({ position: { x: 10, y: 10 } });
+      await page.waitForSelector("#lightbox[hidden]", { state: "attached" });
+
+      // Content -> Compose Carousel bridge transfers selection into Posts Carousel mode
+      await page.click("#sendToPosts");
+      await page.waitForSelector("#viewPosts:not([hidden])");
+      expect(await page.locator("#postStrip .scard").count()).toBe(1);
+
+      // Top ASIN product info card renders Apify data for AI captions & CTA
+      const asinCardText = await page.textContent("#asinCard");
+      expect(asinCardText).toContain("Test Stainless Steel Strainer");
+      expect(asinCardText).toContain("AUREON");
+      expect(await page.textContent("#asinBullets")).toContain("Rust-resistant steel");
+
+      // 4. Posts composer: Carousel strictly excludes videos (only images); drag/reorder + AI caption + Reel mode + separate ASIN generations
+      expect(await page.locator("#postGrid .tile").count()).toBe(2);
+      expect(await page.locator("#postGrid .tile.video").count()).toBe(0);
+      await page.locator("#postGrid .tile").nth(1).dragTo(page.locator("#postStrip"));
+      expect(await page.locator("#postStrip .scard").count()).toBe(2);
+      const beforeOrder = await page.locator("#postStrip .scard img").evaluateAll((els) => els.map((e) => (e as HTMLImageElement).alt));
+      await page.locator("#postStrip .scard").nth(1).dragTo(page.locator("#postStrip .scard").nth(0));
+      const afterOrder = await page.locator("#postStrip .scard img").evaluateAll((els) => els.map((e) => (e as HTMLImageElement).alt));
+      expect(afterOrder).toEqual([beforeOrder[1], beforeOrder[0]]);
+
+      await page.click("#aiCaption");
+      await page.waitForFunction(() => (document.getElementById("caption") as HTMLTextAreaElement).value.includes("swipe through"));
+      expect(await page.textContent("#publish")).toBe("Publish Carousel to Instagram");
+      expect(await page.isDisabled("#publish")).toBe(true);
+      expect(await page.isVisible("#pubBlocker")).toBe(true);
+      expect(await page.textContent("#pubBlocker")).toContain("Instagram is not connected");
+      expect(await page.isVisible("#pubReconnectBtn")).toBe(true);
+
+      // Switch to Reel mode -> inline video player + Reel AI caption + independent draft preserved
+      await page.click("#tabReel");
+      await page.waitForSelector("#reelPane:not([hidden])");
+      expect(await page.locator("#reelPlayerWrap video").count()).toBe(1);
+      await page.click("#aiCaption");
+      await page.waitForFunction(() => (document.getElementById("caption") as HTMLTextAreaElement).value.includes("Watch it in action"));
+      expect(await page.textContent("#publish")).toBe("Publish Reel to Instagram");
+
+      // Switching back to Carousel keeps carousel caption intact
+      await page.click("#tabCarousel");
+      expect(await page.inputValue("#caption")).toContain("swipe through");
+
+      // Auto-deduped ASIN keeps only the latest generation (20261128-110000) in #postList
+      const multiBtns = page.locator('#postList .pgroup[data-asin="B0MULTI999"] .pitem');
+      expect(await multiBtns.count()).toBe(1);
+      await multiBtns.first().click();
+      expect(await page.locator("#postGrid .tile").count()).toBe(2);
+      expect(await page.textContent("#composerGen")).toContain("20261128-110000");
+
+      // 5. Settings drawer: Save button is directly visible WITHOUT opening Advanced
+      await page.click("#openSettings");
+      await page.waitForSelector("#drawer:not([hidden])");
+      await page.fill("#fVideoFormats", "Listing Video");
+      expect(await page.isVisible("#saveCfg")).toBe(true);
+      await page.click("#saveCfg");
+      await page.waitForSelector("#drawer[hidden]", { state: "attached" });
+
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 45_000);
+
+  test("CLI src/index.ts accounts & check work cleanly", () => {
+    const checkProc = Bun.spawnSync([BUN_BIN, "run", "src/index.ts", "check"], { cwd: sandbox });
+    expect(checkProc.exitCode).toBe(0);
+    expect(checkProc.stdout.toString()).toContain("Config looks complete");
+
+    const accProc = Bun.spawnSync([BUN_BIN, "run", "src/index.ts", "accounts", "list"], { cwd: sandbox });
+    expect(accProc.exitCode).toBe(0);
+    expect(accProc.stdout.toString()).toContain("Auto-rotate after new generation");
+  });
+
+  test("server startRun automatically switches Pixii account for each generation", async () => {
+    const base = `http://127.0.0.1:${port}`;
+    await fetch(`${base}/api/config`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ videoFormats: [] }),
+    });
+    const accCheck = await (await fetch(`${base}/api/accounts`)).json();
+    if (!accCheck.accounts.some((a: any) => a.id === "one")) {
+      await fetch(`${base}/api/accounts`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ label: "Pixii One", email: "one@example.com", password: "secret1" }),
+      });
+      await fetch(`${base}/api/accounts`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ label: "Pixii Two", email: "two@example.com" }),
+      });
+    }
+
+    async function runAndWait(asin: string) {
+      const start = await fetch(`${base}/api/run`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ items: [asin] }),
+      });
+      expect(start.status).toBe(202);
+      const deadline = Date.now() + 90_000;
+      let lastState: any = null;
+      while (Date.now() < deadline) {
+        const st = await (await fetch(`${base}/api/state`)).json();
+        lastState = st;
+        if (!st.running && st.progress?.item === asin && st.progress?.phase !== "running") return st;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      throw new Error(`Timed out waiting for ${asin}: ${JSON.stringify(lastState?.progress)}`);
+    }
+
+    const s1 = await runAndWait("B0AUTO1111");
+    expect(s1.progress.phase).toBe("done");
+    expect(s1.browser.open).toBe(false);
+    expect(s1.accounts.accounts.find((a: any) => a.id === "one")?.status).toBe("used");
+    expect(s1.accounts.activeAccountId).toBe("two");
+
+    // Verify background generation in UI: Start ASIN on Home -> Progress keeps .rail visible & offers Posts/Home background switch -> user uses Posts & Home freely while generating
+    const uiBrowser = await chromium.launch({ headless: true });
+    try {
+      const uiPage = await uiBrowser.newPage({ viewport: { width: 1280, height: 860 } });
+      await uiPage.goto(base, { waitUntil: "networkidle" });
+      await uiPage.fill("#asin", "B0AUTO2222");
+      await uiPage.click("#generate");
+      await uiPage.waitForSelector("#viewProgress:not([hidden])");
+
+      // Rail stays visible and background action buttons work while running
+      expect(await uiPage.isVisible("#rail")).toBe(true);
+      expect(await uiPage.isVisible("#pBgPosts")).toBe(true);
+      expect(await uiPage.isVisible("#pBgHome")).toBe(true);
+
+      // Navigate back to Home -> live background card is visible
+      await uiPage.click("#pBgHome");
+      await uiPage.waitForSelector("#viewStart:not([hidden])");
+      expect(await uiPage.isVisible("#bgRunCard")).toBe(true);
+
+      // Navigate to Posts while generating in background -> edit caption without getting yanked back to Progress
+      await uiPage.click("#bgRunPosts");
+      await uiPage.waitForSelector("#viewPosts:not([hidden])");
+      await uiPage.fill("#caption", "Typing while B0AUTO2222 generates in background");
+      await uiPage.waitForTimeout(800);
+      expect(await uiPage.isVisible("#viewPosts")).toBe(true);
+      expect(await uiPage.inputValue("#caption")).toBe("Typing while B0AUTO2222 generates in background");
+
+      // Wait for background generation to finish without leaving Posts, then verify new ASIN appears in #postList and draft stayed intact
+      const deadline2 = Date.now() + 90_000;
+      let s2: any = null;
+      while (Date.now() < deadline2) {
+        s2 = await (await fetch(`${base}/api/state`)).json();
+        if (!s2.running && s2.progress?.item === "B0AUTO2222" && s2.progress?.phase !== "running") break;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      expect(s2?.progress?.phase).toBe("done");
+      expect(s2?.browser?.open).toBe(false);
+      expect(s2?.accounts?.accounts?.find((a: any) => a.id === "two")?.status).toBe("used");
+      expect(s2?.accounts?.activeAccountId).toBeNull();
+
+      await uiPage.waitForFunction(() => Boolean(document.querySelector('#postList .pgroup[data-asin="B0AUTO2222"]')));
+      expect(await uiPage.inputValue("#caption")).toBe("Typing while B0AUTO2222 generates in background");
+    } finally {
+      await uiBrowser.close();
+    }
+
+    const lib = await (await fetch(`${base}/api/library`)).json();
+    const g1 = lib.find((e: any) => e.asin === "B0AUTO1111")?.generations[0];
+    const g2 = lib.find((e: any) => e.asin === "B0AUTO2222")?.generations[0];
+    const m1 = JSON.parse(await readFile(path.join(sandbox, "out", g1.runId, "meta.json"), "utf8"));
+    const m2 = JSON.parse(await readFile(path.join(sandbox, "out", g2.runId, "meta.json"), "utf8"));
+    expect(m1.account.id).toBe("one");
+    expect(m2.account.id).toBe("two");
+  }, 180_000);
+
+  test("Assistant chatbot adds account mails, checks status, and starts ASIN generation via UI", async () => {
+    const base = `http://127.0.0.1:${port}`;
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+      await page.goto(base, { waitUntil: "networkidle" });
+
+      await page.click('button[data-goto="chat"]');
+      await page.waitForSelector("#viewChat:not([hidden])");
+
+      // 1. Add accounts pool via pasted lines in chat
+      await page.fill("#chatInput", "chat1@example.com:pw1\nchat2@example.com:pw2");
+      await page.click("#chatSendBtn");
+      await page.waitForFunction(() => document.querySelector("#chatFeed")?.textContent?.includes("added 2 mail"));
+
+      const poolState = await (await fetch(`${base}/api/accounts`)).json();
+      expect(poolState.accounts.some((a: any) => a.email === "chat1@example.com")).toBe(true);
+      expect(poolState.accounts.some((a: any) => a.email === "chat2@example.com")).toBe(true);
+
+      // 2. Ask status via chat
+      await page.fill("#chatInput", "status");
+      await page.click("#chatSendBtn");
+      await page.waitForFunction(() => document.querySelector("#chatFeed")?.textContent?.includes("B0AUTO2222"));
+
+      // 3. Trigger generation via chat and confirm it runs on chat1@example.com then marks chat1 used
+      await page.fill("#chatInput", "generate B0CHAT3333");
+      await page.click("#chatSendBtn");
+      await page.waitForFunction(() => document.querySelector("#chatFeed")?.textContent?.includes("B0CHAT3333"));
+
+      const deadline = Date.now() + 90_000;
+      let st: any = null;
+      while (Date.now() < deadline) {
+        st = await (await fetch(`${base}/api/state`)).json();
+        if (!st.running && st.progress?.item === "B0CHAT3333" && st.progress?.phase !== "running") break;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      expect(st?.progress?.phase).toBe("done");
+      expect(st?.accounts?.accounts?.find((a: any) => a.email === "chat1@example.com")?.status).toBe("used");
+      expect(st?.accounts?.activeAccountId).toBe("chat2");
+
+      // 4. Reset chat
+      await page.click("#chatResetBtn");
+      await page.waitForFunction(() => document.querySelectorAll("#chatFeed .cmsg").length === 0);
+    } finally {
+      await browser.close();
+    }
+  }, 150_000);
+
+  test("Published Reels Auto-DM shows only published Reels, maps links via UI/API, and rejects unpublished items", async () => {
+    const base = `http://127.0.0.1:${port}`;
+    const lib = await (await fetch(`${base}/api/library`)).json();
+    const g1 = lib.find((e: any) => e.asin === "B0AUTO1111")?.generations[0];
+    expect(g1).toBeDefined();
+
+    // Write one published Carousel and one published Reel to g1/published.json while leaving B0AUTO2222 unpublished
+    await mkdir(path.join(sandbox, "out", g1.runId, "reels"), { recursive: true });
+    await writeFile(path.join(sandbox, "out", g1.runId, "reels", "01-reel.mp4"), assets.mp4);
+    await writeFile(
+      path.join(sandbox, "out", g1.runId, "published.json"),
+      JSON.stringify([
+        {
+          publishedAt: "2026-11-29T10:00:00.000Z",
+          mode: "carousel",
+          username: "aurnecom",
+          mediaId: "carousel_only_111",
+          permalink: "https://instagram.com/p/car111",
+          files: ["carousels/01-carousel.png"],
+          caption: "Carousel",
+        },
+        {
+          publishedAt: "2026-11-29T10:05:00.000Z",
+          mode: "reel",
+          username: "aurnecom",
+          mediaId: "reel_pub_999",
+          permalink: "https://instagram.com/reel/reel999",
+          files: ["reels/01-reel.mp4"],
+          caption: "Reel for B0AUTO1111",
+        },
+      ]),
+    );
+
+    const apiList = await (await fetch(`${base}/api/autodm`)).json();
+    expect(apiList.reels.map((r: any) => r.mediaId)).toEqual(["reel_pub_999"]);
+
+    // Reject mapping an unpublished / unknown reel
+    const badRule = await fetch(`${base}/api/autodm/rule`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mediaId: "unpublished_reel_0", link: "https://amazon.in/dp/B0AUTO2222" }),
+    });
+    expect(badRule.status).toBe(404);
+
+    // Map per-Reel link via Playwright UI
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+      await page.goto(base, { waitUntil: "networkidle" });
+      await page.click('button[data-goto="autodm"]');
+      await page.waitForSelector("#viewAutoDm:not([hidden])");
+      await page.waitForSelector('.dm-card[data-media-id="reel_pub_999"]');
+
+      const card = page.locator('.dm-card[data-media-id="reel_pub_999"]');
+      await card.locator(".dm-gen-btn").click();
+      await page.waitForFunction(() => document.querySelector("#dmNote")?.textContent?.includes("Generated"));
+      const v1 = await card.locator(".dm-msg-1").inputValue();
+      const v2 = await card.locator(".dm-msg-2").inputValue();
+      const creplyVal = await card.locator(".dm-creply-input").inputValue();
+      expect(v1).toContain("{name}");
+      expect(v1).toContain("{link}");
+      expect(v1.toLowerCase()).toContain("regards");
+      expect(v2).toContain("{name}");
+      expect(v2).toContain("{link}");
+      expect(v2.toLowerCase()).toContain("regards");
+      expect(creplyVal).toContain("{name}");
+      expect(await card.locator(".dm-creply-enabled").isChecked()).toBe(true);
+
+      await card.locator(".dm-link-input").fill("https://www.amazon.in/dp/B0AUTO1111");
+      await card.locator(".dm-kw-input").fill("link, price");
+      await card.locator(".dm-save-btn").click();
+      await page.waitForFunction(() => document.querySelector("#dmNote")?.textContent?.includes("Saved Auto-DM link"));
+
+      const saved = await (await fetch(`${base}/api/autodm`)).json();
+      expect(saved.state.rules.reel_pub_999.link).toBe("https://www.amazon.in/dp/B0AUTO1111");
+      expect(saved.state.rules.reel_pub_999.keywords).toEqual(["link", "price"]);
+      expect(saved.state.rules.reel_pub_999.variations.length).toBe(2);
+      expect(saved.state.rules.reel_pub_999.commentReplyEnabled).toBe(true);
+      expect(saved.state.rules.reel_pub_999.commentReplies.length).toBeGreaterThanOrEqual(2);
+      expect(saved.state.rules.reel_pub_999.enabled).toBe(true);
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
+
+  test("Parallel batch runs multiple ASINs simultaneously across distinct Pixii accounts without locking UI", async () => {
+    const base = `http://127.0.0.1:${port}`;
+    // Mark earlier leftover unused pool accounts used so par1 & par2 are clean test subjects
+    const curPool = await (await fetch(`${base}/api/accounts`)).json();
+    for (const acc of curPool.accounts) {
+      if (acc.status !== "used") {
+        await fetch(`${base}/api/accounts/update`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: acc.id, status: "used" }),
+        });
+      }
+    }
+    const addRes = await fetch(`${base}/api/accounts`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ bulk: "par1@example.com:pw1\npar2@example.com:pw2" }),
+    });
+    expect(addRes.ok).toBe(true);
+
+    const uiBrowser = await chromium.launch({ headless: true });
+    try {
+      const page = await uiBrowser.newPage({ viewport: { width: 1280, height: 860 } });
+      await page.goto(base, { waitUntil: "networkidle" });
+      await page.click("#batchBox summary");
+      await page.fill("#batchAsins", "B0PAR11111\nB0PAR22222");
+      await page.selectOption("#concurrencySel", "2");
+      await page.click("#batchStartBtn");
+
+      // Both ASINs must become active in parallel (2 workers + 2 open browser contexts + distinct accountIds)
+      await page.waitForSelector("#bgRunCard:not([hidden])");
+      const deadline = Date.now() + 120_000;
+      let sawOverlap = false;
+      let finalState: any = null;
+      while (Date.now() < deadline) {
+        const st = await (await fetch(`${base}/api/state`)).json();
+        finalState = st;
+        const parJobs = (st.jobs ?? []).filter((j: any) => j.asin === "B0PAR11111" || j.asin === "B0PAR22222");
+        if (parJobs.filter((j: any) => j.phase === "running").length === 2) {
+          const ids = new Set(parJobs.map((j: any) => j.accountId).filter(Boolean));
+          if (ids.size === 2 && (st.browser?.count ?? 0) === 2) sawOverlap = true;
+        }
+        if (parJobs.length === 2 && parJobs.every((j: any) => j.phase === "done") && !st.running) break;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+
+      if (!sawOverlap) {
+        throw new Error(
+          `Expected 2 overlapping parallel workers; finalState=${JSON.stringify({
+            running: finalState?.running,
+            runningCount: finalState?.runningCount,
+            queuedCount: finalState?.queuedCount,
+            concurrency: finalState?.concurrency,
+            browser: finalState?.browser,
+            jobs: finalState?.jobs?.map((j: any) => ({
+              asin: j.asin,
+              phase: j.phase,
+              acc: j.accountId,
+              note: j.note,
+              err: j.error,
+              startedAt: j.startedAt,
+              finishedAt: j.finishedAt,
+            })),
+            accounts: finalState?.accounts?.accounts?.map((a: any) => ({ id: a.id, status: a.status, err: a.lastError })),
+          })}`,
+        );
+      }
+      expect(sawOverlap).toBe(true);
+      const j1 = finalState.jobs.find((j: any) => j.asin === "B0PAR11111");
+      const j2 = finalState.jobs.find((j: any) => j.asin === "B0PAR22222");
+      expect(j1?.phase).toBe("done");
+      expect(j2?.phase).toBe("done");
+      expect(j1?.accountId).not.toBe(j2?.accountId);
+
+      // UI stays on Home with parallel job cards rendered
+      expect(await page.isVisible("#viewStart")).toBe(true);
+      await page.waitForFunction(() => document.querySelectorAll("#bgJobsList .bgjob.done").length >= 2);
+      expect(finalState.browser?.open).toBe(false);
+    } finally {
+      await uiBrowser.close();
+    }
+
+    const lib = await (await fetch(`${base}/api/library`)).json();
+    const g1 = lib.find((e: any) => e.asin === "B0PAR11111")?.generations[0];
+    const g2 = lib.find((e: any) => e.asin === "B0PAR22222")?.generations[0];
+    expect(g1?.carousels.length).toBeGreaterThan(0);
+    expect(g2?.carousels.length).toBeGreaterThan(0);
+    const m1 = JSON.parse(await readFile(path.join(sandbox, "out", g1.runId, "meta.json"), "utf8"));
+    const m2 = JSON.parse(await readFile(path.join(sandbox, "out", g2.runId, "meta.json"), "utf8"));
+    expect(m1.account.email).not.toBe(m2.account.email);
+  }, 180_000);
+
+  test("supports up to 5 parallel workers, verifies incomplete runs, repairs saved URLs, and reruns to complete", async () => {
+    const base = `http://127.0.0.1:${port}`;
+
+    // 1. Default max concurrency is 5 and UI dropdown exposes 1..5 with 5 selected
+    const concRes = await fetch(`${base}/api/concurrency`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ concurrency: 5 }),
+    });
+    expect(concRes.status).toBe(200);
+    const concState = await concRes.json();
+    expect(concState.concurrency).toBe(5);
+
+    const clampTest = await fetch(`${base}/api/concurrency`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ concurrency: 9 }),
+    });
+    expect((await clampTest.json()).concurrency).toBe(5);
+
+    // 2. Incomplete run with recoverable mediaUrl (gen-2.jpg & reels missing on disk) repairs cleanly with 0 Pixii runs
+    await fetch(`${base}/api/config`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ videoFormats: ["Talking UGC", "Listing Video"] }),
+    });
+
+    const curLib = await (await fetch(`${base}/api/library`)).json();
+    const sampleGen = curLib.find((x: any) => x.asin === "B0PAR11111")?.generations[0];
+    const samplePng = await readFile(path.join(sandbox, "out", sampleGen.runId, "carousels", "01-carousel.png"));
+
+    const repairDir = path.join(sandbox, "out", "B0FIXURL11", "20261129-100000");
+    await mkdir(path.join(repairDir, "carousels"), { recursive: true });
+    await mkdir(path.join(repairDir, "reels"), { recursive: true });
+    await writeFile(path.join(repairDir, "carousels", "01-carousel.png"), samplePng);
+    await writeFile(
+      path.join(repairDir, "meta.json"),
+      JSON.stringify({
+        asin: "B0FIXURL11",
+        generationId: "20261129-100000",
+        savedAt: "2026-11-29T10:00:00.000Z",
+        mediaUrls: [`${pixii.url}/media/gen-1.png`, `${pixii.url}/media/gen-2.jpg`, `${pixii.url}/media/vid-1.mp4`, `${pixii.url}/media/vid-2.mp4`],
+        carousels: ["carousels/01-carousel.png"],
+        reels: [],
+      }),
+    );
+
+    const repairRes = await fetch(`${base}/api/runs/verify`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ asin: "B0FIXURL11", autoQueue: false }),
+    });
+    expect(repairRes.status).toBe(200);
+    const repairJson = await repairRes.json();
+    expect(repairJson.repairedFiles).toBe(3);
+    const fixedEntry = repairJson.library.find((e: any) => e.asin === "B0FIXURL11")?.generations[0];
+    expect(fixedEntry?.verification?.complete).toBe(true);
+    expect(fixedEntry?.carousels.length).toBe(2);
+    expect(fixedEntry?.reels.length).toBe(2);
+
+    // 3. Another incomplete run (no video URLs at all) triggers rerun from History UI to produce 2 reels
+    const rerunDir = path.join(sandbox, "out", "B0RERUN999", "20261129-100000");
+    await mkdir(path.join(rerunDir, "carousels"), { recursive: true });
+    await mkdir(path.join(rerunDir, "reels"), { recursive: true });
+    await writeFile(path.join(rerunDir, "carousels", "01-carousel.png"), samplePng);
+    await writeFile(
+      path.join(rerunDir, "meta.json"),
+      JSON.stringify({
+        asin: "B0RERUN999",
+        generationId: "20261129-100000",
+        savedAt: "2026-11-29T10:00:00.000Z",
+        mediaUrls: [`${pixii.url}/media/gen-1.png`, `${pixii.url}/media/gen-2.jpg`],
+        carousels: ["carousels/01-carousel.png"],
+        reels: [],
+      }),
+    );
+
+    await fetch(`${base}/api/accounts`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ bulk: "rerun1@example.com:pw1" }),
+    });
+
+    const uiBrowser = await chromium.launch({ headless: true });
+    try {
+      const page = await uiBrowser.newPage({ viewport: { width: 1280, height: 860 } });
+      await page.goto(base, { waitUntil: "networkidle" });
+      await page.click("#batchBox summary");
+      expect(await page.$eval("#concurrencySel", (el: HTMLSelectElement) => el.value)).toBe("5");
+      expect(await page.$eval("#studioSummary", (el) => el.textContent)).toContain("up to 5 parallel");
+
+      await page.click('button[data-goto="history"]');
+      await page.waitForSelector('.asin-group[data-asin="B0RERUN999"] .asin-rerun-btn');
+      const chipTxt = await page.textContent('.asin-group[data-asin="B0RERUN999"] .chip');
+      expect(chipTxt).toContain("Incomplete");
+
+      await page.click('.asin-group[data-asin="B0RERUN999"] .asin-rerun-btn');
+      await page.waitForSelector("#verifyStatusNote:not([hidden])");
+
+      const deadline = Date.now() + 90_000;
+      let fixedRerun: any = null;
+      while (Date.now() < deadline) {
+        const st = await (await fetch(`${base}/api/state`)).json();
+        if (!st.running) {
+          const lib = await (await fetch(`${base}/api/library`)).json();
+          const bRerun = lib.find((e: any) => e.asin === "B0RERUN999")?.generations[0];
+          if (bRerun?.verification?.complete) {
+            fixedRerun = bRerun;
+            break;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 300));
+      }
+
+      expect(fixedRerun?.carousels.length).toBe(2);
+      expect(fixedRerun?.reels.length).toBe(2);
+      expect(fixedRerun?.verification?.complete).toBe(true);
+    } finally {
+      await uiBrowser.close();
+      await fetch(`${base}/api/config`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ videoFormats: [] }),
+      });
+    }
+  }, 120_000);
+});

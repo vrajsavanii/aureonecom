@@ -1,0 +1,5 @@
+# One prompt per line. Blank lines and lines starting with # are skipped.
+# Copy this file to prompts.txt and edit.
+
+A minimalist product photo of a ceramic mug on a linen tablecloth, soft morning light
+A flat-lay of the same mug beside a notebook and dried flowers, warm tones

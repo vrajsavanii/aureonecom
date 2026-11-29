@@ -1,0 +1,2600 @@
+/**
+ * Local web UI for the automation: open/sign-in the browser, type a prompt,
+ * watch the run live, and browse what was downloaded.
+ *
+ *   bun run ui   ->  http://127.0.0.1:4173
+ *
+ * Node's http server on purpose, so it needs no extra dependencies.
+ */
+import http from "node:http";
+import path from "node:path";
+import { readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import type { BrowserContext } from "playwright";
+import {
+  addAccount,
+  addAccountsBulk,
+  extendContextCookies25Years,
+  getAccount,
+  hasSavedSession,
+  importDefaultProfile,
+  loadPool,
+  pickAccount,
+  poolSnapshot,
+  recordAccountUsage,
+  removeAccount,
+  resolveProfileDir,
+  rotateAccount,
+  setActiveAccount,
+  setRotateAfterNewGeneration,
+  updateAccount,
+} from "./accounts";
+import { configProblems, loadConfig, saveConfig, type SiteConfig } from "./config";
+import {
+  asinFolderName,
+  dedupeAsinGenerations,
+  ensurePixiiLogin,
+  generateOne,
+  launch,
+  migrateLegacyOutputs,
+  PROFILE_DIR,
+  repairRunFromMetaUrls,
+  type ProgressEvent,
+  type RunVerification,
+  verifyRunCompleteness,
+} from "./run";
+import { writeCaption, writeDmReplies } from "./captions";
+import { amazonDomain, hasApifyToken, listScrapes, loadScrape, scrapeAsin } from "./amazon";
+import {
+  checkDmCapabilities,
+  exchangeLongLivedToken,
+  fetchCommenterName,
+  fetchPublishedReels,
+  fetchReelComments,
+  publishToInstagram,
+  replyToComment,
+  resolveAccount,
+  sendCommentPrivateReply,
+  type DmCapabilities,
+  type PublishedReel,
+} from "./instagram";
+import { publicUrl, toJpegs } from "./mediahost";
+import { runChatTurn, type AgentDeps, type ChatMessage, type PublishMode, type PublishResult } from "./agent";
+import {
+  deleteAutoDmRule,
+  extractAsinFromText,
+  loadAutoDmState,
+  processAutoDmRules,
+  setAutoDmPolling,
+  upsertAutoDmRule,
+} from "./autodm";
+
+const PORT = Number(process.env.PORT) > 0 ? Number(process.env.PORT) : 4173;
+const HOST = "127.0.0.1";
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const OUT_ROOT = path.join(ROOT, "out");
+const UI_ROOT = path.join(ROOT, "ui");
+
+// ---------------------------------------------------------------- live log
+
+type LogLine = { level: "info" | "ok" | "warn" | "error"; text: string; at: string };
+
+const clients = new Set<http.ServerResponse>();
+const logBuffer: LogLine[] = [];
+
+function sse(event: string, data: unknown) {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+function broadcast(event: string, data: unknown = null) {
+  const payload = sse(event, data);
+  for (const res of clients) {
+    try {
+      res.write(payload);
+    } catch {
+      clients.delete(res);
+    }
+  }
+}
+
+function log(level: LogLine["level"], text: string) {
+  const line: LogLine = { level, text, at: new Date().toISOString() };
+  logBuffer.push(line);
+  if (logBuffer.length > 300) logBuffer.shift();
+  broadcast("log", line);
+}
+
+// Forward anything the runner prints (console.log/warn from run.ts) to the UI too.
+const consoleTarget = console as unknown as Record<string, (...args: unknown[]) => void>;
+for (const method of ["log", "info", "warn", "error"] as const) {
+  const original = consoleTarget[method].bind(console);
+  const level: LogLine["level"] = method === "warn" ? "warn" : method === "error" ? "error" : "info";
+  consoleTarget[method] = (...args: unknown[]) => {
+    original(...args);
+    const text = args
+      .map((a) => (typeof a === "string" ? a : a instanceof Error ? a.message : JSON.stringify(a)))
+      .join(" ");
+    log(level, text);
+  };
+}
+
+// ---------------------------------------------------------------- state & parallel job pool
+
+type StepState = "pending" | "active" | "done" | "skipped";
+type Step = { id: string; label: string; state: StepState };
+type Progress = {
+  phase: "idle" | "running" | "done" | "error";
+  item: string | null;
+  steps: Step[];
+  note: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  runId: string | null;
+  fileCount: number;
+  error: string | null;
+};
+
+export type GenerationJob = {
+  id: string;
+  item: string;
+  asin: string;
+  country: string;
+  prompt: string;
+  phase: "queued" | "running" | "done" | "error";
+  accountId: string | null;
+  accountLabel: string | null;
+  accountEmail: string | null;
+  steps: Step[];
+  note: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  updatedAt: number;
+  runId: string | null;
+  fileCount: number;
+  error: string | null;
+  autoVerify: boolean;
+  forceFresh: boolean;
+  autoRerunUsed: number;
+  verified: boolean | null;
+  missingSummary: string | null;
+};
+
+function clampConcurrency(raw: unknown, fallback = 5): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.max(1, Math.min(5, Math.round(n)));
+}
+
+const openContexts = new Map<string, { ctx: BrowserContext; profileDir: string; accountId: string | null }>();
+const inFlightAccountIds = new Set<string>();
+const inFlightProfileDirs = new Set<string>();
+const jobWaiters = new Map<string, Array<(job: GenerationJob) => void>>();
+
+let lastBrowserProfile: string | null = null;
+let lastBrowserAccountId: string | null = null;
+let maxConcurrency = clampConcurrency(process.env.PIXII_CONCURRENCY, 5);
+let activeWorkers = 0;
+let jobSeq = 0;
+let jobs: GenerationJob[] = [];
+let primaryJobId: string | null = null;
+
+function isAnyRunning(): boolean {
+  return activeWorkers > 0 || jobs.some((j) => j.phase === "queued" || j.phase === "running");
+}
+
+function buildSteps(cfg: SiteConfig): Step[] {
+  return [
+    { id: "open", label: "Opening Pixii", state: "pending" },
+    { id: "images", label: "Generating the listing images", state: "pending" },
+    ...cfg.videoFormats.map((format, i) => ({
+      id: `video-${i + 1}`,
+      label: `Video ${i + 1} · ${format}`,
+      state: "pending" as StepState,
+    })),
+    { id: "save", label: "Saving the files", state: "pending" },
+  ];
+}
+
+function toPublicJob(job: GenerationJob) {
+  return {
+    id: job.id,
+    item: job.item,
+    asin: job.asin,
+    phase: job.phase,
+    accountId: job.accountId,
+    accountLabel: job.accountLabel,
+    accountEmail: job.accountEmail,
+    steps: job.steps,
+    note: job.note,
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt,
+    runId: job.runId,
+    fileCount: job.fileCount,
+    error: job.error,
+    autoVerify: job.autoVerify,
+    forceFresh: job.forceFresh,
+    autoRerunUsed: job.autoRerunUsed,
+    verified: job.verified,
+    missingSummary: job.missingSummary,
+  };
+}
+
+function pickPrimaryJob(): GenerationJob | null {
+  const runningJobs = jobs.filter((j) => j.phase === "running");
+  if (primaryJobId) {
+    const chosen = jobs.find((j) => j.id === primaryJobId);
+    if (chosen && (chosen.phase === "running" || runningJobs.length === 0)) return chosen;
+  }
+  if (runningJobs.length > 0) return runningJobs[runningJobs.length - 1];
+  const queued = jobs.find((j) => j.phase === "queued");
+  if (queued) return queued;
+  if (jobs.length === 0) return null;
+  return [...jobs].sort((a, b) => b.updatedAt - a.updatedAt)[0] ?? null;
+}
+
+function currentProgress(): Progress {
+  const target = pickPrimaryJob();
+  if (!target) {
+    return {
+      phase: "idle",
+      item: null,
+      steps: [],
+      note: "",
+      startedAt: null,
+      finishedAt: null,
+      runId: null,
+      fileCount: 0,
+      error: null,
+    };
+  }
+  return {
+    phase: target.phase === "queued" ? "running" : target.phase,
+    item: target.item,
+    steps: target.steps,
+    note: target.note,
+    startedAt: target.startedAt,
+    finishedAt: target.finishedAt,
+    runId: target.runId,
+    fileCount: target.fileCount,
+    error: target.error,
+  };
+}
+
+function applyJobProgress(job: GenerationJob, event: ProgressEvent) {
+  job.updatedAt = Date.now();
+  if (event.kind === "note") {
+    job.note = event.detail;
+  } else {
+    const step = job.steps.find((s) => s.id === event.step);
+    if (step) {
+      if (event.kind === "step") {
+        for (const other of job.steps) if (other.state === "active" && other.id !== step.id) other.state = "done";
+        step.state = "active";
+      } else if (event.kind === "finish") {
+        step.state = "done";
+      } else {
+        step.state = "skipped";
+      }
+    }
+    if (event.detail) job.note = event.detail;
+    else if (event.kind === "step") job.note = `${step?.label ?? "Working"}…`;
+  }
+  broadcast("progress", currentProgress());
+  broadcast("state", snapshotState());
+}
+
+async function closeContextEntry(resolvedDir: string) {
+  const entry = openContexts.get(resolvedDir);
+  if (!entry) return;
+  openContexts.delete(resolvedDir);
+  await extendContextCookies25Years(entry.ctx, entry.profileDir);
+  await entry.ctx.close().catch(() => {});
+  if (entry.accountId) {
+    const acc = getAccount(entry.accountId);
+    if (acc && acc.enabled && hasSavedSession(acc) && acc.status === "needs_login") {
+      updateAccount(entry.accountId, { status: "ready", lastError: null });
+    }
+  }
+}
+
+async function closeAllContexts() {
+  for (const resolvedDir of [...openContexts.keys()]) {
+    if (!inFlightProfileDirs.has(resolvedDir)) {
+      await closeContextEntry(resolvedDir);
+    }
+  }
+}
+
+async function closeAccountContextIfIdle(accountId: string) {
+  for (const [resolvedDir, entry] of openContexts.entries()) {
+    if (entry.accountId === accountId && !inFlightProfileDirs.has(resolvedDir)) {
+      await closeContextEntry(resolvedDir);
+    }
+  }
+}
+
+async function ensureContext(visible: boolean, profileDir = PROFILE_DIR, accountId: string | null = null) {
+  const resolved = path.resolve(profileDir);
+  lastBrowserProfile = resolved;
+  lastBrowserAccountId = accountId;
+  const existing = openContexts.get(resolved);
+  if (existing) {
+    existing.accountId = accountId;
+    return existing.ctx;
+  }
+  const ctx = await launch(visible, 1440, 900, resolved);
+  openContexts.set(resolved, { ctx, profileDir: resolved, accountId });
+  ctx.on("close", () => {
+    openContexts.delete(resolved);
+    broadcastState();
+  });
+  return ctx;
+}
+
+function snapshotState() {
+  const cfg = loadConfig();
+  const runningCount = jobs.filter((j) => j.phase === "running").length;
+  const queuedCount = jobs.filter((j) => j.phase === "queued").length;
+  return {
+    site: { name: cfg.name, url: cfg.url, country: cfg.country },
+    videoFormats: cfg.videoFormats,
+    selectors: cfg.selectors,
+    problems: configProblems(cfg),
+    browser: {
+      open: openContexts.size > 0,
+      count: openContexts.size,
+      profile: lastBrowserProfile ?? PROFILE_DIR,
+      accountId: lastBrowserAccountId,
+    },
+    accounts: poolSnapshot(),
+    running: isAnyRunning(),
+    runningCount,
+    queuedCount,
+    concurrency: maxConcurrency,
+    jobs: jobs.map(toPublicJob),
+    progress: currentProgress(),
+  };
+}
+
+function broadcastState() {
+  broadcast("state", snapshotState());
+}
+
+// ---------------------------------------------------------------- results
+
+const MEDIA_TYPES: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".avif": "image/avif",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+};
+
+const IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif"]);
+const VIDEO_EXT = new Set([".mp4", ".webm", ".mov"]);
+
+type PublishedEntry = {
+  publishedAt: string;
+  mode: "carousel" | "reel";
+  username: string;
+  mediaId: string;
+  permalink: string | null;
+  files: string[];
+  caption: string;
+};
+
+type FileInfo = {
+  name: string;
+  label: string;
+  url: string;
+  size: number;
+  kind: "image" | "video" | "file";
+  target: "carousel" | "reel" | "other";
+};
+
+type RunInfo = {
+  id: string;
+  asin: string;
+  generationId: string;
+  item: string | null;
+  prompt: string | null;
+  savedAt: string | null;
+  site: string | null;
+  carousels: FileInfo[];
+  reels: FileInfo[];
+  files: FileInfo[];
+  published: PublishedEntry[];
+  verification: RunVerification;
+};
+
+type AsinLibraryEntry = {
+  asin: string;
+  generationCount: number;
+  totalCarousels: number;
+  totalReels: number;
+  latestSavedAt: string | null;
+  generations: Array<{
+    runId: string;
+    generationId: string;
+    savedAt: string | null;
+    prompt: string | null;
+    carousels: FileInfo[];
+    reels: FileInfo[];
+    published: PublishedEntry[];
+    verification: RunVerification;
+  }>;
+};
+
+async function readPublished(dir: string): Promise<PublishedEntry[]> {
+  try {
+    const raw = JSON.parse(await readFile(path.join(dir, "published.json"), "utf8"));
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+}
+
+function classifyMediaFile(
+  relName: string,
+  size: number,
+  runId: string,
+  forcedTarget?: "carousel" | "reel",
+): FileInfo {
+  const ext = path.extname(relName).toLowerCase();
+  const isVideo = VIDEO_EXT.has(ext);
+  const isImage = IMAGE_EXT.has(ext);
+  const kind: FileInfo["kind"] = isVideo ? "video" : isImage ? "image" : "file";
+  const target: FileInfo["target"] =
+    forcedTarget === "reel" && isVideo
+      ? "reel"
+      : forcedTarget === "carousel" && isImage
+        ? "carousel"
+        : isVideo
+          ? "reel"
+          : isImage && path.basename(relName) !== "debug.png"
+            ? "carousel"
+            : "other";
+
+  return {
+    name: relName,
+    label: path.basename(relName),
+    url: `/api/media?p=${encodeURIComponent(`${runId}/${relName}`)}`,
+    size,
+    kind,
+    target,
+  };
+}
+
+async function scanSubfolder(
+  baseDir: string,
+  subdir: "carousels" | "reels",
+  runId: string,
+): Promise<FileInfo[]> {
+  const dir = path.join(baseDir, subdir);
+  if (!existsSync(dir)) return [];
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  const out: FileInfo[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || /\.ig\.jpg$/i.test(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    const info = await stat(full).catch(() => null);
+    if (!info?.isFile()) continue;
+    const classified = classifyMediaFile(`${subdir}/${entry.name}`, info.size, runId, subdir === "reels" ? "reel" : "carousel");
+    // Enforce strict type separation: videos in reels/, images in carousels/
+    if (subdir === "reels" && classified.kind !== "video") continue;
+    if (subdir === "carousels" && classified.kind !== "image") continue;
+    out.push(classified);
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+}
+
+async function readGenerationRun(
+  dir: string,
+  id: string,
+  fallbackAsin?: string,
+  fallbackGenId?: string,
+  cfg: SiteConfig = loadConfig(),
+): Promise<RunInfo> {
+  let meta: Record<string, unknown> = {};
+  try {
+    meta = JSON.parse(await readFile(path.join(dir, "meta.json"), "utf8")) as Record<string, unknown>;
+  } catch {
+    // Older or partial run; list whatever files exist.
+  }
+
+  const carousels = await scanSubfolder(dir, "carousels", id);
+  const reels = await scanSubfolder(dir, "reels", id);
+  const files: FileInfo[] = [...carousels, ...reels];
+
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const name = entry.name;
+    if (name === "meta.json" || name === "published.json" || /\.ig\.jpg$/i.test(name)) continue;
+    const info = await stat(path.join(dir, name)).catch(() => null);
+    if (!info?.isFile()) continue;
+    const classified = classifyMediaFile(name, info.size, id);
+    files.push(classified);
+    if (classified.target === "carousel") carousels.push(classified);
+    else if (classified.target === "reel") reels.push(classified);
+  }
+
+  carousels.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  reels.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+
+  const item = typeof meta.input === "string" && meta.input.trim() ? meta.input.trim() : fallbackAsin ?? null;
+  const legacySlug = /^\d{8}-\d{6}-(.+)$/.exec(path.basename(dir))?.[1];
+  const rawAsin =
+    typeof meta.asin === "string" && meta.asin.trim()
+      ? meta.asin.trim()
+      : item ?? fallbackAsin ?? legacySlug ?? path.basename(dir);
+  const asin = asinFolderName(rawAsin);
+  const generationId =
+    typeof meta.generationId === "string" && meta.generationId.trim()
+      ? meta.generationId.trim()
+      : fallbackGenId ?? (/^(\d{8}-\d{6})/.exec(path.basename(dir))?.[1] || path.basename(dir));
+
+  return {
+    id,
+    asin,
+    generationId,
+    item,
+    prompt: typeof meta.prompt === "string" ? meta.prompt : null,
+    savedAt: typeof meta.savedAt === "string" ? meta.savedAt : null,
+    site: typeof meta.site === "string" ? meta.site : null,
+    carousels,
+    reels,
+    files,
+    published: await readPublished(dir),
+    verification: await verifyRunCompleteness(dir, cfg),
+  };
+}
+
+async function listRuns(): Promise<RunInfo[]> {
+  if (!existsSync(OUT_ROOT)) return [];
+  if (!isAnyRunning()) {
+    const cleaned = await dedupeAsinGenerations(OUT_ROOT).catch(() => []);
+    for (const d of cleaned) {
+      log("info", `Kept latest generation for ${d.asin} (${d.kept}); removed ${d.removed.length} older duplicate(s).`);
+    }
+  }
+
+  const cfg = loadConfig();
+  const entries = await readdir(OUT_ROOT, { withFileTypes: true });
+  const runs: RunInfo[] = [];
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name === "scrape" || entry.name.startsWith(".")) continue;
+    const topDir = path.join(OUT_ROOT, entry.name);
+    const children = await readdir(topDir, { withFileTypes: true }).catch(() => []);
+
+    const subDirs = children.filter(
+      (c) => c.isDirectory() && !c.name.startsWith(".") && c.name !== "carousels" && c.name !== "reels",
+    );
+    const hasTopRunContent = children.some(
+      (c) =>
+        (c.isFile() && c.name !== ".DS_Store") ||
+        (c.isDirectory() && (c.name === "carousels" || c.name === "reels")),
+    );
+
+    if (subDirs.length > 0 && !hasTopRunContent) {
+      for (const sub of subDirs) {
+        const genDir = path.join(topDir, sub.name);
+        runs.push(await readGenerationRun(genDir, `${entry.name}/${sub.name}`, entry.name, sub.name, cfg));
+      }
+    } else {
+      runs.push(await readGenerationRun(topDir, entry.name, undefined, undefined, cfg));
+    }
+  }
+
+  return runs.sort((a, b) => {
+    const ka = `${a.savedAt ?? ""}|${a.generationId}|${a.id}`;
+    const kb = `${b.savedAt ?? ""}|${b.generationId}|${b.id}`;
+    return kb.localeCompare(ka);
+  });
+}
+
+function buildLibrary(runs: RunInfo[]): AsinLibraryEntry[] {
+  const byAsin = new Map<string, AsinLibraryEntry>();
+  for (const run of runs) {
+    if (run.carousels.length === 0 && run.reels.length === 0) continue;
+    let group = byAsin.get(run.asin);
+    if (!group) {
+      group = {
+        asin: run.asin,
+        generationCount: 0,
+        totalCarousels: 0,
+        totalReels: 0,
+        latestSavedAt: run.savedAt,
+        generations: [],
+      };
+      byAsin.set(run.asin, group);
+    }
+    group.generationCount += 1;
+    group.totalCarousels += run.carousels.length;
+    group.totalReels += run.reels.length;
+    if ((run.savedAt ?? "") > (group.latestSavedAt ?? "")) group.latestSavedAt = run.savedAt;
+    group.generations.push({
+      runId: run.id,
+      generationId: run.generationId,
+      savedAt: run.savedAt,
+      prompt: run.prompt,
+      carousels: run.carousels,
+      reels: run.reels,
+      published: run.published,
+      verification: run.verification,
+    });
+  }
+  return [...byAsin.values()];
+}
+
+// ---------------------------------------------------------------- instagram
+
+const ENV_FILE = path.join(ROOT, ".env");
+const MAX_CAROUSEL = 10;
+
+class HttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+type IgStatus = {
+  connected: boolean;
+  username: string | null;
+  igUserId: string | null;
+  brand: string;
+  error: string | null;
+};
+
+const brandName = () => (process.env.IG_BRAND ?? "").trim().replace(/^@/, "") || "aureonclips";
+
+let igCache: { at: number; status: IgStatus } | null = null;
+let dmCapCache: { at: number; caps: DmCapabilities } | null = null;
+let reelsCache: { at: number; igUserId: string; reels: PublishedReel[] } | null = null;
+let publishing = false;
+let dmRunning = false;
+
+async function igStatus(refresh = false): Promise<IgStatus> {
+  const token = (process.env.META_ACCESS_TOKEN ?? "").trim();
+  const knownId = (process.env.META_IG_USER_ID ?? "").trim() || null;
+  const base: IgStatus = { connected: false, username: null, igUserId: knownId, brand: brandName(), error: null };
+
+  if (!token) return { ...base, error: "No Instagram token saved yet — connect an account below." };
+  const ttl = igCache?.status.connected ? 60_000 : 10_000;
+  if (!refresh && igCache && Date.now() - igCache.at < ttl) return igCache.status;
+
+  try {
+    const account = await resolveAccount(token, knownId ?? undefined);
+    const status: IgStatus = { ...base, connected: true, username: account.username, igUserId: account.igUserId };
+    igCache = { at: Date.now(), status };
+    return status;
+  } catch (err) {
+    const status: IgStatus = { ...base, error: (err as Error).message };
+    igCache = { at: Date.now(), status };
+    return status;
+  }
+}
+
+/** Writes one KEY=value line into .env, leaving every other line alone. */
+async function setEnvValue(name: string, value: string | null) {
+  let text = "";
+  try {
+    text = await readFile(ENV_FILE, "utf8");
+  } catch {
+    // First write creates the file.
+  }
+  const line = `${name}=${value ?? ""}`;
+  const pattern = new RegExp(`^${name}=.*$`, "m");
+  if (pattern.test(text)) text = text.replace(pattern, () => line);
+  else text = `${text.replace(/\s*$/, "")}\n${line}\n`;
+  await writeFile(ENV_FILE, text.replace(/^\n+/, ""), "utf8");
+
+  if (value) process.env[name] = value;
+  else delete process.env[name];
+}
+
+function resolveSafeSubpath(baseDir: string, rel: string, minSegments = 1, maxSegments = 3): string | null {
+  const normalized = rel.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!normalized) return null;
+  const parts = normalized.split("/");
+  if (parts.length < minSegments || parts.length > maxSegments) return null;
+  if (parts.some((p) => !p || p === "." || p === ".." || !/^[A-Za-z0-9._-]{1,120}$/.test(p))) {
+    return null;
+  }
+  const resolved = path.resolve(baseDir, ...parts);
+  if (!resolved.startsWith(baseDir + path.sep)) return null;
+  return resolved;
+}
+
+/** Prepare media, host it publicly, then hand it to Instagram. */
+async function publishPost(body: Record<string, unknown>) {
+  if (publishing) throw new HttpError(409, "A publish is already running");
+
+  const runId = String(body.runId ?? "").trim();
+  const names = Array.isArray(body.files) ? body.files.filter((f): f is string => typeof f === "string") : [];
+  const caption = String(body.caption ?? "").trim();
+  const mode: "carousel" | "reel" = body.mode === "reel" ? "reel" : "carousel";
+
+  const runDir = resolveSafeSubpath(OUT_ROOT, runId, 1, 2);
+  if (!runDir) throw new HttpError(400, "Pick a generation first");
+  if (names.length === 0) throw new HttpError(400, mode === "reel" ? "Pick a reel video first" : "Pick at least one carousel image");
+  if (mode === "reel") {
+    if (names.length !== 1 || !VIDEO_EXT.has(path.extname(names[0]).toLowerCase())) {
+      throw new HttpError(400, "Reel mode publishes generated video reels only");
+    }
+  } else {
+    if (names.length > MAX_CAROUSEL) {
+      throw new HttpError(400, `Instagram carousels hold at most ${MAX_CAROUSEL} items`);
+    }
+    if (names.some((name) => !IMAGE_EXT.has(path.extname(name).toLowerCase()))) {
+      throw new HttpError(400, "Carousel mode publishes generated images only — use Reel mode for videos");
+    }
+  }
+  if (!caption) throw new HttpError(400, "Add a caption before posting");
+
+  const token = (process.env.META_ACCESS_TOKEN ?? "").trim();
+  if (!token) throw new HttpError(400, "Connect an Instagram account first");
+  const account = await resolveAccount(token, (process.env.META_IG_USER_ID ?? "").trim() || undefined).catch((err) => {
+    throw new HttpError(400, (err as Error).message);
+  });
+
+  publishing = true;
+  try {
+    const resolvedFiles: { file: string; isVideo: boolean }[] = [];
+    for (const name of names) {
+      const file = resolveSafeSubpath(runDir, name, 1, 2);
+      if (!file) throw new HttpError(400, `Bad file name: ${name}`);
+      if (!existsSync(file)) throw new HttpError(404, `Missing file ${name}`);
+      resolvedFiles.push({ file, isVideo: VIDEO_EXT.has(path.extname(name).toLowerCase()) });
+    }
+
+    const imageFiles = resolvedFiles.filter((r) => !r.isVideo).map((r) => r.file);
+    let preparedImages: string[] = [];
+    if (imageFiles.length > 0) {
+      broadcast("publish", { text: `Preparing ${imageFiles.length} image(s) for Instagram` });
+      preparedImages = await toJpegs(imageFiles);
+    }
+
+    let imgIdx = 0;
+    const media: { url: string; kind: "image" | "video" }[] = [];
+    for (const [index, entry] of resolvedFiles.entries()) {
+      const prepared = entry.isVideo ? entry.file : preparedImages[imgIdx++];
+      broadcast("publish", { text: `Uploading item ${index + 1}/${names.length} to a public host` });
+      const url = await publicUrl(prepared, runId, OUT_ROOT);
+      media.push({ url, kind: entry.isVideo ? "video" : "image" });
+    }
+
+    const result = await publishToInstagram({
+      token,
+      igUserId: account.igUserId,
+      caption,
+      media,
+      onStage: (text) => broadcast("publish", { text }),
+    }).catch((err) => {
+      if (/\(190|expired|session|OAuth/i.test((err as Error).message)) igCache = null;
+      throw err;
+    });
+
+    const history = await readPublished(runDir);
+    history.unshift({
+      publishedAt: new Date().toISOString(),
+      mode,
+      username: account.username,
+      mediaId: result.mediaId,
+      permalink: result.permalink,
+      files: names,
+      caption: caption.slice(0, 2200),
+    });
+    await writeFile(path.join(runDir, "published.json"), `${JSON.stringify(history, null, 2)}\n`, "utf8").catch(() => {});
+
+    broadcast("results");
+    if (mode === "reel") {
+      reelsCache = null;
+      void autoDmPayload().then((payload) => broadcast("autodm", payload)).catch(() => {});
+    }
+    log("ok", `Posted ${mode} to @${account.username}${result.permalink ? ` → ${result.permalink}` : ""}`);
+    return { ...result, mode, username: account.username };
+  } finally {
+    publishing = false;
+  }
+}
+
+// ---------------------------------------------------------------- amazon scrape
+
+let scraping = false;
+
+async function scrapeOne(body: Record<string, unknown>) {
+  const asin = String(body.asin ?? "").trim().toUpperCase();
+  const refresh = body.refresh === true;
+
+  if (!/^[A-Z0-9]{10}$/.test(asin)) throw new HttpError(400, "Enter a 10-character Amazon ASIN");
+  if (scraping) throw new HttpError(409, "A scrape is already running — wait for it to finish");
+
+  if (!refresh) {
+    const cached = await loadScrape(asin);
+    if (cached) return { ...cached, cached: true };
+  }
+
+  scraping = true;
+  try {
+    const record = await scrapeAsin(asin, (text) => broadcast("scrape", { asin, text }), loadConfig().country);
+    broadcast("scrapes");
+    log("ok", `Scraped ${asin}${record.summary.title ? ` — ${record.summary.title.slice(0, 60)}` : ""}`);
+    return { ...record, cached: false };
+  } finally {
+    scraping = false;
+  }
+}
+
+// ---------------------------------------------------------------- http helpers
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown) {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  res.end(payload);
+}
+
+async function readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  let body = "";
+  for await (const chunk of req) {
+    body += chunk;
+    if (body.length > 1_000_000) throw new Error("Request body too large");
+  }
+  if (!body.trim()) return {};
+  return JSON.parse(body) as Record<string, unknown>;
+}
+
+async function serveFile(req: http.IncomingMessage, res: http.ServerResponse, file: string, type: string) {
+  try {
+    const info = await stat(file);
+    if (!info.isFile()) return sendJson(res, 404, { error: "Not found" });
+
+    const size = info.size;
+    const range = req.headers.range;
+    if (range && size > 0) {
+      const m = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
+      if (m) {
+        const start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2] || 0));
+        const end = m[1] && m[2] ? Math.min(size - 1, Number(m[2])) : size - 1;
+        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && end < size) {
+          res.writeHead(206, {
+            "content-type": type,
+            "content-length": String(end - start + 1),
+            "content-range": `bytes ${start}-${end}/${size}`,
+            "accept-ranges": "bytes",
+            "cache-control": "no-store",
+          });
+          createReadStream(file, { start, end }).pipe(res);
+          return;
+        }
+      }
+      res.writeHead(416, { "content-range": `bytes */${size}` });
+      res.end();
+      return;
+    }
+
+    res.writeHead(200, {
+      "content-type": type,
+      "content-length": String(size),
+      "accept-ranges": "bytes",
+      "cache-control": "no-store",
+    });
+    createReadStream(file).pipe(res);
+  } catch {
+    sendJson(res, 404, { error: "Not found" });
+  }
+}
+
+// ---------------------------------------------------------------- actions
+
+async function openBrowser(accountId?: string, autoLogin = false) {
+  const cfg = loadConfig();
+  const account = accountId ? getAccount(accountId) : pickAccount();
+  const profileDir = account ? resolveProfileDir(account) : PROFILE_DIR;
+  const ctx = await ensureContext(true, profileDir, account?.id ?? null);
+  const page = ctx.pages()[0] ?? (await ctx.newPage());
+
+  if (cfg.url.startsWith("http") && !cfg.url.includes("example.com")) {
+    await page.goto(cfg.url, { waitUntil: "domcontentloaded" }).catch((err: Error) => {
+      log("warn", `Could not open ${cfg.url}: ${err.message}`);
+    });
+    if (autoLogin && account?.email && account?.password) {
+      try {
+        await ensurePixiiLogin(page, cfg.url, account, cfg.selectors.listingsTile);
+        await extendContextCookies25Years(ctx, profileDir);
+        updateAccount(account.id, { status: "ready", lastError: null });
+        log("ok", `Signed in and saved 25-year session for ${account.label}.`);
+      } catch (err) {
+        const msg = (err as Error).message;
+        updateAccount(account.id, { status: "needs_login", lastError: msg });
+        log("warn", msg);
+      }
+    } else {
+      log("info", `Browser open at ${cfg.url}${account ? ` (${account.label})` : ""}`);
+    }
+  } else {
+    log("warn", "Site URL is not set yet — open Settings and paste the listings page.");
+  }
+
+  if (!autoLogin) log("info", "Sign in in that window, then press “Save & close”.");
+  broadcastState();
+}
+
+async function closeBrowser() {
+  if (openContexts.size === 0) return;
+  await closeAllContexts();
+  log("ok", "Session saved (25-year cookies). The next run reuses it.");
+  broadcastState();
+}
+
+async function resolveScrapeForAsin(asin: string, useApify = true) {
+  const clean = asin.trim().toUpperCase();
+  const market = loadConfig().country;
+  let scraped = clean ? await loadScrape(clean) : null;
+  if (!scraped && useApify && hasApifyToken() && /^[A-Z0-9]{10}$/.test(clean) && !scraping) {
+    scraping = true;
+    try {
+      broadcast("scrape", { asin: clean, text: "Scraping Amazon product data via Apify…" });
+      scraped = await scrapeAsin(clean, (text) => broadcast("scrape", { asin: clean, text }), market);
+      broadcast("scrapes");
+      log("ok", `Scraped ${clean} via Apify for copy context`);
+    } catch (err) {
+      log("warn", `Apify lookup skipped for ${clean}: ${(err as Error).message}`);
+    } finally {
+      scraping = false;
+    }
+  }
+  return { scraped, market };
+}
+
+async function draftCaption(body: Record<string, unknown>) {
+  const asin = String(body.asin ?? "").trim().toUpperCase();
+  let product = String(body.product ?? "").trim();
+  const count = Number(body.count) || 1;
+  const mode: "carousel" | "reel" = body.mode === "reel" ? "reel" : "carousel";
+  const useApify = body.useApify !== false;
+  if (!asin) throw new HttpError(400, "Open a generation from History first");
+
+  const { scraped, market } = await resolveScrapeForAsin(asin, useApify);
+
+  if (!product && scraped?.summary?.title) product = scraped.summary.title;
+
+  const caption = await writeCaption({
+    asin,
+    product,
+    brand: brandName(),
+    count,
+    marketplace: market,
+    mode,
+    scrape: scraped,
+  });
+  log("info", `Caption (${mode}${caption.usedScrape ? " + Apify" : ""}) written with ${caption.provider}`);
+  return { ...caption, scrape: scraped ?? null };
+}
+
+async function draftAutoDmVariations(body: Record<string, unknown>) {
+  const mediaId = String(body.mediaId ?? "").trim();
+  if (!mediaId) throw new HttpError(400, "Missing Reel mediaId");
+  const catalog = await publishedReelsCatalog();
+  const publishedReel = catalog.find((r) => r.mediaId === mediaId);
+  if (!publishedReel) throw new HttpError(404, "Only published Reels can generate Auto-DM replies");
+
+  const asin = String(body.asin ?? publishedReel.asin ?? "").trim().toUpperCase();
+  const useApify = body.useApify !== false;
+  const count: 1 | 2 = Number(body.count) === 1 ? 1 : 2;
+  const { scraped, market } = asin ? await resolveScrapeForAsin(asin, useApify) : { scraped: null, market: loadConfig().country };
+  const ig = await igStatus();
+
+  const generated = await writeDmReplies({
+    asin: asin || null,
+    product: typeof body.product === "string" ? body.product : scraped?.summary?.title ?? undefined,
+    reelCaption: publishedReel.caption,
+    brand: ig.username || brandName(),
+    marketplace: market,
+    scrape: scraped,
+    count,
+  });
+
+  let payload: Awaited<ReturnType<typeof autoDmPayload>> | null = null;
+  if (body.save === true) {
+    upsertAutoDmRule(OUT_ROOT, {
+      mediaId,
+      permalink: publishedReel.permalink,
+      asin: asin || publishedReel.asin,
+      ...(typeof body.link === "string" ? { link: body.link } : {}),
+      variations: generated.variations,
+      commentReplies: generated.commentReplies,
+      ...(typeof body.commentReplyEnabled === "boolean" ? { commentReplyEnabled: body.commentReplyEnabled } : {}),
+      ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+    });
+    payload = await autoDmPayload();
+    broadcast("autodm", payload);
+    void syncAutoDmToCloud();
+  }
+
+  log("info", `Generated ${generated.variations.length} Auto-DM variation(s) with ${generated.provider}`);
+  return { ...generated, mediaId, ...(payload ?? {}) };
+}
+
+type ClaimResult =
+  | { status: "claimed"; account: ReturnType<typeof pickAccount>; profileDir: string }
+  | { status: "wait" }
+  | { status: "none"; reason: string };
+
+function trimFinishedJobs() {
+  const active = jobs.filter((j) => j.phase === "queued" || j.phase === "running");
+  const finished = jobs.filter((j) => j.phase === "done" || j.phase === "error").slice(-10);
+  jobs = [...finished, ...active];
+}
+
+function parseRunItems(rawInput: unknown): string[] {
+  const list = Array.isArray(rawInput)
+    ? rawInput
+    : typeof rawInput === "string"
+      ? rawInput.split(/[\r\n,\s]+/)
+      : [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of list) {
+    if (typeof entry !== "string") continue;
+    for (const part of entry.split(/[\r\n,]+/)) {
+      const tokens = /^https?:\/\//i.test(part.trim()) ? [part.trim()] : part.trim().split(/\s+/);
+      for (const t of tokens) {
+        const clean = t.trim();
+        if (!clean || clean.startsWith("#")) continue;
+        const key = asinFolderName(clean);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(clean);
+      }
+    }
+  }
+  return out;
+}
+
+function waitForJob(jobId: string): Promise<GenerationJob> {
+  const current = jobs.find((j) => j.id === jobId);
+  if (current && (current.phase === "done" || current.phase === "error")) {
+    return Promise.resolve(current);
+  }
+  return new Promise((resolve) => {
+    const arr = jobWaiters.get(jobId) ?? [];
+    arr.push(resolve);
+    jobWaiters.set(jobId, arr);
+  });
+}
+
+function notifyJobWaiters(job: GenerationJob) {
+  const list = jobWaiters.get(job.id);
+  if (!list) return;
+  jobWaiters.delete(job.id);
+  for (const resolve of list) resolve(job);
+}
+
+function claimAccountForJob(triedIds: Set<string>): ClaimResult {
+  const pool = loadPool();
+  if (pool.accounts.length === 0) {
+    const dir = path.resolve(PROFILE_DIR);
+    if (inFlightProfileDirs.has(dir)) return { status: "wait" };
+    inFlightProfileDirs.add(dir);
+    return { status: "claimed", account: null, profileDir: dir };
+  }
+
+  const exclude = new Set<string>([...triedIds, ...inFlightAccountIds]);
+  let candidate = pickAccount(pool, exclude);
+  while (candidate) {
+    const dir = path.resolve(resolveProfileDir(candidate));
+    if (!inFlightProfileDirs.has(dir)) {
+      inFlightAccountIds.add(candidate.id);
+      inFlightProfileDirs.add(dir);
+      return { status: "claimed", account: candidate, profileDir: dir };
+    }
+    exclude.add(candidate.id);
+    candidate = pickAccount(pool, exclude);
+  }
+
+  // If unused/runnable accounts exist but are currently busy in another parallel worker, wait for one to finish.
+  if (inFlightAccountIds.size > 0 && pool.accounts.some((a) => !triedIds.has(a.id) && a.enabled && a.status !== "used" && a.status !== "exhausted" && a.status !== "disabled")) {
+    return { status: "wait" };
+  }
+
+  return {
+    status: "none",
+    reason:
+      triedIds.size === 0
+        ? "All Pixii accounts in pool are marked Used — add fresh accounts or mark one unused in Accounts."
+        : "All remaining Pixii accounts in pool failed — check Accounts for error details.",
+  };
+}
+
+function releaseClaim(accountId: string | null, profileDir: string) {
+  if (accountId) inFlightAccountIds.delete(accountId);
+  inFlightProfileDirs.delete(path.resolve(profileDir));
+}
+
+async function runWorkerJob(job: GenerationJob, initialClaim: Extract<ClaimResult, { status: "claimed" }>) {
+  const cfg = loadConfig();
+  if (job.country) cfg.country = job.country;
+
+  const triedIds = new Set<string>();
+  let claim: ClaimResult = initialClaim;
+  let lastResult: Awaited<ReturnType<typeof generateOne>> | null = null;
+  let lastVerification: RunVerification | null = null;
+
+  try {
+    while (true) {
+      if (claim.status === "wait") {
+        await new Promise((r) => setTimeout(r, 800));
+        claim = claimAccountForJob(triedIds);
+        continue;
+      }
+      if (claim.status === "none") {
+        if (lastResult && lastResult.files.length > 0 && lastVerification) {
+          for (const step of job.steps) if (step.state === "active") step.state = "done";
+          job.phase = "done";
+          job.finishedAt = new Date().toISOString();
+          job.updatedAt = Date.now();
+          job.runId = path.relative(OUT_ROOT, lastResult.dir).split(path.sep).join("/");
+          job.fileCount = lastVerification.carouselsSaved + lastVerification.reelsSaved;
+          job.verified = lastVerification.complete;
+          job.missingSummary = lastVerification.reasons.join("; ") || claim.reason;
+          job.note = `${job.fileCount} item(s) saved · Incomplete (${job.missingSummary})`;
+          log("warn", `[${job.asin}] Could not start auto-rerun (${claim.reason}); kept partial run → ${job.runId}`);
+          broadcast("progress", currentProgress());
+          broadcastState();
+          broadcast("results");
+          return;
+        }
+        throw new Error(claim.reason);
+      }
+
+      const active = claim.account;
+      const profileDir = claim.profileDir;
+      if (active) triedIds.add(active.id);
+
+      job.phase = "running";
+      job.error = null;
+      job.accountId = active?.id ?? null;
+      job.accountLabel = active?.label ?? null;
+      job.accountEmail = active?.email ?? null;
+      job.steps = buildSteps(cfg);
+      job.startedAt ??= new Date().toISOString();
+      job.updatedAt = Date.now();
+      job.note = active ? `Using Pixii account: ${active.label}` : "Starting…";
+      broadcast("progress", currentProgress());
+      broadcastState();
+      log("info", `[${job.asin}] Starting${job.autoRerunUsed > 0 ? " (auto-verify rerun)" : ""}${active ? ` · account ${active.label}` : ""}`);
+
+      try {
+        const ctx = await ensureContext(process.env.PIXII_HEADLESS !== "1", profileDir, active?.id ?? null);
+        const result = await generateOne(
+          ctx,
+          cfg,
+          job.item,
+          OUT_ROOT,
+          true,
+          job.prompt,
+          (e) => applyJobProgress(job, e),
+          active,
+          { skipRecentWork: job.forceFresh || job.autoRerunUsed > 0 },
+        );
+        await extendContextCookies25Years(ctx, profileDir);
+
+        let verification = result.verification;
+        if (!verification.complete && verification.recoverableUrls > 0) {
+          const repaired = await repairRunFromMetaUrls(result.dir, cfg);
+          verification = repaired.verification;
+          if (repaired.repaired > 0) {
+            log("info", `[${job.asin}] Recovered ${repaired.repaired} missed file(s) from saved URLs.`);
+          }
+        }
+
+        if (active) {
+          const { rotatedTo } = recordAccountUsage(active.id, result.didGenerate);
+          if (rotatedTo || getAccount(active.id)?.status === "used") {
+            await closeContextEntry(profileDir);
+          }
+          if (rotatedTo) {
+            log("info", `[${job.asin}] Marked "${active.label}" used; next account → ${rotatedTo.label}`);
+          } else if (getAccount(active.id)?.status === "used") {
+            log("info", `[${job.asin}] Marked "${active.label}" used.`);
+          }
+        }
+        releaseClaim(active?.id ?? null, profileDir);
+
+        lastResult = result;
+        lastVerification = verification;
+
+        if (!verification.complete && job.autoVerify && job.autoRerunUsed < 1) {
+          const reasonText = verification.reasons.join("; ");
+          const nextClaim = active ? claimAccountForJob(triedIds) : ({ status: "claimed", account: null, profileDir } as ClaimResult);
+          if (nextClaim.status === "claimed" || nextClaim.status === "wait") {
+            job.autoRerunUsed += 1;
+            job.missingSummary = reasonText;
+            job.note = `Incomplete (${reasonText}) — auto-rerunning…`;
+            job.updatedAt = Date.now();
+            log("warn", `[${job.asin}] Verification incomplete (${reasonText}) — auto-rerunning to complete…`);
+            broadcast("progress", currentProgress());
+            broadcast("results");
+            claim = nextClaim;
+            continue;
+          }
+          log("warn", `[${job.asin}] Incomplete (${reasonText}) and no extra Pixii account free right now — saved partial output.`);
+        }
+
+        // Resolve surviving run on disk (dedupeAsinGenerations prefers more complete run).
+        const asinRuns = (await listRuns()).filter((r) => r.asin === job.asin);
+        const keptRun = asinRuns[0];
+        const finalVerification = keptRun?.verification ?? verification;
+        const finalRunId = keptRun?.id ?? path.relative(OUT_ROOT, result.dir).split(path.sep).join("/");
+        const totalFiles = finalVerification.carouselsSaved + finalVerification.reelsSaved;
+
+        for (const step of job.steps) if (step.state === "active") step.state = "done";
+        job.phase = "done";
+        job.finishedAt = new Date().toISOString();
+        job.updatedAt = Date.now();
+        job.runId = finalRunId;
+        job.fileCount = totalFiles;
+        job.verified = finalVerification.complete;
+        job.missingSummary = finalVerification.complete ? null : finalVerification.reasons.join("; ");
+        job.note =
+          totalFiles > 0
+            ? finalVerification.complete
+              ? `${finalVerification.carouselsSaved} imgs · ${finalVerification.reelsSaved} reels · verified`
+              : `${totalFiles} item(s) · Incomplete (${finalVerification.reasons.join(", ")})`
+            : "Nothing was saved";
+        if (finalVerification.complete && totalFiles > 0) {
+          log("ok", `[${job.asin}] Verified & saved ${finalVerification.carouselsSaved} img(s) + ${finalVerification.reelsSaved} reel(s) → ${finalRunId}`);
+        } else if (totalFiles > 0) {
+          log("warn", `[${job.asin}] Incomplete (${finalVerification.reasons.join("; ")}) → ${finalRunId}`);
+        } else {
+          log("warn", `[${job.asin}] Nothing downloaded — see debug.png`);
+        }
+        broadcast("progress", currentProgress());
+        broadcastState();
+        broadcast("results");
+        return;
+      } catch (err) {
+        const msg = (err as Error).message;
+        let shouldRetry = false;
+        let nextClaim: ClaimResult = { status: "none", reason: msg };
+
+        if (active) {
+          const res = recordAccountUsage(active.id, false, msg, triedIds);
+          if (res.rotatedTo || getAccount(active.id)?.status === "exhausted") {
+            await closeContextEntry(profileDir);
+          }
+          releaseClaim(active.id, profileDir);
+          if (res.failover) {
+            nextClaim = claimAccountForJob(triedIds);
+            shouldRetry = nextClaim.status === "claimed" || nextClaim.status === "wait";
+          }
+        } else {
+          releaseClaim(null, profileDir);
+        }
+        broadcastState();
+
+        if (shouldRetry) {
+          const shortMsg = msg.split("\n")[0].slice(0, 110);
+          job.note = `Account ${active!.label} failed — switching account…`;
+          job.updatedAt = Date.now();
+          broadcast("progress", currentProgress());
+          log("warn", `[${job.asin}] "${active!.label}" failed (${shortMsg}); retrying on another Pixii account…`);
+          claim = nextClaim;
+          continue;
+        }
+
+        if (lastResult && lastResult.files.length > 0 && lastVerification) {
+          for (const step of job.steps) if (step.state === "active") step.state = "done";
+          job.phase = "done";
+          job.finishedAt = new Date().toISOString();
+          job.updatedAt = Date.now();
+          job.runId = path.relative(OUT_ROOT, lastResult.dir).split(path.sep).join("/");
+          job.fileCount = lastVerification.carouselsSaved + lastVerification.reelsSaved;
+          job.verified = false;
+          job.missingSummary = lastVerification.reasons.join("; ") || msg;
+          job.note = `${job.fileCount} item(s) saved · Incomplete (${job.missingSummary})`;
+          log("warn", `[${job.asin}] Auto-rerun failed (${msg}); kept earlier run → ${job.runId}`);
+          broadcast("progress", currentProgress());
+          broadcastState();
+          broadcast("results");
+          return;
+        }
+
+        job.phase = "error";
+        job.finishedAt = new Date().toISOString();
+        job.updatedAt = Date.now();
+        job.error = msg;
+        job.note = msg;
+        broadcast("progress", currentProgress());
+        broadcastState();
+        log("error", `[${job.asin}] ${msg}`);
+        return;
+      }
+    }
+  } catch (err) {
+    const msg = (err as Error).message;
+    job.phase = "error";
+    job.finishedAt = new Date().toISOString();
+    job.updatedAt = Date.now();
+    job.error = msg;
+    job.note = msg;
+    broadcast("progress", currentProgress());
+    broadcastState();
+    log("error", `[${job.asin}] ${msg}`);
+  } finally {
+    notifyJobWaiters(job);
+  }
+}
+
+function pumpQueue() {
+  while (activeWorkers < maxConcurrency) {
+    const nextJob = jobs.find(
+      (j) =>
+        j.phase === "queued" &&
+        !jobs.some((other) => other.phase === "running" && other.asin === j.asin),
+    );
+    if (!nextJob) break;
+
+    const claim = claimAccountForJob(new Set());
+    if (claim.status === "wait") break;
+
+    if (claim.status === "none") {
+      nextJob.phase = "error";
+      nextJob.startedAt ??= new Date().toISOString();
+      nextJob.finishedAt = new Date().toISOString();
+      nextJob.updatedAt = Date.now();
+      nextJob.error = claim.reason;
+      nextJob.note = claim.reason;
+      log("error", `[${nextJob.asin}] ${claim.reason}`);
+      notifyJobWaiters(nextJob);
+      broadcast("progress", currentProgress());
+      broadcastState();
+      continue;
+    }
+
+    const cfg = loadConfig();
+    if (nextJob.country) cfg.country = nextJob.country;
+    nextJob.phase = "running";
+    nextJob.accountId = claim.account?.id ?? null;
+    nextJob.accountLabel = claim.account?.label ?? null;
+    nextJob.accountEmail = claim.account?.email ?? null;
+    nextJob.steps = buildSteps(cfg);
+    nextJob.startedAt ??= new Date().toISOString();
+    nextJob.updatedAt = Date.now();
+    nextJob.note = claim.account ? `Using Pixii account: ${claim.account.label}` : "Starting…";
+    if (!primaryJobId || !jobs.some((j) => j.id === primaryJobId && j.phase === "running")) {
+      primaryJobId = nextJob.id;
+    }
+
+    activeWorkers += 1;
+    broadcast("progress", currentProgress());
+    broadcastState();
+
+    void runWorkerJob(nextJob, claim).finally(() => {
+      activeWorkers = Math.max(0, activeWorkers - 1);
+      pumpQueue();
+      if (!isAnyRunning()) {
+        broadcastState();
+        broadcast("results");
+        log("info", "All queued runs finished.");
+      }
+    });
+  }
+}
+
+async function startRun(
+  items: string[],
+  country: string,
+  prompt: string,
+  requestedConcurrency?: unknown,
+  options: { autoVerify?: boolean; forceFresh?: boolean } = {},
+): Promise<{ enqueued: GenerationJob[]; skippedActive: string[]; waitAll: Promise<GenerationJob[]> }> {
+  const cfg = loadConfig();
+  const problems = configProblems(cfg);
+  if (problems.length) {
+    throw new HttpError(400, `Config incomplete: ${problems.join("; ")}`);
+  }
+
+  if (requestedConcurrency !== undefined) {
+    maxConcurrency = clampConcurrency(requestedConcurrency, maxConcurrency);
+  }
+  const cleanCountry = country || cfg.country;
+  trimFinishedJobs();
+
+  const enqueued: GenerationJob[] = [];
+  const skippedActive: string[] = [];
+
+  for (const rawItem of items) {
+    const asin = asinFolderName(rawItem);
+    const alreadyActive = jobs.some((j) => j.asin === asin && (j.phase === "queued" || j.phase === "running"));
+    if (alreadyActive) {
+      skippedActive.push(asin);
+      continue;
+    }
+    const job: GenerationJob = {
+      id: `job-${++jobSeq}-${Date.now().toString(36)}`,
+      item: rawItem,
+      asin,
+      country: cleanCountry,
+      prompt,
+      phase: "queued",
+      accountId: null,
+      accountLabel: null,
+      accountEmail: null,
+      steps: buildSteps(cfg),
+      note: options.forceFresh ? "Queued for fresh rerun…" : "Queued for next free Pixii worker…",
+      startedAt: null,
+      finishedAt: null,
+      updatedAt: Date.now(),
+      runId: null,
+      fileCount: 0,
+      error: null,
+      autoVerify: options.autoVerify !== false,
+      forceFresh: options.forceFresh === true,
+      autoRerunUsed: 0,
+      verified: null,
+      missingSummary: null,
+    };
+    jobs.push(job);
+    enqueued.push(job);
+  }
+
+  if (enqueued.length > 0) {
+    if (!primaryJobId || !jobs.some((j) => j.id === primaryJobId && j.phase === "running")) {
+      primaryJobId = enqueued[0].id;
+    }
+    log("info", `Queued ${enqueued.length} ASIN(s) (max parallel: ${maxConcurrency}) · marketplace ${cleanCountry}.`);
+    broadcast("progress", currentProgress());
+    broadcastState();
+    pumpQueue();
+  }
+
+  return {
+    enqueued,
+    skippedActive,
+    waitAll: Promise.all(enqueued.map((j) => waitForJob(j.id))),
+  };
+}
+
+/**
+ * Verifies saved ASIN generations, recovers any missing `meta.json` `mediaUrls` straight over HTTP
+ * without consuming Pixii accounts, and optionally queues remaining incomplete or requested ASINs for rerun.
+ */
+async function repairAndVerifyRuns(options: {
+  onlyAsin?: string;
+  autoQueue?: boolean;
+  forceFresh?: boolean;
+  concurrency?: unknown;
+} = {}) {
+  const cfg = loadConfig();
+  const targetAsin = options.onlyAsin ? asinFolderName(options.onlyAsin) : null;
+  let library = buildLibrary(await listRuns());
+  if (targetAsin) {
+    library = library.filter((entry) => entry.asin === targetAsin);
+  }
+
+  let repairedFiles = 0;
+  for (const entry of library) {
+    const gen = entry.generations[0];
+    if (!gen || gen.verification.complete) continue;
+    const runDir = path.join(OUT_ROOT, gen.runId);
+    const fixed = await repairRunFromMetaUrls(runDir, cfg);
+    repairedFiles += fixed.repaired;
+    if (fixed.repaired > 0) {
+      log("ok", `[${entry.asin}] Recovered ${fixed.repaired} missing file(s) from saved media URLs.`);
+    }
+  }
+
+  const runsAfter = await listRuns();
+  let libAfter = buildLibrary(runsAfter);
+  if (targetAsin) libAfter = libAfter.filter((entry) => entry.asin === targetAsin);
+
+  const incompleteAsins = libAfter
+    .filter((entry) => entry.generations[0] && !entry.generations[0].verification.complete)
+    .map((entry) => entry.asin);
+
+  if (repairedFiles > 0) {
+    broadcast("results");
+  }
+
+  let queuedAsins: string[] = [];
+  let skippedActive: string[] = [];
+  if (options.autoQueue) {
+    const queueTargets =
+      targetAsin && options.forceFresh
+        ? [targetAsin]
+        : incompleteAsins;
+    if (queueTargets.length > 0) {
+      const { enqueued, skippedActive: skipped } = await startRun(
+        queueTargets,
+        cfg.country,
+        "",
+        options.concurrency,
+        { autoVerify: true, forceFresh: true },
+      );
+      queuedAsins = enqueued.map((j) => j.asin);
+      skippedActive = skipped;
+    }
+  }
+
+  return {
+    scanned: libAfter.length,
+    repairedFiles,
+    incompleteAsins,
+    queuedAsins,
+    skippedActive,
+    runs: runsAfter,
+    library: buildLibrary(runsAfter),
+  };
+}
+
+// ---------------------------------------------------------------- chatbot assistant
+
+const CHAT_FILE = path.join(OUT_ROOT, ".chat.json");
+let chatMessages: ChatMessage[] = [];
+let chatLoaded = false;
+let chatBusy = false;
+let activePipeline: { asin: string; publishModes: PublishMode[]; stage: string } | null = null;
+
+function loadChat(): ChatMessage[] {
+  if (chatLoaded) return chatMessages;
+  chatLoaded = true;
+  if (!existsSync(CHAT_FILE)) return chatMessages;
+  try {
+    const raw = JSON.parse(readFileSync(CHAT_FILE, "utf8"));
+    if (Array.isArray(raw)) {
+      chatMessages = raw.filter((m): m is ChatMessage => Boolean(m && typeof m.text === "string" && (m.role === "user" || m.role === "assistant")));
+    }
+  } catch {
+    chatMessages = [];
+  }
+  return chatMessages;
+}
+
+function saveChat() {
+  if (chatMessages.length > 50) chatMessages = chatMessages.slice(-50);
+  try {
+    mkdirSync(OUT_ROOT, { recursive: true });
+    writeFileSync(CHAT_FILE, `${JSON.stringify(chatMessages, null, 2)}\n`, "utf8");
+  } catch {
+    // non-fatal if out root unavailable
+  }
+}
+
+function appendChatMessage(role: ChatMessage["role"], text: string, actions?: ChatMessage["actions"]): ChatMessage {
+  loadChat();
+  const msg: ChatMessage = {
+    id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    role,
+    text,
+    createdAt: new Date().toISOString(),
+    ...(actions?.length ? { actions } : {}),
+  };
+  chatMessages.push(msg);
+  saveChat();
+  broadcast("chat", { messages: chatMessages, busy: chatBusy, pipeline: activePipeline });
+  return msg;
+}
+
+function findPoolAccount(query?: string) {
+  const q = (query ?? "").trim().toLowerCase();
+  const snap = poolSnapshot();
+  if (!q) return null;
+  return (
+    snap.accounts.find((a) => a.id.toLowerCase() === q || a.email.toLowerCase() === q) ??
+    snap.accounts.find((a) => a.email.toLowerCase().includes(q) || a.label.toLowerCase().includes(q)) ??
+    null
+  );
+}
+
+function buildAgentDeps(): AgentDeps {
+  return {
+    getSnapshot: async () => {
+      const cfg = loadConfig();
+      const runs = await listRuns();
+      const library = buildLibrary(runs);
+      const ig = await igStatus();
+      const scrapes = await listScrapes();
+      const p = currentProgress();
+      return {
+        country: cfg.country,
+        running: isAnyRunning(),
+        progress: {
+          phase: p.phase,
+          item: p.item,
+          note: p.note,
+          runId: p.runId,
+        },
+        accounts: poolSnapshot(),
+        instagram: ig,
+        library,
+        scrapes: scrapes.map((s) => ({
+          asin: s.asin,
+          title: s.summary.title ?? s.asin,
+          brand: s.summary.brand,
+          price: s.summary.price,
+          currency: s.summary.currency,
+        })),
+      };
+    },
+    addAccounts: async ({ bulk, email, password, label }) => {
+      if (bulk?.trim()) {
+        const res = addAccountsBulk(bulk);
+        if (res.added.length === 0 && res.skipped === 0) throw new Error("No valid email lines found");
+        log("ok", `Chat added ${res.added.length} Pixii mail(s)${res.skipped ? ` (${res.skipped} kept)` : ""}`);
+        broadcastState();
+        const snap = poolSnapshot();
+        const nextAcc = snap.accounts.find((a) => a.isNext);
+        return {
+          added: res.added.length,
+          skipped: res.skipped,
+          accounts: snap.accounts,
+          nextAccountLabel: nextAcc?.email || nextAcc?.label || null,
+        };
+      }
+      const cleanEmail = (email ?? "").trim();
+      const cleanLabel = (label ?? "").trim();
+      if (!cleanEmail && !cleanLabel) throw new Error("Provide at least one email address");
+      const res = addAccount({ email: cleanEmail, password, label: cleanLabel });
+      broadcastState();
+      const snap = poolSnapshot();
+      const nextAcc = snap.accounts.find((a) => a.isNext);
+      return {
+        added: res.alreadyExisted ? 0 : 1,
+        skipped: res.alreadyExisted ? 1 : 0,
+        alreadyExisted: res.alreadyExisted,
+        accounts: snap.accounts,
+        nextAccountLabel: nextAcc?.email || nextAcc?.label || null,
+      };
+    },
+    manageAccount: async ({ action, accountQuery }) => {
+      if (action === "list") {
+        return { message: "Loaded Pixii pool.", pool: poolSnapshot() };
+      }
+      if (action === "rotate") {
+        const { previous, next } = rotateAccount();
+        if (!next) throw new Error("No unused runnable accounts remaining in the pool");
+        if (previous) await closeAccountContextIfIdle(previous.id);
+        broadcastState();
+        return { message: `Switched Pixii account: ${previous?.label ?? "none"} → ${next.label}`, pool: poolSnapshot() };
+      }
+      const target = findPoolAccount(accountQuery) ?? (action === "mark_used" ? poolSnapshot().accounts.find((a) => a.isNext) ?? null : null);
+      if (!target) throw new Error(`Could not find account matching "${accountQuery ?? ""}"`);
+      if (action === "remove") {
+        await closeAccountContextIfIdle(target.id);
+        removeAccount(target.id);
+        broadcastState();
+        return { message: `Removed ${target.email || target.label} from pool.`, pool: poolSnapshot() };
+      }
+      const patch =
+        action === "mark_used"
+          ? { status: "used" as const, lastError: null }
+          : action === "mark_unused"
+            ? { status: (target.sessionExists ? "ready" : "needs_login") as "ready" | "needs_login", lastError: null }
+            : action === "enable"
+              ? { enabled: true }
+              : { enabled: false };
+      updateAccount(target.id, patch);
+      if (action === "mark_used" || action === "disable") {
+        await closeAccountContextIfIdle(target.id);
+      }
+      broadcastState();
+      return { message: `Updated ${target.email || target.label} (${action.replace("_", " ")}).`, pool: poolSnapshot() };
+    },
+    scrapeAsin: async (asin, refresh = false) => scrapeOne({ asin, refresh }),
+    startGeneration: async ({ asin, asins, country, prompt, concurrency, autoVerify, forceFresh }) => {
+      const list = Array.isArray(asins) && asins.length > 0 ? asins : asin ? [asin] : [];
+      if (list.length === 0) throw new Error("Provide at least one 10-character Amazon ASIN");
+      const cfg = loadConfig();
+      const problems = configProblems(cfg);
+      if (problems.length) throw new Error(`Config incomplete: ${problems.join("; ")}`);
+      const pool = loadPool();
+      const avail = pickAccount(pool, inFlightAccountIds);
+      if (pool.accounts.length > 0 && !avail && inFlightAccountIds.size === 0) {
+        throw new Error("All Pixii mails in pool are Used — add fresh mails or mark one unused first.");
+      }
+      const { enqueued, skippedActive } = await startRun(
+        list,
+        (country ?? "").trim().toUpperCase().slice(0, 2),
+        (prompt ?? "").trim(),
+        concurrency,
+        {
+          autoVerify: autoVerify !== false,
+          forceFresh: forceFresh === true,
+        },
+      );
+      if (enqueued.length === 0) {
+        throw new Error(`${skippedActive.join(", ")} is already queued or running.`);
+      }
+      return {
+        queued: true,
+        asin: enqueued[0].asin,
+        queuedAsins: enqueued.map((j) => j.asin),
+        accountLabel: enqueued[0].accountLabel ?? avail?.label ?? null,
+        accountEmail: enqueued[0].accountEmail ?? avail?.email ?? null,
+      };
+    },
+    verifyOrRerunAsins: async ({ asin, autoQueue, forceFresh, concurrency }) => {
+      return repairAndVerifyRuns({
+        onlyAsin: asin,
+        autoQueue,
+        forceFresh,
+        concurrency,
+      });
+    },
+    publishAsin: async ({ asin, modes, caption, useApify = true }) => {
+      const library = buildLibrary(await listRuns());
+      const item = library.find((entry) => entry.asin === asin);
+      const gen = item?.generations[0];
+      if (!gen) throw new Error(`No generated content found for ${asin} yet — generate it first.`);
+
+      const ig = await igStatus();
+      if (!ig.connected) throw new Error(`Instagram is not connected (${ig.error || "save a token in the sidebar first"}).`);
+
+      const published: PublishResult[] = [];
+      const captions: Awaited<ReturnType<typeof draftCaption>>[] = [];
+      for (const mode of modes) {
+        const files =
+          mode === "reel"
+            ? gen.reels[0]?.name
+              ? [gen.reels[0].name]
+              : []
+            : gen.carousels.slice(0, MAX_CAROUSEL).map((c) => c.name);
+        if (files.length === 0) {
+          throw new Error(`No ${mode === "reel" ? "reel videos" : "carousel images"} found for ${asin} (${gen.runId}).`);
+        }
+        let postCaption = (caption ?? "").trim();
+        if (!postCaption) {
+          const cap = await draftCaption({ asin, runId: gen.runId, count: files.length, mode, useApify });
+          captions.push(cap);
+          postCaption = cap.text;
+        }
+        const res = await publishPost({ runId: gen.runId, mode, files, caption: postCaption, asin });
+        published.push({
+          mediaId: res.mediaId,
+          permalink: res.permalink,
+          mode,
+          username: res.username,
+          caption: postCaption,
+          provider: captions[captions.length - 1]?.provider,
+        });
+      }
+      return { runId: gen.runId, asin, published, captions };
+    },
+    runPipeline: async ({ asin, publishModes, country, prompt }) => {
+      const library = buildLibrary(await listRuns());
+      const existing = library.find((entry) => entry.asin === asin)?.generations[0];
+      const hasAllModes =
+        existing &&
+        publishModes.every((m) => (m === "reel" ? existing.reels.length > 0 : existing.carousels.length > 0));
+
+      if (hasAllModes) {
+        const res = await buildAgentDeps().publishAsin({ asin, modes: publishModes, useApify: true });
+        return { stage: "published_existing", runId: res.runId, asin, published: res.published };
+      }
+
+      const cfg = loadConfig();
+      const problems = configProblems(cfg);
+      if (problems.length) throw new Error(`Config incomplete: ${problems.join("; ")}`);
+      const pool = loadPool();
+      const active = pickAccount(pool, inFlightAccountIds);
+      if (pool.accounts.length > 0 && !active && inFlightAccountIds.size === 0) {
+        throw new Error("All Pixii mails in pool are Used — add fresh mails or mark one unused first.");
+      }
+      const ig = await igStatus();
+      if (!ig.connected) {
+        throw new Error(`Connect an Instagram account first before running a generate → Instagram pipeline (${ig.error || "disconnected"}).`);
+      }
+
+      const { enqueued, waitAll } = await startRun([asin], (country ?? "").trim().toUpperCase().slice(0, 2), (prompt ?? "").trim());
+      const targetJob = enqueued[0] ?? jobs.find((j) => j.asin === asin && (j.phase === "queued" || j.phase === "running"));
+      const activeAccountLabel = targetJob?.accountLabel ?? active?.email ?? active?.label ?? null;
+      activePipeline = { asin, publishModes, stage: "generating" };
+      broadcast("chat", { messages: loadChat(), busy: chatBusy, pipeline: activePipeline });
+
+      void (async () => {
+        try {
+          const [finishedJob] = enqueued.length ? await waitAll : targetJob ? [await waitForJob(targetJob.id)] : [];
+          if (!finishedJob || finishedJob.phase !== "done") {
+            throw new Error(finishedJob?.error || "Background generation did not finish cleanly");
+          }
+          activePipeline = { asin, publishModes, stage: "publishing" };
+          broadcast("chat", { messages: loadChat(), busy: chatBusy, pipeline: activePipeline });
+
+          const pub = await buildAgentDeps().publishAsin({ asin, modes: publishModes, useApify: true });
+          const summaryLines = pub.published
+            .map((p) => `- **${p.mode.toUpperCase()}** on @${p.username}: ${p.permalink ?? p.mediaId}`)
+            .join("\n");
+          activePipeline = null;
+          appendChatMessage(
+            "assistant",
+            `Finished generating **${asin}** and posted to Instagram:\n${summaryLines}`,
+            [{ tool: "run_asin_pipeline", summary: `Generated & published ${asin} (${publishModes.join(" + ")})`, ok: true }],
+          );
+        } catch (err) {
+          activePipeline = null;
+          appendChatMessage(
+            "assistant",
+            `Background pipeline for **${asin}** stopped: ${(err as Error).message}`,
+            [{ tool: "run_asin_pipeline", summary: (err as Error).message, ok: false }],
+          );
+        }
+      })();
+
+      return {
+        stage: "started_background",
+        asin,
+        accountLabel: activeAccountLabel,
+        publishModes,
+      };
+    },
+    manageReelAutoDm: async (input) => {
+      if (input.action === "list") {
+        const data = await autoDmPayload();
+        return {
+          message: `${data.reels.length} published Reel(s), ${Object.values(data.state.rules).filter((r) => r.enabled).length} active Auto-DM rule(s).`,
+          reels: data.reels.map((r) => ({
+            mediaId: r.mediaId,
+            asin: r.asin,
+            permalink: r.permalink,
+            link: r.rule?.link || "",
+            enabled: r.rule?.enabled ?? false,
+          })),
+          capabilities: data.capabilities,
+        };
+      }
+      if (input.action === "set") {
+        const reels = await publishedReelsCatalog();
+        const target =
+          (input.mediaId ? reels.find((r) => r.mediaId === input.mediaId) : undefined) ??
+          (input.asin ? reels.find((r) => r.asin?.toUpperCase() === input.asin?.toUpperCase()) : undefined);
+        const mediaId = target?.mediaId || input.mediaId || "";
+        if (!mediaId) throw new Error("Specify a published Reel mediaId or an ASIN that already has a published Reel.");
+        const needAutoGen = !(input.message || (target?.rule?.variations?.length ?? 0) > 0);
+        const autoDraft = needAutoGen
+          ? await draftAutoDmVariations({ mediaId, asin: target?.asin ?? input.asin, useApify: true })
+          : null;
+        const res = upsertAutoDmRule(OUT_ROOT, {
+          mediaId,
+          permalink: target?.permalink ?? null,
+          asin: target?.asin ?? input.asin ?? null,
+          link: input.link,
+          message: input.message,
+          ...(autoDraft ? { variations: autoDraft.variations, commentReplies: autoDraft.commentReplies } : {}),
+          ...(input.commentReplies ? { commentReplies: input.commentReplies } : {}),
+          ...(typeof input.commentReplyEnabled === "boolean" ? { commentReplyEnabled: input.commentReplyEnabled } : {}),
+          keywords: input.keywords,
+          enabled: input.enabled !== false,
+        });
+        const payload = await autoDmPayload();
+        broadcast("autodm", payload);
+        void syncAutoDmToCloud();
+        return {
+          message: `Saved Auto-DM link for published Reel ${res.rule.permalink || mediaId} → ${res.rule.link}`,
+          rule: res.rule,
+          capabilities: payload.capabilities,
+        };
+      }
+      if (input.action === "delete") {
+        if (!input.mediaId) throw new Error("Missing Reel mediaId");
+        deleteAutoDmRule(OUT_ROOT, input.mediaId);
+        const payload = await autoDmPayload();
+        broadcast("autodm", payload);
+        void syncAutoDmToCloud();
+        return { message: `Removed Auto-DM rule for ${input.mediaId}` };
+      }
+      const report = await runAutoDmCycle({ dryRun: input.action === "test", onlyMediaId: input.mediaId });
+      const payload = await autoDmPayload();
+      broadcast("autodm", payload);
+      return {
+        message: `${report.dryRun ? "Dry-run" : "Checked"} ${report.checkedRules} rule(s), ${report.checkedComments} comment(s): ${report.matched} matched, ${report.sent} sent, ${report.failed} failed.`,
+        report,
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------- auto-DM per published reel
+
+async function publishedReelsCatalog(refresh = false) {
+  const runs = await listRuns();
+  const library = buildLibrary(runs);
+  const scrapes = await listScrapes();
+  const scrapeUrlByAsin = new Map(scrapes.map((s) => [s.asin, s.summary.url]));
+  const country = loadConfig().country;
+  const dmState = loadAutoDmState(OUT_ROOT);
+
+  const localByMedia = new Map<string, { asin: string; permalink: string | null; caption: string; publishedAt: string; thumbUrl: string | null; runId: string }>();
+  for (const item of library) {
+    for (const gen of item.generations) {
+      const reelThumb = gen.reels[0]?.url ?? null;
+      for (const pub of gen.published) {
+        if (pub.mode !== "reel" || !pub.mediaId) continue;
+        localByMedia.set(pub.mediaId, {
+          asin: item.asin,
+          permalink: pub.permalink,
+          caption: pub.caption,
+          publishedAt: pub.publishedAt,
+          thumbUrl: reelThumb,
+          runId: gen.runId,
+        });
+      }
+    }
+  }
+
+  const ig = await igStatus();
+  const token = (process.env.META_ACCESS_TOKEN ?? "").trim();
+  let liveReels: PublishedReel[] = [];
+  if (ig.connected && ig.igUserId && token) {
+    if (!refresh && reelsCache && reelsCache.igUserId === ig.igUserId && Date.now() - reelsCache.at < 30_000) {
+      liveReels = reelsCache.reels;
+    } else {
+      try {
+        liveReels = await fetchPublishedReels(token, ig.igUserId);
+        reelsCache = { at: Date.now(), igUserId: ig.igUserId, reels: liveReels };
+      } catch (err) {
+        log("warn", `Could not fetch live published Reels: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  const seen = new Set<string>();
+  const out: Array<{
+    mediaId: string;
+    permalink: string | null;
+    caption: string;
+    timestamp: string | null;
+    thumbnailUrl: string | null;
+    asin: string | null;
+    suggestedLink: string | null;
+    source: "instagram" | "local";
+    rule: ReturnType<typeof loadAutoDmState>["rules"][string] | null;
+  }> = [];
+
+  for (const reel of liveReels) {
+    seen.add(reel.mediaId);
+    const local = localByMedia.get(reel.mediaId);
+    const asin = local?.asin ?? extractAsinFromText(reel.caption);
+    const suggestedLink = asin ? scrapeUrlByAsin.get(asin) || `https://${amazonDomain(country)}/dp/${asin}` : null;
+    out.push({
+      mediaId: reel.mediaId,
+      permalink: reel.permalink ?? local?.permalink ?? null,
+      caption: reel.caption || local?.caption || "",
+      timestamp: reel.timestamp ?? local?.publishedAt ?? null,
+      thumbnailUrl: reel.thumbnailUrl ?? local?.thumbUrl ?? null,
+      asin,
+      suggestedLink,
+      source: "instagram",
+      rule: dmState.rules[reel.mediaId] ?? null,
+    });
+  }
+
+  for (const [mediaId, local] of localByMedia.entries()) {
+    if (seen.has(mediaId)) continue;
+    seen.add(mediaId);
+    const suggestedLink = scrapeUrlByAsin.get(local.asin) || `https://${amazonDomain(country)}/dp/${local.asin}`;
+    out.push({
+      mediaId,
+      permalink: local.permalink,
+      caption: local.caption,
+      timestamp: local.publishedAt,
+      thumbnailUrl: local.thumbUrl,
+      asin: local.asin,
+      suggestedLink,
+      source: "local",
+      rule: dmState.rules[mediaId] ?? null,
+    });
+  }
+
+  return out;
+}
+
+async function autoDmPayload(refresh = false) {
+  const ig = await igStatus(refresh);
+  const token = (process.env.META_ACCESS_TOKEN ?? "").trim();
+  let capabilities: DmCapabilities = {
+    ready: false,
+    loginType: token.startsWith("IG") ? "instagram" : "facebook",
+    granted: [],
+    missing: ["instagram_manage_comments", "pages_messaging"],
+    note: ig.error || "Connect an Instagram account first.",
+  };
+  if (ig.connected && token) {
+    if (!refresh && dmCapCache && Date.now() - dmCapCache.at < 30_000) {
+      capabilities = dmCapCache.caps;
+    } else {
+      capabilities = await checkDmCapabilities(token);
+      dmCapCache = { at: Date.now(), caps: capabilities };
+    }
+  }
+  const reels = await publishedReelsCatalog(refresh);
+  return {
+    reels,
+    state: loadAutoDmState(OUT_ROOT),
+    capabilities,
+    instagram: ig,
+    runningNow: dmRunning,
+  };
+}
+
+async function runAutoDmCycle(options: { dryRun?: boolean; onlyMediaId?: string } = {}) {
+  if (dmRunning) throw new HttpError(409, "An Auto-DM check is already in progress");
+  const ig = await igStatus();
+  const token = (process.env.META_ACCESS_TOKEN ?? "").trim();
+  if (!ig.connected || !token) {
+    throw new HttpError(400, "Connect an Instagram account first before running Auto-DM");
+  }
+
+  dmRunning = true;
+  try {
+    const report = await processAutoDmRules(
+      OUT_ROOT,
+      {
+        ownUsername: ig.username,
+        brand: ig.username || brandName(),
+        fetchComments: (mediaId) => fetchReelComments(token, mediaId),
+        resolveUserName: (c) => (c.fromId ? fetchCommenterName(token, c.fromId, ig.igUserId ?? undefined) : Promise.resolve(null)),
+        sendReply: (commentId, text) =>
+          sendCommentPrivateReply(token, { commentId, text, igUserId: ig.igUserId ?? undefined }),
+        sendCommentReply: (commentId, text) => replyToComment(token, { commentId, text }),
+      },
+      options,
+    );
+    if (report.sent > 0 && !report.dryRun) {
+      log(
+        "ok",
+        `Auto-DM sent ${report.sent} Private Repl${report.sent === 1 ? "y" : "ies"}${
+          report.commentReplied ? ` + ${report.commentReplied} comment repl${report.commentReplied === 1 ? "y" : "ies"}` : ""
+        } on Reels`,
+      );
+    } else if (report.failed > 0) {
+      log("warn", `Auto-DM checked ${report.checkedComments} comments: ${report.failed} DM send(s) failed`);
+    }
+    return report;
+  } finally {
+    dmRunning = false;
+  }
+}
+
+/** Best-effort background sync of Auto-DM rules to the deployed 24/7 Cloudflare Worker when configured. */
+async function syncAutoDmToCloud(options: { syncPolling?: boolean } = {}): Promise<void> {
+  const workerUrl = (process.env.CLOUDFLARE_WORKER_URL ?? "").trim().replace(/\/+$/, "");
+  const adminKey = (process.env.CLOUDFLARE_WORKER_ADMIN_KEY || process.env.ADMIN_API_KEY || "").trim();
+  if (!workerUrl || !adminKey) return;
+
+  const dm = loadAutoDmState(OUT_ROOT);
+  const igUserId = (process.env.META_IG_USER_ID ?? "").trim();
+  const brand = (process.env.IG_BRAND || brandName()).replace(/^@+/, "");
+
+  try {
+    const res = await fetch(`${workerUrl}/api/sync`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${adminKey}`,
+      },
+      body: JSON.stringify({
+        brand,
+        igUserId,
+        rules: dm.rules,
+        repliedCommentIds: dm.repliedCommentIds,
+        ...(options.syncPolling ? { pollingEnabled: dm.pollingEnabled } : {}),
+      }),
+    });
+    if (!res.ok) {
+      log("warn", `Cloudflare Auto-DM sync returned HTTP ${res.status}`);
+    }
+  } catch (err) {
+    log("warn", `Cloudflare Auto-DM sync failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+setInterval(() => {
+  const dm = loadAutoDmState(OUT_ROOT);
+  if (!dm.pollingEnabled || dmRunning) return;
+  const hasEnabled = Object.values(dm.rules).some((r) => r.enabled);
+  if (!hasEnabled) return;
+  const lastMs = dm.lastRunAt ? Date.parse(dm.lastRunAt) : 0;
+  if (lastMs && Date.now() - lastMs < dm.pollIntervalSec * 1000) return;
+  void runAutoDmCycle()
+    .then(async () => broadcast("autodm", await autoDmPayload()))
+    .catch(() => {});
+}, 15_000).unref();
+
+// ---------------------------------------------------------------- server
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url ?? "/", `http://${HOST}:${PORT}`);
+  const route = `${req.method} ${url.pathname}`;
+
+  try {
+    if (route === "GET /" || route === "GET /index.html") {
+      return await serveFile(req, res, path.join(UI_ROOT, "index.html"), "text/html; charset=utf-8");
+    }
+    if (route === "GET /app.js") {
+      return await serveFile(req, res, path.join(UI_ROOT, "app.js"), "text/javascript; charset=utf-8");
+    }
+
+    if (route === "GET /api/state") return sendJson(res, 200, snapshotState());
+    if (route === "GET /api/results") return sendJson(res, 200, await listRuns());
+    if (route === "GET /api/library") return sendJson(res, 200, buildLibrary(await listRuns()));
+    if (route === "POST /api/organize") {
+      const report = await migrateLegacyOutputs(OUT_ROOT);
+      broadcast("results");
+      return sendJson(res, 200, report);
+    }
+
+    if (route === "GET /api/media") {
+      const rel = url.searchParams.get("p") ?? "";
+      const file = path.resolve(OUT_ROOT, rel);
+      if (!file.startsWith(OUT_ROOT + path.sep)) return sendJson(res, 403, { error: "Outside the output folder" });
+      const type = MEDIA_TYPES[path.extname(file).toLowerCase()] ?? "application/octet-stream";
+      return await serveFile(req, res, file, type);
+    }
+
+    if (route === "GET /api/scrapes") {
+      return sendJson(res, 200, await listScrapes());
+    }
+
+    if (route === "GET /api/scrape") {
+      const asin = url.searchParams.get("asin") ?? "";
+      const record = await loadScrape(asin);
+      if (!record) return sendJson(res, 404, { error: `Nothing scraped for ${asin.toUpperCase()} yet` });
+      return sendJson(res, 200, record);
+    }
+
+    if (route === "POST /api/scrape") {
+      const body = await readJson(req);
+      return sendJson(res, 200, await scrapeOne(body));
+    }
+
+    if (route === "GET /api/instagram") {
+      return sendJson(res, 200, await igStatus(url.searchParams.get("refresh") === "1"));
+    }
+
+    if (route === "POST /api/instagram/connect") {
+      const body = await readJson(req);
+      let token = typeof body.token === "string" ? body.token.trim() : "";
+      const hint = typeof body.igUserId === "string" ? body.igUserId.trim() : "";
+      const appId = typeof body.appId === "string" ? body.appId.trim() : "";
+      const appSecret = typeof body.appSecret === "string" ? body.appSecret.trim() : "";
+      if (!token) return sendJson(res, 400, { error: "Paste an access token first" });
+
+      if (appId) await setEnvValue("META_APP_ID", appId);
+      if (appSecret) await setEnvValue("META_APP_SECRET", appSecret);
+
+      let days: number | null = null;
+      try {
+        const exchanged = await exchangeLongLivedToken(token, { appId: appId || undefined, appSecret: appSecret || undefined });
+        if (exchanged?.accessToken) {
+          token = exchanged.accessToken;
+          if (exchanged.expiresIn) days = Math.round(exchanged.expiresIn / 86_400);
+        }
+      } catch (err) {
+        log("warn", `Could not exchange for 60-day token (${(err as Error).message}) — using original token`);
+      }
+
+      const account = await resolveAccount(token, hint || undefined).catch((err) => {
+        throw new HttpError(400, (err as Error).message);
+      });
+      await setEnvValue("META_ACCESS_TOKEN", token);
+      await setEnvValue("META_IG_USER_ID", account.igUserId);
+      igCache = null;
+      dmCapCache = null;
+      reelsCache = null;
+      log("ok", `Instagram connected as @${account.username}${days ? ` (${days}-day token)` : ""}`);
+      return sendJson(res, 200, await igStatus(true));
+    }
+
+    if (route === "POST /api/instagram/disconnect") {
+      await setEnvValue("META_ACCESS_TOKEN", null);
+      await setEnvValue("META_IG_USER_ID", null);
+      igCache = null;
+      dmCapCache = null;
+      reelsCache = null;
+      log("info", "Instagram disconnected");
+      return sendJson(res, 200, await igStatus(true));
+    }
+
+    if (route === "POST /api/caption") {
+      const body = await readJson(req);
+      return sendJson(res, 200, await draftCaption(body));
+    }
+
+    if (route === "POST /api/instagram/publish") {
+      const body = await readJson(req);
+      return sendJson(res, 200, await publishPost(body));
+    }
+
+    if (route === "GET /api/accounts") {
+      return sendJson(res, 200, poolSnapshot());
+    }
+
+    if (route === "POST /api/accounts") {
+      const body = await readJson(req);
+      if (typeof body.bulk === "string" && body.bulk.trim()) {
+        const { added, skipped } = addAccountsBulk(body.bulk);
+        if (added.length === 0 && skipped === 0) return sendJson(res, 400, { error: "No valid account lines found" });
+        const note = skipped > 0 ? ` (${skipped} existing mail${skipped === 1 ? "" : "s"} kept as-is)` : "";
+        log("ok", `Added ${added.length} Pixii account(s) to the pool${note}`);
+        broadcastState();
+        return sendJson(res, 200, poolSnapshot());
+      }
+      const email = typeof body.email === "string" ? body.email.trim() : "";
+      const password = typeof body.password === "string" ? body.password.trim() : "";
+      const label = typeof body.label === "string" ? body.label.trim() : "";
+      if (!email && !label) return sendJson(res, 400, { error: "Enter an email or label" });
+      const { account, alreadyExisted } = addAccount({ email, password, label });
+      log(
+        alreadyExisted ? "info" : "ok",
+        alreadyExisted
+          ? `Mail "${account.email || account.label}" is already in the pool (${account.status})`
+          : `Added Pixii account "${account.label}"`,
+      );
+      broadcastState();
+      return sendJson(res, 200, poolSnapshot());
+    }
+
+    if (route === "POST /api/accounts/import-default") {
+      const body = await readJson(req);
+      const email = typeof body.email === "string" ? body.email.trim() : "";
+      const label = typeof body.label === "string" ? body.label.trim() : "Default Pixii Profile";
+      const { account, alreadyExisted } = importDefaultProfile(email, label);
+      log("info", alreadyExisted ? `Default profile already in pool as ${account.label}` : `Imported .browser-profile as ${account.label}`);
+      broadcastState();
+      return sendJson(res, 200, poolSnapshot());
+    }
+
+    if (route === "POST /api/accounts/rotate") {
+      const body = await readJson(req);
+      const targetId = typeof body.id === "string" ? body.id.trim() : "";
+      if (targetId) {
+        const prev = pickAccount();
+        const { account } = setActiveAccount(targetId);
+        if (!account) return sendJson(res, 404, { error: "Account not found" });
+        if (prev && prev.id !== account.id) await closeAccountContextIfIdle(prev.id);
+        log("info", `Active Pixii account set to ${account.label}`);
+      } else {
+        const { previous, next } = rotateAccount();
+        if (!next) return sendJson(res, 400, { error: "No enabled accounts in pool" });
+        if (previous && previous.id !== next.id) await closeAccountContextIfIdle(previous.id);
+        log("info", `Switched Pixii account → ${next.label}`);
+      }
+      broadcastState();
+      return sendJson(res, 200, poolSnapshot());
+    }
+
+    if (route === "POST /api/accounts/toggle-rotate") {
+      const body = await readJson(req);
+      setRotateAfterNewGeneration(body.enabled !== false);
+      broadcastState();
+      return sendJson(res, 200, poolSnapshot());
+    }
+
+    if (route === "POST /api/accounts/update") {
+      const body = await readJson(req);
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      if (!id) return sendJson(res, 400, { error: "Missing account id" });
+      const { account } = updateAccount(id, {
+        ...(typeof body.label === "string" ? { label: body.label } : {}),
+        ...(typeof body.email === "string" ? { email: body.email } : {}),
+        ...(typeof body.password === "string" ? { password: body.password } : {}),
+        ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+        ...(typeof body.status === "string" ? { status: body.status as any } : {}),
+        ...(body.lastError === null ? { lastError: null } : {}),
+      });
+      if (!account) return sendJson(res, 404, { error: "Account not found" });
+      if (!account.enabled || account.status === "used" || account.status === "exhausted") {
+        await closeAccountContextIfIdle(account.id);
+      }
+      broadcastState();
+      return sendJson(res, 200, poolSnapshot());
+    }
+
+    if (route === "POST /api/accounts/delete") {
+      const body = await readJson(req);
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      if (!id) return sendJson(res, 400, { error: "Missing account id" });
+      await closeAccountContextIfIdle(id);
+      const { removed } = removeAccount(id, body.deleteProfile === true);
+      if (!removed) return sendJson(res, 404, { error: "Account not found" });
+      log("info", `Removed Pixii account ${id}`);
+      broadcastState();
+      return sendJson(res, 200, poolSnapshot());
+    }
+
+    if (route === "POST /api/accounts/login") {
+      const body = await readJson(req);
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      const autoLogin = body.autoLogin === true;
+      await openBrowser(id || undefined, autoLogin);
+      return sendJson(res, 200, snapshotState());
+    }
+
+    if (route === "POST /api/browser/open") {
+      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+      const id = typeof body.accountId === "string" ? body.accountId.trim() : undefined;
+      await openBrowser(id, false);
+      return sendJson(res, 200, snapshotState());
+    }
+
+    if (route === "POST /api/browser/close") {
+      await closeBrowser();
+      return sendJson(res, 200, snapshotState());
+    }
+
+    if (route === "POST /api/run") {
+      const body = await readJson(req);
+      const items = parseRunItems(body.items ?? body.asins ?? body.asin);
+      if (items.length === 0) return sendJson(res, 400, { error: "Add at least one ASIN or product URL" });
+
+      const country = typeof body.country === "string" ? body.country.trim().toUpperCase().slice(0, 2) : "";
+      const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+      const { enqueued, skippedActive } = await startRun(items, country, prompt, body.concurrency, {
+        autoVerify: body.autoVerify !== false,
+        forceFresh: body.forceFresh === true,
+      });
+      if (enqueued.length === 0) {
+        return sendJson(res, 409, { error: `${skippedActive.join(", ")} is already queued or running` });
+      }
+      return sendJson(res, 202, {
+        queued: enqueued.length,
+        skippedActive,
+        concurrency: maxConcurrency,
+        jobs: enqueued.map(toPublicJob),
+      });
+    }
+
+    if (route === "POST /api/concurrency") {
+      const body = await readJson(req);
+      maxConcurrency = clampConcurrency(body.concurrency, maxConcurrency);
+      pumpQueue();
+      broadcastState();
+      return sendJson(res, 200, snapshotState());
+    }
+
+    if (route === "POST /api/runs/verify") {
+      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+      const onlyAsin = typeof body.asin === "string" ? body.asin.trim() : undefined;
+      const report = await repairAndVerifyRuns({
+        onlyAsin: onlyAsin || undefined,
+        autoQueue: body.autoQueue === true,
+        forceFresh: body.forceFresh === true,
+        concurrency: body.concurrency,
+      });
+      return sendJson(res, 200, { ok: true, ...report });
+    }
+
+    if (route === "POST /api/run/focus") {
+      const body = await readJson(req);
+      const jobId = typeof body.jobId === "string" ? body.jobId.trim() : "";
+      const found = jobs.find((j) => j.id === jobId);
+      if (!found) return sendJson(res, 404, { error: "Job not found" });
+      primaryJobId = found.id;
+      broadcast("progress", currentProgress());
+      broadcastState();
+      return sendJson(res, 200, snapshotState());
+    }
+
+    if (route === "PUT /api/config") {
+      const body = await readJson(req);
+      const cfg = loadConfig();
+      if (typeof body.url === "string") cfg.url = body.url.trim();
+      if (typeof body.name === "string" && body.name.trim()) cfg.name = body.name.trim();
+      if (typeof body.country === "string" && body.country.trim()) {
+        cfg.country = body.country.trim().toUpperCase().slice(0, 2);
+      }
+      const selectors = body.selectors as Record<string, unknown> | undefined;
+      if (selectors) {
+        const keys = [
+          "listingsTile",
+          "amazonTile",
+          "recentWorkItem",
+          "productInput",
+          "countryTrigger",
+          "countryOption",
+          "continueButton",
+          "promptInput",
+          "submitButton",
+          "visualsButton",
+          "resultMedia",
+          "readyMarker",
+          "downloadButton",
+          "videoTile",
+          "videoFormatOption",
+          "videoIdeaBox",
+          "videoGenerateButton",
+        ] as const;
+        for (const key of keys) {
+          const value = selectors[key];
+          if (typeof value === "string") cfg.selectors[key] = value.trim();
+        }
+      }
+      if (Array.isArray(body.videoFormats)) {
+        cfg.videoFormats = body.videoFormats
+          .filter((f): f is string => typeof f === "string")
+          .map((f) => f.trim())
+          .filter(Boolean);
+      } else if (typeof body.videoFormats === "string") {
+        cfg.videoFormats = body.videoFormats
+          .split(",")
+          .map((f) => f.trim())
+          .filter(Boolean);
+      }
+
+      saveConfig(cfg);
+      log("ok", "Settings saved to config.local.json");
+      broadcastState();
+      return sendJson(res, 200, snapshotState());
+    }
+
+    if (route === "GET /api/autodm") {
+      return sendJson(res, 200, await autoDmPayload(url.searchParams.get("refresh") === "1"));
+    }
+
+    if (route === "POST /api/autodm/rule") {
+      const body = await readJson(req);
+      const mediaId = String(body.mediaId ?? "").trim();
+      if (!mediaId) return sendJson(res, 400, { error: "Missing Reel mediaId" });
+      if (body.delete === true) {
+        deleteAutoDmRule(OUT_ROOT, mediaId);
+        const payload = await autoDmPayload();
+        broadcast("autodm", payload);
+        void syncAutoDmToCloud();
+        log("info", `Removed Auto-DM rule for Reel ${mediaId}`);
+        return sendJson(res, 200, payload);
+      }
+      const catalog = await publishedReelsCatalog();
+      const publishedReel = catalog.find((r) => r.mediaId === mediaId);
+      if (!publishedReel) {
+        return sendJson(res, 404, { error: "Only published Reels can be mapped — sync published Reels first." });
+      }
+      const variations = Array.isArray(body.variations)
+        ? body.variations.filter((v): v is string => typeof v === "string")
+        : undefined;
+      const commentReplies =
+        Array.isArray(body.commentReplies) || typeof body.commentReplies === "string"
+          ? (body.commentReplies as string | string[])
+          : undefined;
+      const { rule } = upsertAutoDmRule(OUT_ROOT, {
+        mediaId,
+        permalink: publishedReel.permalink,
+        asin: typeof body.asin === "string" ? body.asin.trim() || publishedReel.asin : publishedReel.asin,
+        link: typeof body.link === "string" ? body.link : undefined,
+        message: typeof body.message === "string" ? body.message : undefined,
+        ...(variations ? { variations } : {}),
+        ...(commentReplies !== undefined ? { commentReplies } : {}),
+        ...(typeof body.commentReplyEnabled === "boolean" ? { commentReplyEnabled: body.commentReplyEnabled } : {}),
+        keywords: Array.isArray(body.keywords) || typeof body.keywords === "string" ? (body.keywords as string | string[]) : undefined,
+        enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+      });
+      const payload = await autoDmPayload();
+      broadcast("autodm", payload);
+      void syncAutoDmToCloud();
+      log("ok", `Saved Auto-DM link for Reel ${rule.permalink ?? mediaId}${rule.enabled ? " (ON)" : " (OFF)"}`);
+      return sendJson(res, 200, payload);
+    }
+
+    if (route === "POST /api/autodm/generate") {
+      const body = await readJson(req);
+      return sendJson(res, 200, await draftAutoDmVariations(body));
+    }
+
+    if (route === "POST /api/autodm/toggle") {
+      const body = await readJson(req);
+      setAutoDmPolling(
+        OUT_ROOT,
+        body.pollingEnabled === true,
+        typeof body.pollIntervalSec === "number" ? body.pollIntervalSec : undefined,
+      );
+      const payload = await autoDmPayload();
+      broadcast("autodm", payload);
+      void syncAutoDmToCloud({ syncPolling: true });
+      log("info", `Auto-DM background polling ${payload.state.pollingEnabled ? "enabled" : "paused"}`);
+      return sendJson(res, 200, payload);
+    }
+
+    if (route === "POST /api/autodm/run") {
+      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+      const report = await runAutoDmCycle({
+        dryRun: body.dryRun === true,
+        onlyMediaId: typeof body.mediaId === "string" && body.mediaId.trim() ? body.mediaId.trim() : undefined,
+      });
+      const payload = await autoDmPayload();
+      broadcast("autodm", payload);
+      return sendJson(res, 200, { report, ...payload });
+    }
+
+    if (route === "GET /api/chat") {
+      return sendJson(res, 200, { messages: loadChat(), busy: chatBusy, pipeline: activePipeline });
+    }
+
+    if (route === "POST /api/chat/reset") {
+      chatMessages = [];
+      saveChat();
+      broadcast("chat", { messages: chatMessages, busy: chatBusy, pipeline: activePipeline });
+      return sendJson(res, 200, { messages: chatMessages, pipeline: activePipeline });
+    }
+
+    if (route === "POST /api/chat") {
+      if (chatBusy) return sendJson(res, 409, { error: "Assistant is still finishing the previous message" });
+      const body = await readJson(req);
+      const text = typeof body.message === "string" ? body.message.trim() : "";
+      if (!text) return sendJson(res, 400, { error: "Type a message or paste an ASIN / account list" });
+
+      chatBusy = true;
+      appendChatMessage("user", text);
+      try {
+        const result = await runChatTurn(loadChat(), buildAgentDeps());
+        chatBusy = false;
+        const reply = appendChatMessage("assistant", result.text, result.actions);
+        return sendJson(res, 200, { messages: loadChat(), reply, provider: result.provider, pipeline: activePipeline });
+      } finally {
+        if (chatBusy) {
+          chatBusy = false;
+          broadcast("chat", { messages: loadChat(), busy: false, pipeline: activePipeline });
+        }
+      }
+    }
+
+    if (route === "GET /api/events") {
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-store",
+        connection: "keep-alive",
+      });
+      res.write(": connected\n\n");
+      for (const line of logBuffer) res.write(sse("log", line));
+      res.write(sse("state", snapshotState()));
+      res.write(sse("chat", { messages: loadChat(), busy: chatBusy, pipeline: activePipeline }));
+      clients.add(res);
+
+      const keepAlive = setInterval(() => {
+        try {
+          res.write(": ping\n\n");
+        } catch {
+          clients.delete(res);
+        }
+      }, 25_000);
+
+      req.on("close", () => {
+        clearInterval(keepAlive);
+        clients.delete(res);
+      });
+      return;
+    }
+
+    sendJson(res, 404, { error: `No route for ${route}` });
+  } catch (err) {
+    sendJson(res, err instanceof HttpError ? err.status : 500, { error: (err as Error).message });
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  const address = server.address();
+  const actualPort = typeof address === "object" && address ? address.port : PORT;
+  console.log(`\nContent Studio running at http://${HOST}:${actualPort}`);
+  console.log(`Results folder: ${OUT_ROOT}`);
+  console.log("Press Ctrl+C to stop.\n");
+});
+
+server.on("error", (err: NodeJS.ErrnoException) => {
+  if (err.code === "EADDRINUSE") {
+    console.error(`Port ${PORT} is already in use. Close the other process or run: PORT=4174 bun run ui`);
+  } else {
+    console.error(err.message);
+  }
+  process.exit(1);
+});

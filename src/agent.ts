@@ -1,0 +1,852 @@
+/**
+ * Content Studio AI Copilot (`src/agent.ts`).
+ *
+ * Lets users interact naturally in chat to manage the Pixii account pool
+ * (add mails, rotate, mark used/unused), scrape Amazon ASINs, start background
+ * Pixii generations, and draft AI captions + publish Carousels/Reels to
+ * Instagram — even in an automated background pipeline (ASIN -> generate -> post).
+ *
+ * Supports native tool calling via Groq -> Gemini, with a deterministic command
+ * router fallback so core workflows also work reliably offline / in tests.
+ */
+import type { PublicAccountView, PublicPoolSnapshot } from "./accounts";
+import type { ScrapeRecord } from "./amazon";
+import type { CaptionResult } from "./captions";
+
+export type ChatAction = {
+  tool: string;
+  summary: string;
+  ok: boolean;
+};
+
+export type ChatMessage = {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  createdAt: string;
+  actions?: ChatAction[];
+};
+
+export type PublishMode = "carousel" | "reel";
+
+export type StudioLibraryItem = {
+  asin: string;
+  latestSavedAt: string | null;
+  generations: Array<{
+    runId: string;
+    generationId: string;
+    savedAt: string | null;
+    carousels: Array<{ name: string }>;
+    reels: Array<{ name: string }>;
+    published: Array<{ mode: PublishMode; mediaId: string; permalink: string | null; publishedAt: string }>;
+  }>;
+};
+
+export type StudioSnapshot = {
+  country: string;
+  running: boolean;
+  progress: { phase: string; item: string | null; note: string; runId: string | null };
+  accounts: PublicPoolSnapshot;
+  instagram: { connected: boolean; username: string | null; igUserId: string | null; brand: string; error: string | null };
+  library: StudioLibraryItem[];
+  scrapes: Array<{ asin: string; title: string; brand: string | null; price: number | null; currency: string | null }>;
+};
+
+export type PublishResult = {
+  mediaId: string;
+  permalink: string | null;
+  mode: PublishMode;
+  username: string;
+  caption?: string;
+  provider?: string;
+};
+
+export type AgentDeps = {
+  getSnapshot: () => Promise<StudioSnapshot>;
+  addAccounts: (input: { bulk?: string; email?: string; password?: string; label?: string }) => Promise<{
+    added: number;
+    skipped: number;
+    accounts: PublicAccountView[];
+    nextAccountLabel: string | null;
+    alreadyExisted?: boolean;
+  }>;
+  manageAccount: (input: {
+    action: "list" | "rotate" | "mark_used" | "mark_unused" | "enable" | "disable" | "remove";
+    accountQuery?: string;
+  }) => Promise<{ message: string; pool: PublicPoolSnapshot }>;
+  scrapeAsin: (asin: string, refresh?: boolean) => Promise<ScrapeRecord>;
+  startGeneration: (input: {
+    asin: string;
+    asins?: string[];
+    country?: string;
+    prompt?: string;
+    concurrency?: number;
+    autoVerify?: boolean;
+    forceFresh?: boolean;
+  }) => Promise<{
+    queued: boolean;
+    asin: string;
+    queuedAsins?: string[];
+    accountLabel: string | null;
+    accountEmail: string | null;
+  }>;
+  verifyOrRerunAsins?: (input: {
+    asin?: string;
+    autoQueue?: boolean;
+    forceFresh?: boolean;
+    concurrency?: number;
+  }) => Promise<{
+    scanned: number;
+    repairedFiles: number;
+    incompleteAsins: string[];
+    queuedAsins: string[];
+    skippedActive: string[];
+  }>;
+  publishAsin: (input: {
+    asin: string;
+    modes: PublishMode[];
+    caption?: string;
+    useApify?: boolean;
+  }) => Promise<{ runId: string; asin: string; published: PublishResult[]; captions: CaptionResult[] }>;
+  runPipeline: (input: {
+    asin: string;
+    publishModes: PublishMode[];
+    country?: string;
+    prompt?: string;
+  }) => Promise<
+    | { stage: "published_existing"; runId: string; asin: string; published: PublishResult[] }
+    | { stage: "started_background"; asin: string; accountLabel: string | null; publishModes: PublishMode[] }
+  >;
+  manageReelAutoDm?: (input: {
+    action: "list" | "set" | "delete" | "run" | "test";
+    mediaId?: string;
+    asin?: string;
+    link?: string;
+    message?: string;
+    commentReplyEnabled?: boolean;
+    commentReplies?: string[];
+    keywords?: string;
+    enabled?: boolean;
+  }) => Promise<unknown>;
+};
+
+type ToolSpec = {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+};
+
+const AGENT_TOOLS: ToolSpec[] = [
+  {
+    name: "get_studio_status",
+    description:
+      "Read current Pixii account pool (emails, used/unused/next), active background generation status, connected Instagram handle, cached Amazon scrapes, and generated ASINs (carousel images & reel videos).",
+    parameters: { type: "object", properties: {}, required: [] },
+  },
+  {
+    name: "add_accounts_pool",
+    description:
+      "Add one or multiple Pixii email accounts to the pool. Accepts bulk multiline text (email:password, email,password, label | email | password, or bare email) or single email/password/label fields. Existing used mails stay marked used.",
+    parameters: {
+      type: "object",
+      properties: {
+        accountsText: { type: "string", description: "Multiline list or single account string (email:password)" },
+        email: { type: "string" },
+        password: { type: "string" },
+        label: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "manage_accounts_pool",
+    description: "Inspect, rotate/switch next, mark used/unused, enable/disable, or remove an account in the Pixii pool.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "rotate", "mark_used", "mark_unused", "enable", "disable", "remove"] },
+        accountQuery: { type: "string", description: "Account email, label, or id substring when targeting a specific account" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "scrape_asin",
+    description: "Scrape live Amazon product title, brand, price, bullets, and images via Apify for a 10-character ASIN.",
+    parameters: {
+      type: "object",
+      properties: {
+        asin: { type: "string", description: "10-character Amazon ASIN (e.g. B0HS84CF1R)" },
+        refresh: { type: "boolean", description: "Force live re-scrape even if cached" },
+      },
+      required: ["asin"],
+    },
+  },
+  {
+    name: "start_generation",
+    description:
+      "Start Pixii image and video generation in the background for one or multiple ASINs in parallel using separate unused Pixii accounts. Automatically marks accounts used when done.",
+    parameters: {
+      type: "object",
+      properties: {
+        asin: { type: "string", description: "10-character Amazon ASIN or Amazon URL" },
+        asins: {
+          type: "array",
+          items: { type: "string" },
+          description: "Multiple ASINs to generate concurrently in parallel (uses 1 Pixii account per worker)",
+        },
+        country: { type: "string", description: "Optional 2-letter marketplace (e.g. IN, US)" },
+        prompt: { type: "string", description: "Optional creative instruction" },
+        concurrency: { type: "number", description: "Max parallel workers (1–5, default 5)" },
+        autoVerify: { type: "boolean", description: "Verify completed files and auto-rerun if images/reels are missing (default true)" },
+        forceFresh: { type: "boolean", description: "Force a fresh full generation instead of opening Recent Work" },
+      },
+      required: [],
+    },
+  },
+  {
+    name: "publish_asin_to_instagram",
+    description:
+      "Write Apify-grounded AI caption(s) and publish already-generated Carousel images and/or Reel video for an ASIN to the connected Instagram account.",
+    parameters: {
+      type: "object",
+      properties: {
+        asin: { type: "string", description: "10-character Amazon ASIN that already has generated media" },
+        modes: {
+          type: "array",
+          items: { type: "string", enum: ["carousel", "reel"] },
+          description: "Which Instagram formats to post. Default ['carousel'] unless user asks for reel or both.",
+        },
+        caption: { type: "string", description: "Optional custom caption; leave omitted to auto-generate AI caption from Apify" },
+      },
+      required: ["asin"],
+    },
+  },
+  {
+    name: "run_asin_pipeline",
+    description:
+      "End-to-end ASIN workflow: if assets exist, immediately drafts AI caption(s) and posts to Instagram; if not generated yet, starts Pixii generation in the background and automatically posts Carousel/Reel to Instagram as soon as generation completes.",
+    parameters: {
+      type: "object",
+      properties: {
+        asin: { type: "string", description: "10-character Amazon ASIN" },
+        publishModes: {
+          type: "array",
+          items: { type: "string", enum: ["carousel", "reel"] },
+          description: "Formats to publish to Instagram once assets are ready (e.g. ['carousel'], ['reel'], or ['carousel','reel'])",
+        },
+        country: { type: "string" },
+        prompt: { type: "string" },
+      },
+      required: ["asin", "publishModes"],
+    },
+  },
+  {
+    name: "manage_reel_autodm",
+    description:
+      "List published Instagram Reels and configure or run per-Reel Auto-DM Private Reply mappings (product link, DM template, trigger keywords). Only applies to published Reels.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "set", "delete", "run", "test"] },
+        mediaId: { type: "string", description: "Published Reel Instagram mediaId" },
+        asin: { type: "string", description: "ASIN associated with a published Reel (used to match if mediaId omitted)" },
+        link: { type: "string", description: "Product/affiliate https URL to DM commenters" },
+        message: { type: "string", description: "DM template (supports {name}, {username}, {link}, @{brand})" },
+        commentReplyEnabled: { type: "boolean", description: "Post a short public reply on the comment after sending DM (default true)" },
+        commentReplies: { type: "array", items: { type: "string" }, description: "Up to 4 short comment-reply variations (e.g. 'Check your DM!')" },
+        keywords: { type: "string", description: "Comma-separated keywords; omit/empty to reply to all comments" },
+        enabled: { type: "boolean" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "verify_or_rerun_asin",
+    description:
+      "Verify all generated ASINs (or a specific ASIN) for missing carousel images or reels, recover any missing saved media URLs over HTTP without spending credits, and optionally queue incomplete or targeted ASINs to rerun cleanly.",
+    parameters: {
+      type: "object",
+      properties: {
+        asin: { type: "string", description: "Optional 10-character ASIN to verify/rerun; omit to check all generated ASINs" },
+        autoQueue: { type: "boolean", description: "Queue still-incomplete ASINs (or the target ASIN when forceFresh=true) for regeneration (default true)" },
+        forceFresh: { type: "boolean", description: "Force fresh generation for the specified ASIN even if already complete" },
+        concurrency: { type: "number", description: "Max parallel workers (1–5, default 5)" },
+      },
+      required: [],
+    },
+  },
+];
+
+const SYSTEM_PROMPT = `You are the Content Studio Assistant — an interactive operator for an Amazon-to-Instagram content automation workspace.
+
+Capabilities via your tools:
+1. Pool management: add Pixii emails/passwords (add_accounts_pool), switch/rotate, mark used/unused, enable/disable, inspect status. Each Pixii mail runs 1 new generation, marks Used automatically, and switches to the next mail.
+2. Amazon Scraping: fetch product facts/bullets/pricing via Apify (scrape_asin).
+3. Background Generation: start generating listing Carousel images & Reels via Pixii (start_generation). Runs in the background so the user can keep browsing Posts/Home/History.
+4. Instagram Publishing & End-to-End Pipeline: share an ASIN on Instagram by drafting grounded AI captions (from Apify) and posting Carousel and/or Reel (publish_asin_to_instagram when generated assets already exist, or run_asin_pipeline when user wants generate -> auto-post).
+
+Strict Rules:
+- Never expose or repeat passwords or secret API tokens in replies.
+- Always check get_studio_status before claiming which ASINs, assets, or accounts exist.
+- Only execute publish_asin_to_instagram or run_asin_pipeline when the user asks to post/publish/share on Instagram. If the user pastes only a bare ASIN without instructions, check get_studio_status and ask cleanly whether they want to Generate, Scrape, or Generate + Post (Carousel/Reel/Both).
+- When the user specifies "reel", publish/queue ["reel"]. When "carousel", ["carousel"]. When "both" or "carousel and reel", ["carousel","reel"]. When they say "post/share <ASIN> on insta" without specifying format, default to ["carousel"].
+- Never invent media IDs, permalinks, or filenames — report strictly what tool outputs returned. Keep replies concise, actionable, and easy to read.`;
+
+function normalizeAsin(raw: unknown): string {
+  const s = String(raw ?? "").trim().toUpperCase();
+  const urlMatch = /\/(?:dp|gp\/product)\/([A-Z0-9]{10})/i.exec(s);
+  if (urlMatch) return urlMatch[1].toUpperCase();
+  const tokenMatch = /\b(B0[A-Z0-9]{8}|[A-Z0-9]{10})\b/.exec(s);
+  return tokenMatch ? tokenMatch[1].toUpperCase() : s;
+}
+
+function normalizeModes(raw: unknown): PublishMode[] {
+  if (Array.isArray(raw)) {
+    const out: PublishMode[] = [];
+    for (const v of raw) {
+      if (v === "carousel" || v === "reel") {
+        if (!out.includes(v)) out.push(v);
+      }
+    }
+    if (out.length > 0) return out;
+  }
+  return ["carousel"];
+}
+
+function summarizeSnapshot(s: StudioSnapshot) {
+  return {
+    country: s.country,
+    running: s.running,
+    progress: s.progress,
+    instagram: s.instagram.connected ? `@${s.instagram.username} (connected)` : `Disconnected (${s.instagram.error ?? "no token"})`,
+    pixiiPool: {
+      total: s.accounts.total,
+      used: s.accounts.usedCount,
+      unusedRunnable: s.accounts.accounts.filter((a) => a.enabled && a.status !== "used" && a.status !== "exhausted").length,
+      nextAccount: s.accounts.accounts.find((a) => a.isNext)?.email || s.accounts.activeAccountId,
+      accounts: s.accounts.accounts.map((a) => ({
+        id: a.id,
+        label: a.label,
+        email: a.email,
+        status: a.status,
+        generations: a.generations,
+        isNext: a.isNext,
+      })),
+    },
+    generatedAsins: s.library.map((item) => ({
+      asin: item.asin,
+      carousels: item.generations[0]?.carousels.length ?? 0,
+      reels: item.generations[0]?.reels.length ?? 0,
+      published: item.generations[0]?.published ?? [],
+    })),
+    scrapedAsins: s.scrapes.map((x) => ({ asin: x.asin, title: x.title, brand: x.brand })),
+  };
+}
+
+export async function executeAgentTool(
+  name: string,
+  args: Record<string, unknown>,
+  deps: AgentDeps,
+): Promise<{ ok: boolean; summary: string; data: unknown }> {
+  try {
+    switch (name) {
+      case "get_studio_status": {
+        const snap = summarizeSnapshot(await deps.getSnapshot());
+        return {
+          ok: true,
+          summary: `${snap.pixiiPool.unusedRunnable}/${snap.pixiiPool.total} unused mails · ${snap.generatedAsins.length} ASINs ready`,
+          data: snap,
+        };
+      }
+      case "add_accounts_pool": {
+        const res = await deps.addAccounts({
+          bulk: typeof args.accountsText === "string" ? args.accountsText : undefined,
+          email: typeof args.email === "string" ? args.email : undefined,
+          password: typeof args.password === "string" ? args.password : undefined,
+          label: typeof args.label === "string" ? args.label : undefined,
+        });
+        return {
+          ok: true,
+          summary: `Added ${res.added} mail(s)${res.skipped ? `, preserved ${res.skipped} existing` : ""}`,
+          data: {
+            added: res.added,
+            skipped: res.skipped,
+            totalPool: res.accounts.length,
+            nextAccount: res.nextAccountLabel,
+          },
+        };
+      }
+      case "manage_accounts_pool": {
+        const action = String(args.action ?? "list") as
+          | "list"
+          | "rotate"
+          | "mark_used"
+          | "mark_unused"
+          | "enable"
+          | "disable"
+          | "remove";
+        const accountQuery = typeof args.accountQuery === "string" ? args.accountQuery : undefined;
+        const res = await deps.manageAccount({ action, accountQuery });
+        return { ok: true, summary: res.message, data: res };
+      }
+      case "scrape_asin": {
+        const asin = normalizeAsin(args.asin);
+        const rec = await deps.scrapeAsin(asin, args.refresh === true);
+        return {
+          ok: true,
+          summary: `Scraped ${rec.asin}: ${(rec.summary.title ?? "").slice(0, 60)}`,
+          data: {
+            asin: rec.asin,
+            title: rec.summary.title,
+            brand: rec.summary.brand,
+            price: rec.summary.price,
+            currency: rec.summary.currency,
+            bullets: (rec.item?.features ?? []).slice(0, 5),
+          },
+        };
+      }
+      case "start_generation": {
+        const rawList = Array.isArray(args.asins)
+          ? args.asins.map((x) => normalizeAsin(x)).filter(Boolean)
+          : [];
+        const single = args.asin ? normalizeAsin(args.asin) : "";
+        const asins = [...new Set([...rawList, ...(single ? [single] : [])])];
+        if (asins.length === 0) throw new Error("Provide at least one 10-character Amazon ASIN");
+        const res = await deps.startGeneration({
+          asin: asins[0],
+          ...(asins.length > 1 ? { asins } : {}),
+          country: typeof args.country === "string" ? args.country : undefined,
+          prompt: typeof args.prompt === "string" ? args.prompt : undefined,
+          ...(typeof args.concurrency === "number" ? { concurrency: args.concurrency } : {}),
+          ...(typeof args.autoVerify === "boolean" ? { autoVerify: args.autoVerify } : {}),
+          ...(typeof args.forceFresh === "boolean" ? { forceFresh: args.forceFresh } : {}),
+        });
+        const label = res.queuedAsins && res.queuedAsins.length > 1 ? res.queuedAsins.join(", ") : res.asin;
+        return {
+          ok: true,
+          summary: `Started background generation for ${label}${res.accountEmail ? ` (first worker: ${res.accountEmail})` : ""}`,
+          data: res,
+        };
+      }
+      case "publish_asin_to_instagram": {
+        const asin = normalizeAsin(args.asin);
+        const modes = normalizeModes(args.modes);
+        const res = await deps.publishAsin({
+          asin,
+          modes,
+          caption: typeof args.caption === "string" ? args.caption : undefined,
+          useApify: true,
+        });
+        return {
+          ok: true,
+          summary: `Published ${res.published.map((p) => `${p.mode} (${p.permalink ?? p.mediaId})`).join(", ")}`,
+          data: res,
+        };
+      }
+      case "run_asin_pipeline": {
+        const asin = normalizeAsin(args.asin);
+        const publishModes = normalizeModes(args.publishModes);
+        const res = await deps.runPipeline({
+          asin,
+          publishModes,
+          country: typeof args.country === "string" ? args.country : undefined,
+          prompt: typeof args.prompt === "string" ? args.prompt : undefined,
+        });
+        return {
+          ok: true,
+          summary:
+            res.stage === "published_existing"
+              ? `Published ${asin}: ${res.published.map((p) => p.permalink ?? p.mediaId).join(", ")}`
+              : `Pipeline started for ${asin} (${publishModes.join(" + ")} → Instagram after generation)`,
+          data: res,
+        };
+      }
+      case "manage_reel_autodm": {
+        if (!deps.manageReelAutoDm) throw new Error("Auto-DM is not enabled in this runner");
+        const action = String(args.action ?? "list") as "list" | "set" | "delete" | "run" | "test";
+        const res = (await deps.manageReelAutoDm({
+          action,
+          mediaId: typeof args.mediaId === "string" ? args.mediaId : undefined,
+          asin: args.asin ? normalizeAsin(args.asin) : undefined,
+          link: typeof args.link === "string" ? args.link : undefined,
+          message: typeof args.message === "string" ? args.message : undefined,
+          commentReplyEnabled: typeof args.commentReplyEnabled === "boolean" ? args.commentReplyEnabled : undefined,
+          commentReplies: Array.isArray(args.commentReplies) ? args.commentReplies.filter((x): x is string => typeof x === "string") : undefined,
+          keywords: typeof args.keywords === "string" ? args.keywords : undefined,
+          enabled: typeof args.enabled === "boolean" ? args.enabled : undefined,
+        })) as Record<string, any>;
+        return { ok: true, summary: String(res?.message || `Auto-DM ${action} done`), data: res };
+      }
+      case "verify_or_rerun_asin": {
+        if (!deps.verifyOrRerunAsins) throw new Error("Run verification/rerun is not enabled in this runner");
+        const target = args.asin ? normalizeAsin(args.asin) : undefined;
+        const res = await deps.verifyOrRerunAsins({
+          asin: target,
+          autoQueue: args.autoQueue !== false,
+          forceFresh: args.forceFresh === true,
+          ...(typeof args.concurrency === "number" ? { concurrency: args.concurrency } : {}),
+        });
+        const parts = [`Checked ${res.scanned} ASIN(s)`];
+        if (res.repairedFiles > 0) parts.push(`recovered ${res.repairedFiles} missed file(s)`);
+        if (res.queuedAsins.length > 0) parts.push(`queued rerun for ${res.queuedAsins.join(", ")}`);
+        else if (res.incompleteAsins.length > 0) parts.push(`incomplete: ${res.incompleteAsins.join(", ")}`);
+        else parts.push("all complete ✓");
+        return { ok: true, summary: parts.join(" · "), data: res };
+      }
+      default:
+        return { ok: false, summary: `Unknown tool ${name}`, data: { error: `Unknown tool: ${name}` } };
+    }
+  } catch (err) {
+    const message = (err as Error).message;
+    return { ok: false, summary: `${name} failed: ${message}`, data: { error: message } };
+  }
+}
+
+function buildConversationWindow(history: ChatMessage[]) {
+  return history.slice(-14).map((m) => ({
+    role: m.role,
+    content: m.text,
+  }));
+}
+
+async function runWithGroq(
+  history: ChatMessage[],
+  deps: AgentDeps,
+): Promise<{ text: string; actions: ChatAction[] } | null> {
+  const key = (process.env.GROQ_API_KEY ?? "").trim();
+  if (!key) return null;
+  const model = (process.env.GROQ_MODEL ?? "").trim() || "openai/gpt-oss-120b";
+  const actions: ChatAction[] = [];
+
+  const messages: Array<Record<string, unknown>> = [
+    { role: "system", content: SYSTEM_PROMPT },
+    ...buildConversationWindow(history),
+  ];
+
+  const tools = AGENT_TOOLS.map((t) => ({
+    type: "function",
+    function: { name: t.name, description: t.description, parameters: t.parameters },
+  }));
+
+  for (let step = 0; step < 6; step++) {
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+      body: JSON.stringify({
+        model,
+        temperature: 0.25,
+        max_completion_tokens: 1800,
+        messages,
+        tools,
+        tool_choice: "auto",
+      }),
+      signal: AbortSignal.timeout(45_000),
+    });
+    const json = (await res.json().catch(() => ({}))) as Record<string, any>;
+    if (!res.ok) {
+      throw new Error(`Groq ${res.status}: ${json?.error?.message ?? "request failed"}`);
+    }
+    const msg = json?.choices?.[0]?.message;
+    if (!msg) return null;
+
+    const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+    if (toolCalls.length === 0) {
+      const content = String(msg.content ?? "").trim();
+      if (!content && actions.length === 0) return null;
+      return {
+        text: content || actions.map((a) => `${a.ok ? "✓" : "✕"} ${a.summary}`).join("\n"),
+        actions,
+      };
+    }
+
+    messages.push({
+      role: "assistant",
+      content: msg.content ?? null,
+      tool_calls: toolCalls,
+    });
+
+    for (const call of toolCalls) {
+      const fnName = String(call?.function?.name ?? "");
+      let parsedArgs: Record<string, unknown> = {};
+      try {
+        parsedArgs = JSON.parse(String(call?.function?.arguments ?? "{}")) as Record<string, unknown>;
+      } catch {
+        parsedArgs = {};
+      }
+      const result = await executeAgentTool(fnName, parsedArgs, deps);
+      actions.push({ tool: fnName, summary: result.summary, ok: result.ok });
+      messages.push({
+        role: "tool",
+        tool_call_id: String(call.id),
+        content: JSON.stringify(result),
+      });
+    }
+  }
+
+  return {
+    text: actions.map((a) => `${a.ok ? "✓" : "✕"} ${a.summary}`).join("\n"),
+    actions,
+  };
+}
+
+async function runWithGemini(
+  history: ChatMessage[],
+  deps: AgentDeps,
+): Promise<{ text: string; actions: ChatAction[] } | null> {
+  const key = (process.env.GEMINI_API_KEY ?? "").trim();
+  if (!key) return null;
+  const model = (process.env.GEMINI_MODEL ?? "").trim() || "gemini-3.8-flash";
+  const actions: ChatAction[] = [];
+
+  const contents: Array<Record<string, unknown>> = buildConversationWindow(history).map((m) => ({
+    role: m.role === "assistant" ? "model" : "user",
+    parts: [{ text: m.content }],
+  }));
+
+  const functionDeclarations = AGENT_TOOLS.map((t) => ({
+    name: t.name,
+    description: t.description,
+    parameters: t.parameters,
+  }));
+
+  for (let step = 0; step < 6; step++) {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        contents,
+        tools: [{ functionDeclarations }],
+      }),
+      signal: AbortSignal.timeout(25_000),
+    });
+    if (!res.ok) throw new Error(`Gemini ${res.status}`);
+    const json = (await res.json().catch(() => ({}))) as Record<string, any>;
+    const candidateParts = json?.candidates?.[0]?.content?.parts;
+    if (!Array.isArray(candidateParts) || candidateParts.length === 0) return null;
+
+    const fnCalls = candidateParts.filter((p: any) => p?.functionCall);
+    if (fnCalls.length === 0) {
+      const text = candidateParts.map((p: any) => p?.text ?? "").join("").trim();
+      if (!text && actions.length === 0) return null;
+      return {
+        text: text || actions.map((a) => `${a.ok ? "✓" : "✕"} ${a.summary}`).join("\n"),
+        actions,
+      };
+    }
+
+    contents.push({ role: "model", parts: candidateParts });
+    const responseParts: Array<Record<string, unknown>> = [];
+    for (const part of fnCalls) {
+      const fnName = String(part.functionCall.name ?? "");
+      const args = (part.functionCall.args ?? {}) as Record<string, unknown>;
+      const result = await executeAgentTool(fnName, args, deps);
+      actions.push({ tool: fnName, summary: result.summary, ok: result.ok });
+      responseParts.push({
+        functionResponse: { name: fnName, response: result },
+      });
+    }
+    contents.push({ role: "user", parts: responseParts });
+  }
+
+  return {
+    text: actions.map((a) => `${a.ok ? "✓" : "✕"} ${a.summary}`).join("\n"),
+    actions,
+  };
+}
+
+function parseModesFromText(text: string): PublishMode[] {
+  const lower = text.toLowerCase();
+  const wantsReel = /\breel(s)?\b|\bvideo\b/.test(lower);
+  const wantsCarousel = /\bcarousel\b|\bslide(s)?\b|\bimage(s)?\b/.test(lower);
+  const wantsBoth = /\bboth\b/.test(lower) || (wantsReel && wantsCarousel);
+  if (wantsBoth) return ["carousel", "reel"];
+  if (wantsReel) return ["reel"];
+  return ["carousel"];
+}
+
+/** Deterministic parser used when LLM keys are disabled/unavailable (offline tests, direct commands). */
+async function runDeterministicFallback(
+  userText: string,
+  deps: AgentDeps,
+): Promise<{ text: string; actions: ChatAction[] }> {
+  const actions: ChatAction[] = [];
+  const trimmed = userText.trim();
+  const lower = trimmed.toLowerCase();
+
+  // 1. Account lines / emails pasted directly
+  const emailLines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => /[^\s@]+@[^\s@]+\.[^\s@]+/.test(l) && !/https?:\/\/(www\.)?amazon\./i.test(l));
+  if (emailLines.length > 0 && !/\b(mark used|mark unused|remove|disable|enable)\b/.test(lower)) {
+    const cleaned = emailLines
+      .map((l) => l.replace(/^(add\s+(pixii\s+)?(account|mail)s?\s*[:\-]?\s*)/i, "").trim())
+      .join("\n");
+    const r = await executeAgentTool("add_accounts_pool", { accountsText: cleaned }, deps);
+    actions.push({ tool: "add_accounts_pool", summary: r.summary, ok: r.ok });
+    const d = r.data as Record<string, any>;
+    return {
+      text: r.ok
+        ? `Updated your Pixii account pool: added ${d.added} mail(s)${d.skipped ? `, preserved ${d.skipped} already in pool` : ""}. Total: ${d.totalPool}. Next up: ${d.nextAccount ?? "none remaining"}.`
+        : r.summary,
+      actions,
+    };
+  }
+
+  // 2. Pool management actions
+  if (/\b(rotate|switch(\s+to)?\s+next)\b/.test(lower) && /\b(account|mail|pool)\b/.test(lower)) {
+    const r = await executeAgentTool("manage_accounts_pool", { action: "rotate" }, deps);
+    actions.push({ tool: "manage_accounts_pool", summary: r.summary, ok: r.ok });
+    return { text: r.summary, actions };
+  }
+  const emailMatch = /([^\s@]+@[^\s@]+\.[^\s@]+)/.exec(trimmed)?.[1];
+  if (/\bmark\s+unused\b|\breset\b/.test(lower) && emailMatch) {
+    const r = await executeAgentTool("manage_accounts_pool", { action: "mark_unused", accountQuery: emailMatch }, deps);
+    actions.push({ tool: "manage_accounts_pool", summary: r.summary, ok: r.ok });
+    return { text: r.summary, actions };
+  }
+  if (/\bmark\s+used\b/.test(lower) && emailMatch) {
+    const r = await executeAgentTool("manage_accounts_pool", { action: "mark_used", accountQuery: emailMatch }, deps);
+    actions.push({ tool: "manage_accounts_pool", summary: r.summary, ok: r.ok });
+    return { text: r.summary, actions };
+  }
+
+  // 3. ASIN detection for generate / rerun / verify / scrape / publish / pipeline
+  const wantsVerifyAll = /\b(verify|incomplete|missing|complete\s+missing|fix\s+missing|repair)\b/.test(lower);
+  const wantsRerun = /\b(re-?run|redo|retry|regenerate|re-?generate)\b/.test(lower);
+
+  const allAsins = [
+    ...new Set([
+      ...[...trimmed.matchAll(/\b(B0[A-Z0-9]{8})\b/gi)].map((m) => m[1].toUpperCase()),
+      ...[...trimmed.matchAll(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})/gi)].map((m) => m[1].toUpperCase()),
+    ]),
+  ];
+  const asin = allAsins[0];
+
+  if (!asin && (wantsVerifyAll || wantsRerun) && deps.verifyOrRerunAsins) {
+    const r = await executeAgentTool("verify_or_rerun_asin", { autoQueue: true }, deps);
+    actions.push({ tool: "verify_or_rerun_asin", summary: r.summary, ok: r.ok });
+    return { text: r.summary, actions };
+  }
+
+  if (asin) {
+    const wantsPost = /\b(post|publish|share|upload)\b|\binsta(gram)?\b/.test(lower);
+    const wantsGen = /\b(generat\w*|create|make|render|build|parallel|batch)\b/.test(lower);
+    const wantsScrape = /\b(scrape|fetch|details|apify)\b/.test(lower);
+
+    if ((wantsRerun || wantsVerifyAll) && !wantsPost) {
+      if (deps.verifyOrRerunAsins) {
+        const r = await executeAgentTool(
+          "verify_or_rerun_asin",
+          { asin, autoQueue: true, forceFresh: wantsRerun },
+          deps,
+        );
+        actions.push({ tool: "verify_or_rerun_asin", summary: r.summary, ok: r.ok });
+        return { text: r.summary, actions };
+      }
+      const r = await executeAgentTool("start_generation", { asin, forceFresh: true }, deps);
+      actions.push({ tool: "start_generation", summary: r.summary, ok: r.ok });
+      return { text: r.summary, actions };
+    }
+
+    if (wantsPost) {
+      const modes = parseModesFromText(trimmed);
+      const r = await executeAgentTool("run_asin_pipeline", { asin, publishModes: modes }, deps);
+      actions.push({ tool: "run_asin_pipeline", summary: r.summary, ok: r.ok });
+      if (!r.ok) return { text: r.summary, actions };
+      const d = r.data as Record<string, any>;
+      if (d.stage === "published_existing") {
+        const links = (d.published as PublishResult[])
+          .map((p) => `- ${p.mode.toUpperCase()} (@${p.username}): ${p.permalink ?? p.mediaId}`)
+          .join("\n");
+        return { text: `Published ${asin} to Instagram:\n${links}`, actions };
+      }
+      return {
+        text: `Started background generation + auto-post pipeline for ${asin} (${modes.join(" + ")} → Instagram) using ${d.accountLabel ?? "current profile"}. I'll post the live link(s) right here as soon as generation completes.`,
+        actions,
+      };
+    }
+
+    if (wantsGen) {
+      const r = await executeAgentTool(
+        "start_generation",
+        allAsins.length > 1 ? { asin: allAsins[0], asins: allAsins } : { asin },
+        deps,
+      );
+      actions.push({ tool: "start_generation", summary: r.summary, ok: r.ok });
+      if (!r.ok) return { text: r.summary, actions };
+      const d = r.data as Record<string, any>;
+      const listText = d.queuedAsins?.length > 1 ? d.queuedAsins.join(", ") : asin;
+      return {
+        text: `Started ${d.queuedAsins?.length > 1 ? "parallel " : ""}background generation for ${listText}${d.accountEmail ? ` (starting on ${d.accountEmail})` : ""}. You can continue using Posts, History, or Studio while it runs.`,
+        actions,
+      };
+    }
+
+    if (wantsScrape) {
+      const r = await executeAgentTool("scrape_asin", { asin }, deps);
+      actions.push({ tool: "scrape_asin", summary: r.summary, ok: r.ok });
+      return { text: r.summary, actions };
+    }
+  }
+
+  // 3b. Reel Auto-DM mapping via chat (e.g. "map https://... to reel <mediaId|ASIN>" or "list auto dm")
+  const httpLink = /(https?:\/\/[^\s<>()]+)/i.exec(trimmed)?.[1];
+  if (/\bauto[\s-]?dm\b|\breel\s+link\b|\bprivate\s+repl/i.test(lower) || (httpLink && /\breel\b|\bcomment\b/i.test(lower))) {
+    if (httpLink && (asin || /\b\d{10,22}\b/.test(trimmed))) {
+      const mediaMatch = /\b(\d{10,22})\b/.exec(trimmed)?.[1];
+      const r = await executeAgentTool(
+        "manage_reel_autodm",
+        { action: "set", ...(mediaMatch ? { mediaId: mediaMatch } : {}), ...(asin ? { asin } : {}), link: httpLink, enabled: true },
+        deps,
+      );
+      actions.push({ tool: "manage_reel_autodm", summary: r.summary, ok: r.ok });
+      return { text: r.summary, actions };
+    }
+    const r = await executeAgentTool("manage_reel_autodm", { action: "list" }, deps);
+    actions.push({ tool: "manage_reel_autodm", summary: r.summary, ok: r.ok });
+    return { text: r.summary, actions };
+  }
+
+  // 4. Status / inventory summary
+  const r = await executeAgentTool("get_studio_status", {}, deps);
+  actions.push({ tool: "get_studio_status", summary: r.summary, ok: r.ok });
+  const snap = r.data as ReturnType<typeof summarizeSnapshot>;
+  if (asin) {
+    const existing = snap.generatedAsins.find((g) => g.asin === asin);
+    return {
+      text: existing
+        ? `${asin} is ready (${existing.carousels} carousel images, ${existing.reels} reels). Tell me "post ${asin} carousel on Instagram" or "post ${asin} reel on Instagram" whenever you want me to share it.`
+        : `${asin} isn't generated yet (${snap.pixiiPool.unusedRunnable} unused Pixii mail(s) available). Tell me "generate ${asin}" or "generate ${asin} and post on Instagram".`,
+      actions,
+    };
+  }
+  return {
+    text:
+      `Studio status:\n` +
+      `- Pixii pool: ${snap.pixiiPool.unusedRunnable} unused of ${snap.pixiiPool.total} (Next: ${snap.pixiiPool.nextAccount ?? "none"})\n` +
+      `- Instagram: ${snap.instagram}\n` +
+      `- Library ASINs: ${snap.generatedAsins.map((x) => `${x.asin} (${x.carousels} imgs, ${x.reels} reels)`).join(", ") || "none yet"}\n\n` +
+      `Try: paste \`email:password\` lines to add mails, \`generate B0...\`, or \`share B0... on Instagram\`.`,
+    actions,
+  };
+}
+
+export async function runChatTurn(history: ChatMessage[], deps: AgentDeps): Promise<{ text: string; actions: ChatAction[]; provider: "groq" | "gemini" | "router" }> {
+  const lastUser = [...history].reverse().find((m) => m.role === "user")?.text ?? "";
+  for (const [provider, fn] of [
+    ["groq", () => runWithGroq(history, deps)],
+    ["gemini", () => runWithGemini(history, deps)],
+  ] as const) {
+    try {
+      const res = await fn();
+      if (res) return { ...res, provider };
+    } catch {
+      // Fall through cleanly to secondary provider / deterministic router.
+    }
+  }
+
+  const fallback = await runDeterministicFallback(lastUser, deps);
+  return { ...fallback, provider: "router" };
+}

@@ -1,0 +1,21 @@
+{
+  "name": "content-automation",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "bun run src/index.ts check",
+    "login": "bun run src/index.ts login",
+    "run": "bun run src/index.ts run",
+    "accounts": "bun run src/index.ts accounts",
+    "organize": "bun run src/index.ts organize",
+    "ui": "bun run src/server.ts",
+    "test": "bun test tests"
+  },
+  "dependencies": {
+    "playwright": "^1.65.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

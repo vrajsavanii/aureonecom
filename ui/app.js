@@ -1,0 +1,3376 @@
+const $ = (id) => document.getElementById(id);
+
+let state = null;
+let runs = [];
+let view = "start";
+let currentRunId = null;
+let currentType = null; // "reels" | "images"
+let selection = { order: [] };
+let dragFrom = null;
+let firstState = true;
+let settingsDirty = false;
+let dismissed = false; // user pressed "New ASIN" while a run was showing
+
+const VIEWS = {
+  start: "viewStart",
+  chat: "viewChat",
+  accounts: "viewAccounts",
+  scrape: "viewScrape",
+  posts: "viewPosts",
+  autodm: "viewAutoDm",
+  progress: "viewProgress",
+  history: "viewHistory",
+  types: "viewTypes",
+  content: "viewContent",
+};
+
+/** The two things a listing produces — picked before any content is shown. */
+const TYPES = [
+  { id: "reels", label: "Reels", kind: "video", icon: "▶" },
+  { id: "images", label: "Images", kind: "image", icon: "▣" },
+];
+
+async function api(path, init) {
+  const res = await fetch(path, init);
+  const body = await res.json().catch(() => ({ error: res.statusText }));
+  if (!res.ok) throw new Error(body.error || res.statusText);
+  return body;
+}
+
+const fmtTime = (iso) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime())
+    ? ""
+    : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+};
+
+const visibleFiles = (run) =>
+  (run?.files ?? []).filter(
+    (f) => f.name !== "debug.png" && !/\.ig\.jpg$/i.test(f.name) && (f.kind === "image" || f.kind === "video"),
+  );
+const currentRun = () => runs.find((r) => r.id === currentRunId) ?? null;
+
+const runAsinKey = (run) => (run?.asin || run?.item || run?.prompt || run?.id || "").trim().toUpperCase();
+const formatGenLabel = (run) => fmtTime(run?.savedAt) || run?.generationId || run?.id || "";
+
+/** Images mapped strictly for Instagram Carousels for one ASIN generation. */
+function carouselFilesOf(run = currentRun()) {
+  if (!run) return [];
+  const source = Array.isArray(run.carousels)
+    ? run.carousels
+    : visibleFiles(run).filter((file) => file.kind === "image");
+  return [...source].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+}
+
+/** Videos mapped strictly for Instagram Reels for one ASIN generation. */
+function reelFilesOf(run = currentRun()) {
+  if (!run) return [];
+  const source = Array.isArray(run.reels)
+    ? run.reels
+    : visibleFiles(run).filter((file) => file.kind === "video");
+  return [...source].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+}
+
+/** Newest-first order of one separated type (Carousels=images, Reels=videos) for one generation. */
+function filesOf(typeId, run = currentRun()) {
+  if (typeId === "reels") return reelFilesOf(run);
+  if (typeId === "images") return carouselFilesOf(run);
+  return [];
+}
+
+// ------------------------------------------------------------------ views
+
+function show(name) {
+  view = name;
+  for (const [key, id] of Object.entries(VIEWS)) $(id).hidden = key !== name;
+  document.body.dataset.view = name;
+  for (const button of document.querySelectorAll(".rbtn")) {
+    button.classList.toggle("on", button.dataset.goto === name);
+  }
+}
+
+function renderState() {
+  if (!state) return;
+  const p = state.progress;
+  const jobsList = Array.isArray(state.jobs) ? state.jobs : [];
+  const activeJobs = jobsList.filter((j) => j.phase === "running" || j.phase === "queued");
+  const runningCount = state.runningCount ?? activeJobs.filter((j) => j.phase === "running").length;
+  const queuedCount = state.queuedCount ?? activeJobs.filter((j) => j.phase === "queued").length;
+  const ready = state.problems.length === 0;
+  const running = Boolean(state.running) || p?.phase === "running" || activeJobs.length > 0;
+
+  const status = $("status");
+  const canOpenProgress = running || (p?.phase && p.phase !== "idle" && view !== "progress");
+  if (!ready) {
+    status.className = `status status-btn warn${canOpenProgress ? " clickable" : ""}`;
+    $("statusText").textContent = "Settings needed";
+  } else if (running) {
+    status.className = "status status-btn busy clickable";
+    $("statusText").textContent =
+      activeJobs.length > 1
+        ? `Generating ${runningCount} parallel${queuedCount ? ` · ${queuedCount} queued` : ""}`
+        : p?.item
+          ? `Generating ${p.item}`
+          : "Generating";
+  } else {
+    status.className = `status status-btn ok${canOpenProgress ? " clickable" : ""}`;
+    $("statusText").textContent = "Ready";
+  }
+
+  $("generate").disabled = !ready;
+  $("asin").disabled = false;
+  if ($("batchStartBtn")) $("batchStartBtn").disabled = !ready;
+  $("sessionChip").textContent = state.browser.open
+    ? `${state.browser.count || 1} browser window${(state.browser.count || 1) === 1 ? "" : "s"} open`
+    : "Session saved on this computer";
+  $("sessionChip").className = `chip${state.browser.open ? " ok" : ""}`;
+  $("closeBrowser").disabled = !state.browser.open;
+
+  if (!settingsDirty) {
+    $("fVideoFormats").value = (state.videoFormats ?? []).join(", ");
+    renderFields();
+  }
+
+  renderStart();
+  if (view === "accounts") renderAccounts();
+
+  if (p) {
+    renderProgress(p);
+    if (!dismissed) {
+      if (p.phase === "running" && ((activeJobs.length <= 1 && view === "start") || view === "progress")) {
+        show("progress");
+      } else if (p.phase === "done" && p.runId && view === "progress" && activeJobs.length === 0) {
+        openTypes(p.runId);
+      }
+    }
+  }
+}
+
+// ------------------------------------------------------------------ start screen
+
+function verificationChipState(run) {
+  const v = run?.verification;
+  if (!v) return null;
+  if (v.complete) {
+    return { cls: "ok", text: `Verified ✓ (${v.carouselsSaved} imgs · ${v.reelsSaved} reels)` };
+  }
+  const summary = Array.isArray(v.reasons) && v.reasons.length ? v.reasons.join(", ") : "incomplete assets";
+  return { cls: "warn", text: `Incomplete · ${summary}` };
+}
+
+function applyVerifyChip(el, run) {
+  if (!el) return;
+  const info = verificationChipState(run);
+  if (!info) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  el.className = `chip ${info.cls}`;
+  el.textContent = info.text;
+}
+
+async function rerunAsin(asin, btn) {
+  const clean = String(asin || "").trim().toUpperCase();
+  if (!clean) return;
+  const prevText = btn?.textContent;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Checking…";
+  }
+  $("startError").hidden = true;
+  try {
+    dismissed = true;
+    const concurrency = Number($("concurrencySel")?.value || state?.concurrency || 5);
+    const res = await api("/api/runs/verify", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ asin: clean, autoQueue: true, forceFresh: true, concurrency }),
+    });
+    if ($("verifyStatusNote")) {
+      $("verifyStatusNote").hidden = false;
+      $("verifyStatusNote").textContent = res.queuedAsins?.length
+        ? `Queued fresh rerun for ${res.queuedAsins.join(", ")}${res.repairedFiles ? ` (recovered ${res.repairedFiles} file(s) from saved URLs first)` : ""}.`
+        : `${clean} verified complete (${res.repairedFiles || 0} file(s) recovered).`;
+    }
+    await loadResults();
+  } catch (err) {
+    if ($("verifyStatusNote")) {
+      $("verifyStatusNote").hidden = false;
+      $("verifyStatusNote").textContent = err.message;
+    }
+    $("startError").hidden = false;
+    $("startError").textContent = err.message;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
+  }
+}
+
+async function verifyAndCompleteAll(btn) {
+  const prevText = btn?.textContent;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Verifying…";
+  }
+  const noteEl = $("verifyStatusNote");
+  try {
+    dismissed = true;
+    const concurrency = Number($("concurrencySel")?.value || state?.concurrency || 5);
+    const res = await api("/api/runs/verify", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ autoQueue: true, concurrency }),
+    });
+    const msgs = [];
+    if (res.repairedFiles > 0) msgs.push(`Recovered ${res.repairedFiles} missing file(s) from saved URLs`);
+    if (res.queuedAsins?.length > 0) msgs.push(`Queued ${res.queuedAsins.length} incomplete ASIN(s) to rerun: ${res.queuedAsins.join(", ")}`);
+    else if (res.skippedActive?.length > 0) msgs.push(`Already running: ${res.skippedActive.join(", ")}`);
+    else msgs.push(`All ${res.scanned} ASIN(s) verified complete ✓`);
+    if (noteEl) {
+      noteEl.hidden = false;
+      noteEl.textContent = msgs.join(" · ");
+    }
+    await loadResults();
+  } catch (err) {
+    if (noteEl) {
+      noteEl.hidden = false;
+      noteEl.textContent = err.message;
+    }
+    $("startError").hidden = false;
+    $("startError").textContent = err.message;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
+  }
+}
+
+function renderStart() {
+  if (state) {
+    const country = state.site?.country || "IN";
+    const reels = (state.videoFormats ?? []).length;
+    const conc = state.concurrency || 5;
+    $("studioSummary").textContent = `Amazon ${country} · 1 image set + ${reels} reel${reels === 1 ? "" : "s"} · up to ${conc} parallel`;
+    const concSel = $("concurrencySel");
+    if (concSel && document.activeElement !== concSel && String(conc) !== concSel.value) {
+      concSel.value = String(conc);
+    }
+    const pool = state.accounts;
+    const accBtn = $("studioAccountLink");
+    if (pool && pool.total > 0) {
+      const next = pool.accounts.find((a) => a.isNext);
+      const unused = pool.accounts.filter((a) => a.enabled && a.status !== "used" && a.status !== "exhausted").length;
+      accBtn.hidden = false;
+      accBtn.textContent = next
+        ? `Account: ${next.label} (${unused} unused of ${pool.total}) →`
+        : `Account pool: ${pool.total} (all used — reset or add) →`;
+      accBtn.onclick = () => openAccounts();
+    } else {
+      accBtn.hidden = false;
+      accBtn.textContent = "Account pool: single profile →";
+      accBtn.onclick = () => openAccounts();
+    }
+  }
+  const bgCard = $("bgRunCard");
+  if (bgCard) {
+    const p = state?.progress;
+    const jobsList = Array.isArray(state?.jobs) ? state.jobs : [];
+    const activeJobs = jobsList.filter((j) => j.phase === "running" || j.phase === "queued");
+    const isRunning = Boolean(state?.running) || p?.phase === "running" || activeJobs.length > 0;
+    const showCard = isRunning || jobsList.length > 1;
+    bgCard.hidden = !showCard;
+    if (showCard) {
+      const rCount = activeJobs.filter((j) => j.phase === "running").length;
+      const qCount = activeJobs.filter((j) => j.phase === "queued").length;
+      const doneCount = jobsList.filter((j) => j.phase === "done").length;
+      $("bgRunTitle").textContent = isRunning
+        ? activeJobs.length > 1
+          ? `Generating ${rCount} ASIN${rCount === 1 ? "" : "s"} in parallel${qCount ? ` · ${qCount} queued` : ""}`
+          : `Generating ${p?.item || activeJobs[0]?.asin || "ASIN"} in background`
+        : `Batch finished · ${doneCount} completed`;
+      $("bgRunNote").textContent = isRunning
+        ? "Running in parallel background — queue more ASINs above or use Posts, History, Scrape, and Accounts freely."
+        : "All parallel jobs finished — click any completed ASIN below or open Posts.";
+      bgCard.querySelector(".spinner").hidden = !isRunning;
+      $("bgRunElapsed").textContent = p ? elapsedText(p) : "";
+
+      const listEl = $("bgJobsList");
+      if (listEl) {
+        listEl.textContent = "";
+        for (const job of jobsList.slice().reverse().slice(0, 8)) {
+          const row = document.createElement("div");
+          row.className = `bgjob${job.phase === "done" ? " done" : job.phase === "error" ? " err" : ""}`;
+          const code = document.createElement("span");
+          code.className = "bgjob-asin";
+          code.textContent = job.asin;
+          const badge = document.createElement("span");
+          const incompleteDone = job.phase === "done" && job.verified === false;
+          badge.className = `chip ${job.phase === "done" ? (incompleteDone ? "warn" : "ok") : job.phase === "error" ? "warn" : ""}`;
+          badge.textContent =
+            job.phase === "running"
+              ? "Running"
+              : job.phase === "queued"
+                ? "Queued"
+                : job.phase === "done"
+                  ? incompleteDone
+                    ? "Incomplete"
+                    : "Verified"
+                  : "Failed";
+          const acc = document.createElement("span");
+          acc.className = "muted small";
+          acc.textContent = job.accountLabel ? `${job.accountLabel} · ` : "";
+          const note = document.createElement("span");
+          note.className = "small";
+          note.style.flex = "1";
+          note.style.minWidth = "140px";
+          note.textContent = `${acc.textContent}${job.note || job.error || ""}`;
+          const tm = document.createElement("span");
+          tm.className = "muted small";
+          tm.textContent = elapsedText(job);
+          const act = document.createElement("button");
+          act.type = "button";
+          act.className = "btn ghost small";
+          act.textContent = job.phase === "done" && job.runId ? "Open" : "Watch";
+          act.addEventListener("click", async () => {
+            if (job.phase === "done" && job.runId) return openTypes(job.runId);
+            await api("/api/run/focus", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ jobId: job.id }),
+            }).catch(() => {});
+            openProgressView();
+          });
+          row.append(code, badge, note, tm, act);
+          if (job.phase === "error" || incompleteDone) {
+            const retryBtn = document.createElement("button");
+            retryBtn.type = "button";
+            retryBtn.className = "btn small";
+            retryBtn.textContent = "↻ Rerun";
+            retryBtn.addEventListener("click", () => rerunAsin(job.asin, retryBtn));
+            row.appendChild(retryBtn);
+          }
+          listEl.appendChild(row);
+        }
+      }
+    }
+  }
+  const groups = historyGroups();
+  const incompleteGroups = groups.filter((g) => g.latest?.verification && !g.latest.verification.complete);
+  const fixBtn = $("verifyIncompleteBtn");
+  if (fixBtn) {
+    fixBtn.hidden = incompleteGroups.length === 0;
+    fixBtn.textContent = `⚠ Fix ${incompleteGroups.length} incomplete ASIN${incompleteGroups.length === 1 ? "" : "s"} →`;
+    fixBtn.onclick = () => verifyAndCompleteAll(fixBtn);
+  }
+  const btn = $("historyLink");
+  btn.hidden = groups.length === 0;
+  btn.textContent = `History · ${groups.length} ASIN${groups.length === 1 ? "" : "s"} →`;
+  btn.onclick = () => openHistory();
+}
+
+// ------------------------------------------------------------------ progress
+
+function renderProgress(p) {
+  const jobsList = Array.isArray(state?.jobs) ? state.jobs : [];
+  const bar = $("pJobsBar");
+  if (bar) {
+    bar.textContent = "";
+    bar.hidden = jobsList.length <= 1;
+    if (jobsList.length > 1) {
+      for (const job of jobsList) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = `pjob-tab${p.item === job.item ? " on" : ""}`;
+        b.textContent = `${job.asin} · ${job.phase}`;
+        b.addEventListener("click", async () => {
+          await api("/api/run/focus", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ jobId: job.id }),
+          }).catch(() => {});
+        });
+        bar.appendChild(b);
+      }
+    }
+  }
+
+  const running = p.phase === "running";
+  $("pEyebrow").textContent = p.phase === "error" ? "Stopped" : running ? "Generating" : "Done";
+  $("pTitle").textContent = p.item || "Listing";
+
+  const list = $("steps");
+  list.textContent = "";
+  for (const step of p.steps ?? []) {
+    const li = document.createElement("li");
+    li.className = `step ${step.state}`;
+    const mark = document.createElement("span");
+    mark.className = "mark";
+    const label = document.createElement("span");
+    label.textContent = step.label;
+    li.append(mark, label);
+    list.appendChild(li);
+  }
+
+  const noteRow = $("pNoteRow");
+  noteRow.className = `note${p.phase === "error" ? " err" : ""}`;
+  noteRow.querySelector(".spinner").hidden = !running;
+  $("pNote").textContent =
+    p.phase === "error" ? p.error || "Something went wrong." : p.note || (running ? "Working…" : "Finished");
+  $("pBack").hidden = running;
+  $("pBgPosts").hidden = !running;
+  $("pBgHome").hidden = !running;
+  $("elapsed").textContent = elapsedText(p);
+}
+
+function elapsedText(p) {
+  if (!p.startedAt) return "";
+  const end = p.finishedAt ? new Date(p.finishedAt).getTime() : Date.now();
+  const secs = Math.max(0, Math.round((end - new Date(p.startedAt).getTime()) / 1000));
+  return `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+}
+
+setInterval(() => {
+  if (state?.progress?.phase === "running") {
+    const t = elapsedText(state.progress);
+    $("elapsed").textContent = t;
+    if ($("bgRunElapsed")) $("bgRunElapsed").textContent = t;
+  }
+}, 1000);
+
+// ------------------------------------------------------------------ log
+
+const seenLogs = new Set();
+
+function appendLog(line) {
+  const key = `${line.at}|${line.level}|${line.text}`;
+  if (seenLogs.has(key)) return;
+  seenLogs.add(key);
+  if (seenLogs.size > 400) seenLogs.clear();
+
+  const pre = $("log");
+  const span = document.createElement("span");
+  span.className = line.level === "error" ? "l-error" : line.level === "warn" ? "l-warn" : "";
+  span.textContent = `${line.text.replace(/^\s*\n+|\n+\s*$/g, "")}\n`;
+  pre.appendChild(span);
+  while (pre.childElementCount > 80) pre.removeChild(pre.firstChild);
+  pre.scrollTop = pre.scrollHeight;
+}
+
+// ------------------------------------------------------------------ history
+
+/** Every ASIN grouped cleanly with each generation kept separate (newest first). */
+function historyGroups() {
+  const map = new Map();
+  for (const run of runs) {
+    const carousels = carouselFilesOf(run);
+    const reels = reelFilesOf(run);
+    if (carousels.length === 0 && reels.length === 0) continue;
+    const item = runAsinKey(run);
+    let found = map.get(item);
+    if (!found) {
+      found = { item, latest: run, runs: 0, generations: [], files: [] };
+      map.set(item, found);
+    }
+    found.runs += 1;
+    found.generations.push(run);
+  }
+  for (const group of map.values()) {
+    group.generations.sort((a, b) =>
+      `${b.savedAt ?? ""}|${b.generationId ?? b.id}`.localeCompare(`${a.savedAt ?? ""}|${a.generationId ?? a.id}`),
+    );
+    group.latest = group.generations[0];
+    group.files = [...carouselFilesOf(group.latest), ...reelFilesOf(group.latest)];
+  }
+  return [...map.values()].sort((a, b) =>
+    `${b.latest.savedAt ?? ""}|${b.latest.generationId ?? b.latest.id}`.localeCompare(
+      `${a.latest.savedAt ?? ""}|${a.latest.generationId ?? a.latest.id}`,
+    ),
+  );
+}
+
+function openHistory() {
+  dismissed = true;
+  currentType = null;
+  show("history");
+  renderHistory();
+}
+
+function renderHistory() {
+  const groups = historyGroups();
+  const totalGens = groups.reduce((sum, g) => sum + g.generations.length, 0);
+  $("hMeta").textContent = groups.length
+    ? `${groups.length} ASIN${groups.length === 1 ? "" : "s"} · ${totalGens} generation${totalGens === 1 ? "" : "s"}`
+    : "";
+
+  const box = $("asinCards");
+  box.textContent = "";
+
+  if (groups.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "Nothing generated yet — enter an ASIN to start.";
+    box.appendChild(empty);
+    return;
+  }
+
+  for (const group of groups) {
+    const section = document.createElement("section");
+    section.className = "asin-group";
+    section.dataset.asin = group.item;
+
+    const head = document.createElement("div");
+    head.className = "asin-group-head";
+    const h3 = document.createElement("h3");
+    h3.textContent = group.item;
+    const scraped = scrapes.find((s) => s.asin === group.item);
+    const metaRight = document.createElement("span");
+    metaRight.className = "muted small";
+    metaRight.textContent = [
+      `${group.generations.length} generation${group.generations.length === 1 ? "" : "s"}`,
+      scraped?.summary?.title ? scraped.summary.title.slice(0, 64) + (scraped.summary.title.length > 64 ? "…" : "") : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const vChip = document.createElement("span");
+    vChip.className = "chip";
+    applyVerifyChip(vChip, group.latest);
+    const rerunBtn = document.createElement("button");
+    rerunBtn.type = "button";
+    rerunBtn.className = "btn ghost small asin-rerun-btn";
+    rerunBtn.style.marginLeft = "auto";
+    rerunBtn.textContent = group.latest?.verification?.complete === false ? "⚡ Complete missing" : "↻ Rerun";
+    rerunBtn.addEventListener("click", () => rerunAsin(group.item, rerunBtn));
+    head.append(h3, vChip, metaRight, rerunBtn);
+
+    const grid = document.createElement("div");
+    grid.className = "asins";
+
+    group.generations.forEach((gen, idx) => {
+      const images = carouselFilesOf(gen);
+      const reels = reelFilesOf(gen);
+
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "acard";
+
+      const cover = document.createElement("div");
+      cover.className = "acover";
+      const previews = [...images.slice(0, 2), ...reels.slice(0, 1)];
+      for (const file of previews.slice(0, 3)) {
+        const cell = document.createElement("div");
+        cell.appendChild(thumbEl(file));
+        cover.appendChild(cell);
+      }
+
+      const body = document.createElement("div");
+      body.className = "abody";
+      const name = document.createElement("span");
+      name.className = "aitem";
+      name.textContent = group.item;
+      const genLine = document.createElement("span");
+      genLine.className = "ameta";
+      const genNum = group.generations.length - idx;
+      genLine.textContent = `Generation #${genNum} · ${formatGenLabel(gen)}`;
+      const mediaLine = document.createElement("span");
+      mediaLine.className = "ameta";
+      mediaLine.textContent = [
+        images.length ? `${images.length} carousel img${images.length === 1 ? "" : "s"}` : "",
+        reels.length ? `${reels.length} reel${reels.length === 1 ? "" : "s"}` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      body.append(name, genLine, mediaLine);
+
+      card.append(cover, body);
+      card.addEventListener("click", () => openTypes(gen.id));
+      grid.appendChild(card);
+    });
+
+    section.append(head, grid);
+    box.appendChild(section);
+  }
+}
+
+// ------------------------------------------------------------------ type chooser
+
+function openTypes(runId) {
+  const run = runs.find((r) => r.id === runId);
+  if (!run || (carouselFilesOf(run).length === 0 && reelFilesOf(run).length === 0)) {
+    if (runId) loadResults();
+    return;
+  }
+  currentRunId = runId;
+  currentType = null;
+  dismissed = false;
+  show("types");
+  renderTypes();
+}
+
+function renderTypes() {
+  const run = currentRun();
+  if (!run) return;
+
+  $("tTitle").textContent = `${runAsinKey(run)} · ${formatGenLabel(run)}`;
+  $("tTitle").title = run.id;
+  applyVerifyChip($("typeVerifyChip"), run);
+  const rerunBtn = $("typeRerunBtn");
+  if (rerunBtn) {
+    rerunBtn.textContent = run.verification?.complete === false ? "⚡ Complete missing" : "↻ Rerun ASIN";
+    rerunBtn.onclick = () => rerunAsin(runAsinKey(run), rerunBtn);
+  }
+  const images = carouselFilesOf(run).length;
+  const reels = reelFilesOf(run).length;
+  $("tMeta").textContent = [
+    images ? `${images} carousel images` : "",
+    reels ? `${reels} reels` : "",
+    run.generationId ? `gen ${run.generationId}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const box = $("typeCards");
+  box.textContent = "";
+
+  for (const type of TYPES) {
+    const items = filesOf(type.id, run);
+
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "tcard";
+    card.disabled = items.length === 0;
+
+    const cover = document.createElement("div");
+    cover.className = "tcover";
+    if (items.length === 0) {
+      const none = document.createElement("div");
+      none.className = "tnone";
+      none.textContent = "Nothing generated";
+      cover.appendChild(none);
+    } else {
+      for (const file of items.slice(0, 3)) {
+        const cell = document.createElement("div");
+        if (file.kind === "image" && items.length === 1) cell.className = "wide";
+        cell.appendChild(thumbEl(file));
+        cover.appendChild(cell);
+      }
+    }
+
+    const body = document.createElement("div");
+    body.className = "tbody";
+    const name = document.createElement("span");
+    name.className = "tname";
+    name.textContent = type.label;
+    const count = document.createElement("span");
+    count.className = "tcount";
+    count.textContent = items.length
+      ? `${items.length} → ${type.id === "reels" ? "Instagram Reels" : "Instagram Carousel"}`
+      : "empty";
+    body.append(name, count);
+
+    card.append(cover, body);
+    card.addEventListener("click", () => openContent(type.id));
+    box.appendChild(card);
+  }
+}
+
+// ------------------------------------------------------------------ content page
+
+const selKey = (runId, typeId) => `studio:selection:${runId}:${typeId}`;
+
+function loadSel(runId, typeId) {
+  try {
+    const raw = localStorage.getItem(selKey(runId, typeId));
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed.order)) return { order: parsed.order };
+    }
+  } catch {
+    /* a corrupt entry just starts empty */
+  }
+  return { order: [] };
+}
+
+function saveSel() {
+  if (!currentRunId || !currentType) return;
+  try {
+    localStorage.setItem(selKey(currentRunId, currentType), JSON.stringify(selection));
+  } catch {
+    /* storage can be blocked; the selection still works for this visit */
+  }
+}
+
+function openContent(typeId) {
+  currentType = typeId;
+  const items = filesOf(typeId);
+  selection = loadSel(currentRunId, typeId);
+  selection.order = selection.order.filter((name) => items.some((f) => f.name === name));
+  show("content");
+  renderContent();
+}
+
+function renderContent() {
+  const type = TYPES.find((t) => t.id === currentType);
+  const items = filesOf(currentType);
+  if (!type) return;
+
+  $("cTitle").textContent = `${type.label} · ${items.length}`;
+  $("cMeta").textContent = `${selection.order.length} selected · ${fmtTime(currentRun()?.savedAt)}`;
+  $("cHint").textContent =
+    currentType === "reels" ? "Drag to set the reel order" : "Drag to set the image order";
+  $("sendToPosts").textContent =
+    currentType === "reels" ? "Post as Reel →" : "Compose Carousel →";
+  $("grid").className = `grid${currentType === "reels" ? " reels" : ""}`;
+
+  renderStrip(items);
+  renderGrid(items);
+}
+
+function thumbEl(file) {
+  if (file.kind === "video") {
+    const video = document.createElement("video");
+    video.src = `${file.url}#t=0.1`;
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "metadata";
+    return video;
+  }
+  const img = document.createElement("img");
+  img.src = file.url;
+  img.alt = file.name;
+  img.decoding = "async";
+  return img;
+}
+
+function renderStrip(items) {
+  const wrap = $("strip");
+  wrap.textContent = "";
+
+  if (selection.order.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "strip-empty";
+    empty.textContent =
+      currentType === "reels"
+        ? "Nothing picked yet — select the reels you want to post."
+        : "Nothing picked yet — select the images below, drag to reorder.";
+    wrap.appendChild(empty);
+    return;
+  }
+
+  selection.order.forEach((name, index) => {
+    const file = items.find((f) => f.name === name);
+    if (!file) return;
+
+    const card = document.createElement("div");
+    card.className = "scard";
+    card.draggable = true;
+    card.title = "Drag to reorder";
+    card.append(thumbEl(file));
+
+    const num = document.createElement("span");
+    num.className = "num";
+    num.textContent = String(index + 1);
+
+    const remove = document.createElement("button");
+    remove.className = "rm";
+    remove.type = "button";
+    remove.textContent = "✕";
+    remove.title = "Remove";
+    remove.addEventListener("click", (event) => {
+      event.stopPropagation();
+      toggle(name);
+    });
+
+    card.append(num, remove);
+
+    card.addEventListener("dragstart", (event) => {
+      dragFrom = index;
+      event.dataTransfer.effectAllowed = "move";
+      card.classList.add("dragging");
+    });
+    card.addEventListener("dragend", () => card.classList.remove("dragging"));
+    card.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      card.classList.add("over");
+    });
+    card.addEventListener("dragleave", () => card.classList.remove("over"));
+    card.addEventListener("drop", (event) => {
+      event.preventDefault();
+      card.classList.remove("over");
+      if (dragFrom === null || dragFrom === index) return;
+      const [moved] = selection.order.splice(dragFrom, 1);
+      selection.order.splice(index, 0, moved);
+      dragFrom = null;
+      saveSel();
+      renderContent();
+    });
+
+    wrap.appendChild(card);
+  });
+}
+
+function renderGrid(items) {
+  const grid = $("grid");
+  grid.textContent = "";
+
+  for (const file of items) {
+    const index = selection.order.indexOf(file.name);
+    const on = index >= 0;
+
+    const tile = document.createElement("button");
+    tile.type = "button";
+    tile.className = `tile${on ? " on" : ""}${file.kind === "video" ? " video" : ""}`;
+    tile.title = on ? "Click to remove" : "Click to select";
+    tile.append(thumbEl(file));
+
+    const check = document.createElement("span");
+    check.className = "check";
+    check.textContent = "✓";
+    tile.appendChild(check);
+
+    if (on) {
+      const order = document.createElement("span");
+      order.className = "order";
+      order.textContent = String(index + 1);
+      tile.appendChild(order);
+    }
+
+    const peek = document.createElement("span");
+    peek.className = "peek";
+    peek.textContent = file.kind === "video" ? "▶" : "⤢";
+    peek.title = "Preview";
+    peek.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openLightbox(file);
+    });
+    tile.appendChild(peek);
+
+    tile.addEventListener("click", () => toggle(file.name));
+    grid.appendChild(tile);
+  }
+}
+
+function toggle(name) {
+  const at = selection.order.indexOf(name);
+  if (at >= 0) selection.order.splice(at, 1);
+  else selection.order.push(name);
+  saveSel();
+  renderContent();
+}
+
+function openLightbox(file) {
+  const box = $("lightbox");
+  box.textContent = "";
+  if (file.kind === "video") {
+    const video = document.createElement("video");
+    video.src = file.url;
+    video.controls = true;
+    video.autoplay = true;
+    video.playsInline = true;
+    box.appendChild(video);
+  } else {
+    const img = document.createElement("img");
+    img.src = file.url;
+    img.alt = file.name;
+    box.appendChild(img);
+  }
+  box.hidden = false;
+}
+
+$("lightbox").addEventListener("click", (event) => {
+  if (event.target !== $("lightbox")) return;
+  $("lightbox").hidden = true;
+  $("lightbox").textContent = "";
+});
+
+function goStart(asin) {
+  dismissed = true;
+  $("startError").hidden = true;
+  $("asin").value = typeof asin === "string" ? asin : "";
+  show("start");
+  $("asin").focus();
+  renderStart();
+}
+
+$("historyNew").addEventListener("click", goStart);
+$("openHistory").addEventListener("click", () => openHistory());
+$("backHistory").addEventListener("click", () => openHistory());
+
+$("backToTypes").addEventListener("click", () => {
+  currentType = null;
+  show("types");
+  renderTypes();
+});
+
+$("sendToPosts").addEventListener("click", () => {
+  if (!currentRunId || !currentType) return;
+  const items = filesOf(currentType);
+  if (currentType === "reels") {
+    const picked = selection.order[0] || items[0]?.name || null;
+    if (picked) {
+      const prev = loadPostDraft(currentRunId, "reel");
+      savePostDraftData(currentRunId, "reel", { file: picked, caption: prev?.caption ?? "" });
+    }
+    openPosts(currentRunId, "reel");
+  } else {
+    const picked = (selection.order.length ? selection.order : items.map((f) => f.name)).slice(0, 10);
+    const prev = loadPostDraft(currentRunId, "carousel");
+    savePostDraftData(currentRunId, "carousel", { order: picked, caption: prev?.caption ?? "" });
+    openPosts(currentRunId, "carousel");
+  }
+});
+
+function openProgressView() {
+  if (!state?.progress || state.progress.phase === "idle") return;
+  dismissed = false;
+  show("progress");
+  renderProgress(state.progress);
+}
+
+$("pBack").addEventListener("click", goStart);
+$("pBgHome").addEventListener("click", goStart);
+$("pBgPosts").addEventListener("click", () => openPosts());
+$("bgRunPosts").addEventListener("click", () => openPosts());
+$("bgRunProgress").addEventListener("click", openProgressView);
+$("status").addEventListener("click", openProgressView);
+
+// ------------------------------------------------------------------ actions
+
+$("genForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const raw = $("asin").value.trim();
+  const items = raw.split(/[\r\n,\s]+/).map((s) => s.trim().toUpperCase()).filter(Boolean);
+  if (items.length === 0) {
+    $("asin").focus();
+    return;
+  }
+  $("startError").hidden = true;
+  const wasRunning = Boolean(state?.running);
+  try {
+    dismissed = items.length > 1 || wasRunning;
+    const autoVerify = $("autoVerifyCheck") ? $("autoVerifyCheck").checked : true;
+    await api("/api/run", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ items, autoVerify }),
+    });
+    $("asin").value = "";
+  } catch (err) {
+    $("startError").hidden = false;
+    $("startError").textContent = err.message;
+  }
+});
+
+$("concurrencySel")?.addEventListener("change", async () => {
+  const concurrency = Number($("concurrencySel").value || 5);
+  try {
+    state = await api("/api/concurrency", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ concurrency }),
+    });
+    renderStart();
+  } catch {
+    // Non-fatal preview sync failure.
+  }
+});
+
+$("verifyAllBtn")?.addEventListener("click", () => verifyAndCompleteAll($("verifyAllBtn")));
+
+$("batchStartBtn")?.addEventListener("click", async () => {
+  const raw = $("batchAsins").value.trim();
+  if (!raw) {
+    $("batchAsins").focus();
+    return;
+  }
+  $("startError").hidden = true;
+  $("batchStartBtn").disabled = true;
+  try {
+    dismissed = true;
+    const concurrency = Number($("concurrencySel")?.value || 5);
+    const autoVerify = $("autoVerifyCheck") ? $("autoVerifyCheck").checked : true;
+    await api("/api/run", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ items: raw, concurrency, autoVerify }),
+    });
+    $("batchAsins").value = "";
+  } catch (err) {
+    $("startError").hidden = false;
+    $("startError").textContent = err.message;
+  } finally {
+    $("batchStartBtn").disabled = false;
+  }
+});
+
+async function loadResults(fromEvent = false) {
+  try {
+    runs = await api("/api/results");
+    renderStart();
+
+    if (view === "history") {
+      renderHistory();
+    } else if (view === "posts") {
+      renderPosts(fromEvent === true);
+    } else if (view === "types") {
+      if (currentRun()) renderTypes();
+      else loadLatest();
+    } else if (view === "content") {
+      if (currentRun()) renderContent();
+      else loadLatest();
+    }
+  } catch (err) {
+    console.error("Could not load results:", err.message);
+  }
+}
+
+function loadLatest() {
+  const run = runs.find((r) => visibleFiles(r).length > 0);
+  if (!run) show("start");
+  else openTypes(run.id);
+}
+
+// ------------------------------------------------------------------ settings
+
+const FIELDS = [
+  ["url", "Site URL", "https://platform.pixii.ai/listing-builder"],
+  ["country", "Marketplace code", "IN"],
+  ["selectors.listingsTile", "“Listings” tile", "role=button:Listings"],
+  ["selectors.amazonTile", "“Amazon” tile", "role=button:Amazon"],
+  ["selectors.recentWorkItem", "Recent Work entry", "text=Listing - {item}"],
+  ["selectors.productInput", "ASIN input", 'input[placeholder*="ASIN" i]'],
+  ["selectors.countryTrigger", "Marketplace dropdown", ""],
+  ["selectors.countryOption", "Marketplace option", 'text="{name}"'],
+  ["selectors.continueButton", "“Continue” button", "role=button:Continue"],
+  ["selectors.promptInput", "Describe box", 'textarea[aria-label*="Describe" i]'],
+  ["selectors.submitButton", "Orange generate arrow", "role=button:Generate visuals"],
+  ["selectors.visualsButton", "“Go to Visuals”", "role=button:Go to Visuals"],
+  ["selectors.resultMedia", "Result media", "main img | img"],
+  ["selectors.readyMarker", "Ready marker", ""],
+  ["selectors.downloadButton", "Download button", ""],
+  ["selectors.videoTile", "“Video” tile", "role=button:Video"],
+  ["selectors.videoFormatOption", "Format menu option", "role=menuitem:{name}"],
+  ["selectors.videoIdeaBox", "“Describe your idea” box", 'textarea[aria-label*="idea" i]'],
+  ["selectors.videoGenerateButton", "“Generate Video” button", "role=button:Generate Video"],
+];
+
+function readPath(path) {
+  if (!state) return "";
+  if (path === "url") return state.site.url ?? "";
+  if (path === "country") return state.site.country ?? "";
+  return state.selectors[path.split(".")[1]] ?? "";
+}
+
+function renderFields() {
+  const box = $("fields");
+  if (box.childElementCount) return; // build once, the values are filled on open
+  for (const [path, label, placeholder] of FIELDS) {
+    const field = document.createElement("div");
+    field.className = "field";
+    const id = `cfg-${path.replace(/\./g, "-")}`;
+    const tag = document.createElement("label");
+    tag.htmlFor = id;
+    tag.textContent = label;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.id = id;
+    input.dataset.path = path;
+    input.placeholder = placeholder;
+    input.value = readPath(path);
+    input.addEventListener("input", () => {
+      settingsDirty = true;
+    });
+    field.append(tag, input);
+    box.appendChild(field);
+  }
+}
+
+function fillFields() {
+  for (const input of $("fields").querySelectorAll("input[data-path]")) input.value = readPath(input.dataset.path);
+}
+
+function openDrawer() {
+  $("drawer").hidden = false;
+  $("scrim").hidden = false;
+  $("fVideoFormats").value = (state?.videoFormats ?? []).join(", ");
+  fillFields();
+}
+
+function closeDrawer() {
+  $("drawer").hidden = true;
+  $("scrim").hidden = true;
+}
+
+$("openSettings").addEventListener("click", openDrawer);
+$("closeSettings").addEventListener("click", closeDrawer);
+$("scrim").addEventListener("click", closeDrawer);
+$("fVideoFormats").addEventListener("input", () => {
+  settingsDirty = true;
+});
+
+$("openBrowser").addEventListener("click", async () => {
+  try {
+    await api("/api/browser/open", { method: "POST" });
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+$("closeBrowser").addEventListener("click", async () => {
+  try {
+    await api("/api/browser/close", { method: "POST" });
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+$("saveCfg").addEventListener("click", async () => {
+  const selectors = {};
+  let url = "";
+  let country = "";
+  for (const input of $("fields").querySelectorAll("input[data-path]")) {
+    const path = input.dataset.path;
+    const value = input.value.trim();
+    if (path === "url") url = value;
+    else if (path === "country") country = value;
+    else selectors[path.split(".")[1]] = value;
+  }
+  try {
+    state = await api("/api/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url, country, videoFormats: $("fVideoFormats").value, selectors }),
+    });
+    settingsDirty = false;
+    firstState = true;
+    renderState();
+    closeDrawer();
+  } catch (err) {
+    alert(`Could not save:\n\n${err.message}`);
+  }
+});
+
+// ------------------------------------------------------------------ instagram + posts
+
+let ig = { connected: false, username: null, igUserId: null, brand: "aurnecom", error: null };
+let postRunId = null;
+let postMode = "carousel"; // "carousel" | "reel"
+let postOrder = [];
+let postReel = null;
+let dragPayload = null;
+let publishing = false;
+let productFor = null;
+let composerRunId = null;
+
+async function loadIg(refresh = false) {
+  try {
+    ig = await api(`/api/instagram${refresh ? "?refresh=1" : ""}`);
+  } catch (err) {
+    ig = { ...ig, connected: false, error: err.message };
+  }
+  renderIg();
+}
+
+function renderIg() {
+  if (!$("igDot")) return;
+  $("igDot").className = `igdot${ig.connected ? " ok" : ""}`;
+  $("igWho").textContent = ig.connected ? `@${ig.username}` : "Instagram";
+  $("igErr").hidden = ig.connected || !ig.error;
+  $("igErr").textContent = ig.connected ? "" : ig.error || "";
+  $("igToggle").textContent = ig.connected ? "Change account" : "Connect account";
+  $("igId").placeholder = ig.igUserId ? `IG id · ${ig.igUserId}` : "IG user id (optional)";
+  updatePublishButton();
+}
+
+function updatePublishButton() {
+  const button = $("publish");
+  if (!button) return;
+  const hasMedia = postMode === "reel" ? Boolean(postReel) : postOrder.length > 0;
+  const hasCaption = Boolean($("caption").value.trim());
+  button.textContent = postMode === "reel" ? "Publish Reel to Instagram" : "Publish Carousel to Instagram";
+  button.disabled = !ig.connected || publishing || !hasMedia || !hasCaption;
+
+  const blocker = $("pubBlocker");
+  if (!blocker) return;
+  blocker.textContent = "";
+  if (publishing || !button.disabled) {
+    blocker.hidden = true;
+    return;
+  }
+
+  const msg = document.createElement("span");
+  if (!ig.connected) {
+    msg.textContent = `Publish locked — Instagram is not connected (${ig.error || "token missing or expired"}).`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "pubReconnectBtn";
+    btn.className = "btn ghost small";
+    btn.textContent = "Reconnect Instagram →";
+    btn.addEventListener("click", () => {
+      $("igForm").hidden = false;
+      $("igForm").scrollIntoView({ behavior: "smooth", block: "nearest" });
+      $("igToken").focus();
+    });
+    blocker.append(msg, btn);
+  } else if (!hasMedia) {
+    msg.textContent =
+      postMode === "reel"
+        ? "Publish locked — pick 1 Reel video above before publishing."
+        : "Publish locked — select at least 1 Carousel image above before publishing.";
+    blocker.appendChild(msg);
+  } else if (!hasCaption) {
+    msg.textContent = "Publish locked — write or generate an Instagram caption before publishing.";
+    blocker.appendChild(msg);
+  }
+  blocker.hidden = false;
+}
+
+function openPosts(runId, mode) {
+  dismissed = true;
+  const groups = historyGroups();
+  const wanted = runId || postRunId;
+  const validRun = (id) =>
+    runs.some((r) => r.id === id && (carouselFilesOf(r).length > 0 || reelFilesOf(r).length > 0));
+  postRunId = wanted && validRun(wanted) ? wanted : groups[0]?.latest.id ?? null;
+  if (mode === "carousel" || mode === "reel") postMode = mode;
+  show("posts");
+  renderPosts();
+}
+
+const postKey = (runId, mode = postMode) => `studio:post:${runId}:${mode}`;
+
+function loadPostDraft(runId, mode = postMode) {
+  try {
+    const raw =
+      localStorage.getItem(postKey(runId, mode)) ??
+      (mode === "carousel" ? localStorage.getItem(`studio:post:${runId}`) : null);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return {
+      order: Array.isArray(parsed.order) ? parsed.order.filter((name) => typeof name === "string") : [],
+      file: typeof parsed.file === "string" ? parsed.file : null,
+      caption: typeof parsed.caption === "string" ? parsed.caption : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function savePostDraftData(runId, mode, data) {
+  try {
+    localStorage.setItem(postKey(runId, mode), JSON.stringify(data));
+  } catch {
+    /* the draft just won't survive a reload */
+  }
+}
+
+function savePostDraft() {
+  if (!postRunId) return;
+  if (postMode === "reel") {
+    savePostDraftData(postRunId, "reel", { file: postReel, caption: $("caption").value });
+  } else {
+    savePostDraftData(postRunId, "carousel", { order: postOrder, caption: $("caption").value });
+  }
+}
+
+function renderPosts(preserveActive = false) {
+  const groups = historyGroups();
+  const allValid = (id) =>
+    runs.some((r) => r.id === id && (carouselFilesOf(r).length > 0 || reelFilesOf(r).length > 0));
+  if (groups.length > 0 && !allValid(postRunId)) {
+    postRunId = groups[0].latest.id;
+  }
+
+  const totalGens = groups.reduce((sum, g) => sum + g.generations.length, 0);
+  $("postMeta").textContent = groups.length
+    ? `${groups.length} ASIN${groups.length === 1 ? "" : "s"} · ${totalGens} generation${totalGens === 1 ? "" : "s"}`
+    : "";
+
+  const list = $("postList");
+  list.textContent = "";
+
+  if (groups.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "Generate content first — the ASINs you made show up here.";
+    list.appendChild(empty);
+    $("composer").hidden = true;
+    composerRunId = null;
+    return;
+  }
+
+  for (const group of groups) {
+    const section = document.createElement("div");
+    section.className = "pgroup";
+    section.dataset.asin = group.item;
+
+    const head = document.createElement("div");
+    head.className = "pgroup-head";
+    const asinEl = document.createElement("span");
+    asinEl.className = "pgroup-asin";
+    asinEl.textContent = group.item;
+    const countEl = document.createElement("span");
+    countEl.className = "pgroup-count";
+    countEl.textContent = `${group.generations.length} gen${group.generations.length === 1 ? "" : "s"}`;
+    head.append(asinEl, countEl);
+    section.appendChild(head);
+
+    group.generations.forEach((run, idx) => {
+      const images = carouselFilesOf(run);
+      const reels = reelFilesOf(run);
+      const pubCount = (run.published ?? []).length;
+
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = `pitem${run.id === postRunId ? " on" : ""}`;
+      item.dataset.runId = run.id;
+
+      const thumb = document.createElement("div");
+      thumb.className = "pthumb";
+      const cover = images[0] ?? reels[0];
+      if (cover) thumb.appendChild(thumbEl(cover));
+
+      const meta = document.createElement("div");
+      meta.className = "pmeta";
+      const name = document.createElement("span");
+      name.className = "pname";
+      const genNum = group.generations.length - idx;
+      const latestTag = group.generations.length > 1 && idx === 0 ? "Latest · " : "";
+      name.textContent = `${latestTag}Gen #${genNum} · ${formatGenLabel(run)}`;
+      const count = document.createElement("span");
+      count.className = "pcount";
+      count.textContent = [
+        images.length ? `${images.length} img${images.length === 1 ? "" : "s"} → Carousel` : "",
+        reels.length ? `${reels.length} → Reel${reels.length === 1 ? "" : "s"}` : "",
+        pubCount ? `${pubCount} posted ✓` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      meta.append(name, count);
+
+      item.append(thumb, meta);
+      item.addEventListener("click", () => openPosts(run.id));
+      section.appendChild(item);
+    });
+
+    list.appendChild(section);
+  }
+
+  if (preserveActive && !$("composer").hidden && composerRunId && composerRunId === postRunId) {
+    const current = runs.find((item) => item.id === postRunId);
+    if (current) renderPublishedHistory(current);
+    return;
+  }
+
+  renderComposer();
+}
+
+function upsertScrapeRecord(record) {
+  if (!record?.asin) return;
+  const asin = String(record.asin).toUpperCase();
+  const idx = scrapes.findIndex((s) => s.asin === asin);
+  if (idx >= 0) scrapes[idx] = record;
+  else scrapes.unshift(record);
+}
+
+function renderPostAsinCard(run) {
+  const targetAsin = ($("asinScrapeInput").value.trim() || run?.item || "").toUpperCase();
+  const record = targetAsin ? scrapes.find((s) => s.asin === targetAsin) ?? null : null;
+
+  $("asinCard").classList.toggle("ready", Boolean(record));
+  const thumb = $("asinCardThumb");
+  if (record?.summary?.thumbnail) {
+    thumb.src = record.summary.thumbnail;
+    thumb.alt = record.summary.title || targetAsin;
+    thumb.hidden = false;
+  } else {
+    thumb.removeAttribute("src");
+    thumb.hidden = true;
+  }
+
+  const list = $("asinBullets");
+  list.textContent = "";
+
+  if (!record) {
+    $("asinCardTitle").textContent = targetAsin ? `${targetAsin} — Not scraped yet` : "Product data for AI captions & CTA";
+    $("asinCardMeta").textContent = targetAsin
+      ? "Fetch live Amazon product details via Apify or auto-fetch when writing AI captions."
+      : "Enter a 10-character Amazon ASIN to pull product bullets & specs via Apify.";
+    $("asinFetchBtn").textContent = "⌕ Fetch ASIN data";
+    $("asinDetails").hidden = true;
+    return;
+  }
+
+  const s = record.summary ?? {};
+  const item = record.item ?? {};
+  const features = Array.isArray(item.features)
+    ? item.features.map((f) => String(f ?? "").trim()).filter(Boolean)
+    : [];
+  const desc = typeof item.description === "string" ? item.description.trim() : "";
+
+  $("asinCardTitle").textContent = s.title || targetAsin;
+  const priceTag = s.price != null ? `${s.currency ?? ""}${s.price}` : null;
+  $("asinCardMeta").textContent = [
+    s.brand,
+    priceTag,
+    s.inStock === true ? "In stock" : null,
+    features.length ? `${features.length} bullet${features.length === 1 ? "" : "s"}` : null,
+    "Apify product data",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  $("asinFetchBtn").textContent = "↻ Refresh ASIN";
+
+  for (const bullet of features.slice(0, 5)) {
+    const li = document.createElement("li");
+    li.textContent = bullet;
+    list.appendChild(li);
+  }
+  if (features.length === 0 && desc) {
+    const li = document.createElement("li");
+    li.textContent = desc.slice(0, 260) + (desc.length > 260 ? "…" : "");
+    list.appendChild(li);
+  }
+
+  const hasFacts = list.childElementCount > 0;
+  $("asinDetailsSummary").textContent = features.length
+    ? `Scraped Amazon facts powering AI caption & CTA (${features.length} bullets)`
+    : "Scraped Amazon description powering AI caption & CTA";
+  $("asinDetails").hidden = !hasFacts;
+  if (hasFacts) $("asinDetails").open = true;
+}
+
+function renderComposer() {
+  const run = runs.find((item) => item.id === postRunId);
+  if (!run) {
+    $("composer").hidden = true;
+    composerRunId = null;
+    return;
+  }
+  $("composer").hidden = false;
+  composerRunId = run.id;
+
+  const images = carouselFilesOf(run);
+  const videos = reelFilesOf(run);
+
+  if (postMode === "reel" && videos.length === 0 && images.length > 0) postMode = "carousel";
+  else if (postMode === "carousel" && images.length === 0 && videos.length > 0) postMode = "reel";
+
+  $("tabCarousel").classList.toggle("on", postMode === "carousel");
+  $("tabCarousel").setAttribute("aria-selected", String(postMode === "carousel"));
+  $("tabCarousel").disabled = images.length === 0;
+  $("tabReel").classList.toggle("on", postMode === "reel");
+  $("tabReel").setAttribute("aria-selected", String(postMode === "reel"));
+  $("tabReel").disabled = videos.length === 0;
+
+  $("carouselPane").hidden = postMode !== "carousel";
+  $("reelPane").hidden = postMode !== "reel";
+  $("captionLabel").textContent = postMode === "reel" ? "Reel Caption" : "Carousel Caption";
+  $("aiCaption").textContent = postMode === "reel" ? "✨ Write Reel caption" : "✨ Write Carousel caption";
+
+  const cDraft = loadPostDraft(run.id, "carousel");
+  if (cDraft) {
+    postOrder = cDraft.order.filter((name) => images.some((file) => file.name === name)).slice(0, 10);
+  } else {
+    postOrder = images.slice(0, 10).map((file) => file.name);
+  }
+
+  const rDraft = loadPostDraft(run.id, "reel");
+  if (rDraft?.file && videos.some((v) => v.name === rDraft.file)) {
+    postReel = rDraft.file;
+  } else {
+    postReel = videos[0]?.name ?? null;
+  }
+
+  const activeDraft = postMode === "reel" ? rDraft : cDraft;
+  $("caption").value = activeDraft?.caption ?? "";
+
+  if (productFor !== run.id) {
+    productFor = run.id;
+    const runAsin = runAsinKey(run);
+    $("asinScrapeInput").value = /^[A-Z0-9]{10}$/.test(runAsin) ? runAsin : "";
+    const scraped = scrapes.find((s) => s.asin === runAsin);
+    $("productName").value = scraped?.summary?.title ?? "";
+    $("asinScrapeNote").hidden = true;
+    $("asinScrapeNote").textContent = "";
+  }
+
+  renderPostAsinCard(run);
+
+  $("composerTitle").textContent = runAsinKey(run);
+  const genBadge = $("composerGen");
+  if (genBadge) {
+    const genText = run.generationId || run.id;
+    genBadge.textContent = `gen ${genText}`;
+    genBadge.hidden = !genText;
+  }
+  applyVerifyChip($("composerVerifyChip"), run);
+  const compRerun = $("composerRerunBtn");
+  if (compRerun) {
+    compRerun.textContent = run.verification?.complete === false ? "⚡ Complete missing" : "↻ Rerun ASIN";
+    compRerun.onclick = () => rerunAsin(runAsinKey(run), compRerun);
+  }
+  $("composerMeta").textContent =
+    postMode === "reel"
+      ? `${videos.length} reel${videos.length === 1 ? "" : "s"} mapped from generated videos`
+      : `${images.length} carousel image${images.length === 1 ? "" : "s"} · ${postOrder.length}/10 selected`;
+  $("carouselCount").textContent = `${postOrder.length} / 10 carousel images · drag cards to reorder or drop image tiles here`;
+
+  if (postMode === "reel") {
+    renderReelStage(videos);
+  } else {
+    renderPostStrip(images);
+    renderPostGrid(images);
+  }
+
+  renderPublishedHistory(run);
+  updateCaptionCount();
+  renderIg();
+}
+
+function renderReelStage(videos) {
+  const playerWrap = $("reelPlayerWrap");
+  playerWrap.textContent = "";
+  const active = videos.find((v) => v.name === postReel) ?? videos[0] ?? null;
+  postReel = active?.name ?? null;
+
+  if (active) {
+    const video = document.createElement("video");
+    video.src = active.url;
+    video.controls = true;
+    video.playsInline = true;
+    video.preload = "metadata";
+    playerWrap.appendChild(video);
+  } else {
+    const empty = document.createElement("div");
+    empty.className = "muted small";
+    empty.textContent = "No reels generated for this listing yet.";
+    playerWrap.appendChild(empty);
+  }
+
+  const picker = $("reelPicker");
+  picker.textContent = "";
+  videos.forEach((file, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `rcard${file.name === postReel ? " on" : ""}`;
+
+    const thumb = document.createElement("div");
+    thumb.className = "rthumb";
+    thumb.appendChild(thumbEl(file));
+
+    const meta = document.createElement("div");
+    meta.className = "pmeta";
+    const title = document.createElement("span");
+    title.className = "pname";
+    title.textContent = `Reel ${idx + 1} · ${file.name}`;
+    const sub = document.createElement("span");
+    sub.className = "pcount";
+    sub.textContent = `${(file.size / (1024 * 1024)).toFixed(1)} MB · Ready for Instagram Reels`;
+    meta.append(title, sub);
+
+    btn.append(thumb, meta);
+    btn.addEventListener("click", () => {
+      postReel = file.name;
+      savePostDraft();
+      renderComposer();
+    });
+    picker.appendChild(btn);
+  });
+}
+
+function renderPublishedHistory(run) {
+  const box = $("pubHistory");
+  const list = run.published ?? [];
+  box.textContent = "";
+  box.hidden = list.length === 0;
+  if (list.length === 0) return;
+
+  const heading = document.createElement("h4");
+  heading.textContent = "Published to Instagram";
+  box.appendChild(heading);
+
+  for (const entry of list.slice(0, 5)) {
+    const row = document.createElement("div");
+    row.className = "pub-item";
+
+    const badge = document.createElement("span");
+    badge.className = "chip ok";
+    badge.textContent = entry.mode === "reel" ? "Reel" : `Carousel (${entry.files?.length ?? 0})`;
+
+    const info = document.createElement("span");
+    info.className = "muted";
+    info.textContent = `@${entry.username} · ${fmtTime(entry.publishedAt)}`;
+
+    row.append(badge, info);
+    if (entry.permalink) {
+      const link = document.createElement("a");
+      link.href = entry.permalink;
+      link.target = "_blank";
+      link.rel = "noreferrer";
+      link.textContent = "Open on Instagram ↗";
+      row.appendChild(link);
+    }
+    if (entry.mode === "reel" && entry.mediaId) {
+      const dmShortcut = document.createElement("button");
+      dmShortcut.type = "button";
+      dmShortcut.className = "btn link small";
+      dmShortcut.style.marginLeft = "auto";
+      dmShortcut.textContent = "Auto-DM link →";
+      dmShortcut.addEventListener("click", () => openAutoDm(entry.mediaId));
+      row.appendChild(dmShortcut);
+    }
+    box.appendChild(row);
+  }
+}
+
+function bindStripContainerDrop() {
+  const wrap = $("postStrip");
+  if (!wrap || wrap.dataset.dropBound === "1") return;
+  wrap.dataset.dropBound = "1";
+
+  wrap.addEventListener("dragover", (event) => {
+    if (!dragPayload) return;
+    event.preventDefault();
+    wrap.classList.add("drop-active");
+  });
+  wrap.addEventListener("dragleave", (event) => {
+    if (!wrap.contains(event.relatedTarget)) wrap.classList.remove("drop-active");
+  });
+  wrap.addEventListener("drop", (event) => {
+    wrap.classList.remove("drop-active");
+    if (!dragPayload) return;
+    event.preventDefault();
+
+    if (dragPayload.source === "grid") {
+      const name = dragPayload.name;
+      const existing = postOrder.indexOf(name);
+      if (existing >= 0) {
+        postOrder.splice(existing, 1);
+        postOrder.push(name);
+      } else if (postOrder.length >= 10) {
+        $("pubNote").textContent = "An Instagram carousel holds 10 items — remove one first.";
+        dragPayload = null;
+        return;
+      } else {
+        postOrder.push(name);
+      }
+    } else if (dragPayload.source === "strip") {
+      const [moved] = postOrder.splice(dragPayload.index, 1);
+      if (moved) postOrder.push(moved);
+    }
+
+    dragPayload = null;
+    savePostDraft();
+    renderComposer();
+  });
+}
+
+function movePostCard(index, delta) {
+  const target = index + delta;
+  if (target < 0 || target >= postOrder.length) return;
+  const [moved] = postOrder.splice(index, 1);
+  postOrder.splice(target, 0, moved);
+  savePostDraft();
+  renderComposer();
+}
+
+function renderPostStrip(items) {
+  bindStripContainerDrop();
+  const wrap = $("postStrip");
+  wrap.textContent = "";
+
+  if (postOrder.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "strip-empty";
+    empty.textContent = "Drag images here or click below to build this generation's Instagram Carousel.";
+    wrap.appendChild(empty);
+    return;
+  }
+
+  postOrder.forEach((name, index) => {
+    const file = items.find((candidate) => candidate.name === name);
+    if (!file) return;
+
+    const card = document.createElement("div");
+    card.className = "scard";
+    card.draggable = true;
+    card.title = "Drag to reorder";
+    card.append(thumbEl(file));
+
+    const num = document.createElement("span");
+    num.className = "num";
+    num.textContent = String(index + 1);
+
+    const remove = document.createElement("button");
+    remove.className = "rm";
+    remove.type = "button";
+    remove.textContent = "✕";
+    remove.title = "Remove";
+    remove.addEventListener("click", (event) => {
+      event.stopPropagation();
+      togglePost(name);
+    });
+
+    card.append(num, remove);
+
+    if (index > 0) {
+      const left = document.createElement("button");
+      left.className = "mv left";
+      left.type = "button";
+      left.textContent = "◀";
+      left.title = "Move earlier";
+      left.addEventListener("click", (e) => {
+        e.stopPropagation();
+        movePostCard(index, -1);
+      });
+      card.appendChild(left);
+    }
+    if (index < postOrder.length - 1) {
+      const right = document.createElement("button");
+      right.className = "mv right";
+      right.type = "button";
+      right.textContent = "▶";
+      right.title = "Move later";
+      right.addEventListener("click", (e) => {
+        e.stopPropagation();
+        movePostCard(index, 1);
+      });
+      card.appendChild(right);
+    }
+
+    card.addEventListener("dragstart", (event) => {
+      dragPayload = { source: "strip", index };
+      event.dataTransfer?.setData("text/plain", name);
+      if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+      card.classList.add("dragging");
+    });
+    card.addEventListener("dragend", () => {
+      card.classList.remove("dragging");
+      $("postStrip")?.classList.remove("drop-active");
+      dragPayload = null;
+    });
+    card.addEventListener("dragover", (event) => {
+      if (!dragPayload) return;
+      event.preventDefault();
+      card.classList.add("over");
+    });
+    card.addEventListener("dragleave", (event) => {
+      if (!card.contains(event.relatedTarget)) card.classList.remove("over");
+    });
+    card.addEventListener("drop", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      card.classList.remove("over");
+      $("postStrip")?.classList.remove("drop-active");
+      if (!dragPayload) return;
+
+      if (dragPayload.source === "strip") {
+        if (dragPayload.index === index) return;
+        const [moved] = postOrder.splice(dragPayload.index, 1);
+        postOrder.splice(index, 0, moved);
+      } else if (dragPayload.source === "grid") {
+        const droppedName = dragPayload.name;
+        const existing = postOrder.indexOf(droppedName);
+        if (existing >= 0) {
+          postOrder.splice(existing, 1);
+          postOrder.splice(index, 0, droppedName);
+        } else if (postOrder.length >= 10) {
+          $("pubNote").textContent = "An Instagram carousel holds 10 items — remove one first.";
+          dragPayload = null;
+          return;
+        } else {
+          postOrder.splice(index, 0, droppedName);
+        }
+      }
+
+      dragPayload = null;
+      savePostDraft();
+      renderComposer();
+    });
+
+    wrap.appendChild(card);
+  });
+}
+
+function renderPostGrid(items) {
+  const grid = $("postGrid");
+  grid.textContent = "";
+
+  for (const file of items) {
+    const index = postOrder.indexOf(file.name);
+    const on = index >= 0;
+
+    const tile = document.createElement("button");
+    tile.type = "button";
+    tile.draggable = true;
+    tile.className = `tile${on ? " on" : ""}${file.kind === "video" ? " video" : ""}`;
+    tile.title = on ? "Click to remove, or drag into carousel strip" : "Click or drag into carousel strip";
+    tile.append(thumbEl(file));
+
+    const check = document.createElement("span");
+    check.className = "check";
+    check.textContent = "✓";
+    tile.appendChild(check);
+
+    if (on) {
+      const order = document.createElement("span");
+      order.className = "order";
+      order.textContent = String(index + 1);
+      tile.appendChild(order);
+    }
+
+    const peek = document.createElement("span");
+    peek.className = "peek";
+    peek.textContent = file.kind === "video" ? "▶" : "⤢";
+    peek.title = "Preview";
+    peek.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openLightbox(file);
+    });
+    tile.appendChild(peek);
+
+    tile.addEventListener("dragstart", (event) => {
+      dragPayload = { source: "grid", name: file.name };
+      event.dataTransfer?.setData("text/plain", file.name);
+      if (event.dataTransfer) event.dataTransfer.effectAllowed = "copyMove";
+    });
+    tile.addEventListener("dragend", () => {
+      $("postStrip")?.classList.remove("drop-active");
+      dragPayload = null;
+    });
+
+    tile.addEventListener("click", () => togglePost(file.name));
+    grid.appendChild(tile);
+  }
+}
+
+$("tabCarousel").addEventListener("click", () => {
+  if (postMode === "carousel") return;
+  savePostDraft();
+  postMode = "carousel";
+  renderComposer();
+});
+
+$("tabReel").addEventListener("click", () => {
+  if (postMode === "reel") return;
+  savePostDraft();
+  postMode = "reel";
+  renderComposer();
+});
+
+$("btnAllImages").addEventListener("click", () => {
+  const run = runs.find((item) => item.id === postRunId);
+  if (!run) return;
+  postOrder = carouselFilesOf(run)
+    .slice(0, 10)
+    .map((f) => f.name);
+  savePostDraft();
+  renderComposer();
+});
+
+$("btnClearCarousel").addEventListener("click", () => {
+  postOrder = [];
+  savePostDraft();
+  renderComposer();
+});
+
+function togglePost(name) {
+  const at = postOrder.indexOf(name);
+  if (at >= 0) {
+    postOrder.splice(at, 1);
+  } else if (postOrder.length >= 10) {
+    $("pubNote").textContent = "An Instagram carousel holds 10 items — remove one first.";
+    return;
+  } else {
+    postOrder.push(name);
+  }
+  savePostDraft();
+  renderComposer();
+}
+
+function updateCaptionCount() {
+  $("capCount").textContent = `${$("caption").value.length} / 2200`;
+  updatePublishButton();
+}
+
+$("caption").addEventListener("input", () => {
+  savePostDraft();
+  updateCaptionCount();
+});
+
+$("asinScrapeInput").addEventListener("input", () => {
+  const run = runs.find((item) => item.id === postRunId);
+  const typed = $("asinScrapeInput").value.trim().toUpperCase();
+  const matched = /^[A-Z0-9]{10}$/.test(typed) ? scrapes.find((s) => s.asin === typed) : null;
+  if (matched?.summary?.title && !$("productName").value.trim()) {
+    $("productName").value = matched.summary.title;
+  }
+  renderPostAsinCard(run);
+});
+
+$("asinFetchBtn").addEventListener("click", async () => {
+  const run = runs.find((item) => item.id === postRunId);
+  const asin = ($("asinScrapeInput").value.trim() || run?.item || "").toUpperCase();
+  const note = $("asinScrapeNote");
+  if (!/^[A-Z0-9]{10}$/.test(asin)) {
+    note.hidden = false;
+    note.textContent = "Enter a valid 10-character Amazon ASIN.";
+    $("asinScrapeInput").focus();
+    return;
+  }
+  if (scraping) {
+    note.hidden = false;
+    note.textContent = "Another Apify scrape is already in progress…";
+    return;
+  }
+
+  scraping = true;
+  $("asinScrapeInput").value = asin;
+  const alreadyCached = scrapes.some((s) => s.asin === asin);
+  const btn = $("asinFetchBtn");
+  btn.disabled = true;
+  btn.textContent = "Fetching…";
+  if ($("scrapeGo")) $("scrapeGo").disabled = true;
+  note.hidden = false;
+  note.textContent = alreadyCached ? `Refreshing ${asin} from Amazon via Apify…` : `Starting Apify scraper for ${asin}…`;
+
+  try {
+    const record = await api("/api/scrape", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ asin, refresh: alreadyCached }),
+    });
+    upsertScrapeRecord(record);
+    if (record.summary?.title) $("productName").value = record.summary.title;
+    renderPostAsinCard(run);
+    if (view === "scrape") renderScrapes();
+    note.textContent = `Loaded Apify data for ${record.asin}${record.summary?.title ? " — ready for AI captions & CTA." : "."}`;
+  } catch (err) {
+    note.textContent = err.message;
+  } finally {
+    scraping = false;
+    btn.disabled = false;
+    if ($("scrapeGo")) $("scrapeGo").disabled = false;
+    renderPostAsinCard(run);
+  }
+});
+
+$("aiCaption").addEventListener("click", async () => {
+  const run = runs.find((item) => item.id === postRunId);
+  if (!run) return;
+
+  const targetAsin = ($("asinScrapeInput").value.trim() || run.item || "").toUpperCase();
+  const useApify = $("useApifyCaption").checked;
+  const hasCached = targetAsin ? scrapes.some((s) => s.asin === targetAsin) : false;
+
+  const button = $("aiCaption");
+  button.disabled = true;
+  $("pubNote").textContent =
+    useApify && !hasCached && /^[A-Z0-9]{10}$/.test(targetAsin)
+      ? `Scraping ${targetAsin} via Apify & writing ${postMode === "reel" ? "Reel" : "Carousel"} caption…`
+      : `Writing ${postMode === "reel" ? "Reel" : "Carousel"} caption…`;
+  try {
+    const result = await api("/api/caption", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        asin: targetAsin,
+        runId: run.id,
+        product: $("productName").value.trim(),
+        count: postMode === "reel" ? 1 : Math.max(1, postOrder.length),
+        mode: postMode,
+        useApify,
+      }),
+    });
+    if (result.scrape) {
+      upsertScrapeRecord(result.scrape);
+      renderPostAsinCard(run);
+      if (view === "scrape") renderScrapes();
+    }
+    $("caption").value = result.text || "";
+    if (result.product && !$("productName").value.trim()) $("productName").value = result.product;
+    savePostDraft();
+    updateCaptionCount();
+    $("pubNote").textContent =
+      result.provider === "template"
+        ? "AI keys were unavailable — a basic caption was written instead."
+        : `${postMode === "reel" ? "Reel" : "Carousel"} caption + CTA written with ${result.provider === "gemini" ? "Gemini" : "Groq"}${result.usedScrape ? " (Apify product data)" : ""}.`;
+  } catch (err) {
+    $("pubNote").textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$("publish").addEventListener("click", async () => {
+  const run = runs.find((item) => item.id === postRunId);
+  const files = postMode === "reel" ? (postReel ? [postReel] : []) : postOrder;
+  if (!run || publishing || files.length === 0) return;
+
+  publishing = true;
+  updatePublishButton();
+  $("pubNote").textContent = "Starting…";
+  try {
+    const result = await api("/api/instagram/publish", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ runId: run.id, mode: postMode, files, caption: $("caption").value, asin: run.item }),
+    });
+    const note = $("pubNote");
+    note.textContent = `Posted ${result.mode === "reel" ? "Reel" : "Carousel"} to @${result.username} ✓ `;
+    if (result.permalink) {
+      const link = document.createElement("a");
+      link.href = result.permalink;
+      link.target = "_blank";
+      link.rel = "noreferrer";
+      link.textContent = "Open the post";
+      note.appendChild(link);
+    }
+    await loadResults();
+  } catch (err) {
+    $("pubNote").textContent = err.message;
+    if (/token|expired|session|oauth|\b190\b/i.test(err.message)) {
+      await loadIg(true);
+    }
+  } finally {
+    publishing = false;
+    updatePublishButton();
+  }
+});
+
+$("igToggle").addEventListener("click", () => {
+  $("igForm").hidden = !$("igForm").hidden;
+});
+
+$("igCancel").addEventListener("click", () => {
+  $("igForm").hidden = true;
+});
+
+$("igForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    ig = await api("/api/instagram/connect", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        token: $("igToken").value.trim(),
+        igUserId: $("igId").value.trim(),
+        appId: $("igAppId")?.value.trim() || "",
+        appSecret: $("igAppSecret")?.value.trim() || "",
+      }),
+    });
+    $("igToken").value = "";
+    if ($("igAppSecret")) $("igAppSecret").value = "";
+    $("igForm").hidden = true;
+    renderIg();
+  } catch (err) {
+    $("igErr").hidden = false;
+    $("igErr").textContent = err.message;
+  }
+});
+
+for (const button of document.querySelectorAll(".rbtn")) {
+  button.addEventListener("click", () => {
+    const target = button.dataset.goto;
+    if (target === "start") goStart();
+    else if (target === "chat") openChat();
+    else if (target === "accounts") openAccounts();
+    else if (target === "scrape") openScrape();
+    else if (target === "posts") openPosts();
+    else if (target === "autodm") openAutoDm();
+    else if (target === "history") openHistory();
+  });
+}
+
+$("homeChatLink")?.addEventListener("click", () => openChat());
+
+// ------------------------------------------------------------------ pixii accounts pool
+
+let pool = { rotateAfterNewGeneration: true, cursor: 0, total: 0, enabledCount: 0, readyCount: 0, activeAccountId: null, accounts: [] };
+
+async function loadPool() {
+  try {
+    pool = await api("/api/accounts");
+    if (state) state.accounts = pool;
+  } catch (err) {
+    console.error("Could not load accounts:", err.message);
+  }
+  renderStart();
+  if (view === "accounts") renderAccounts();
+}
+
+function openAccounts() {
+  dismissed = true;
+  $("accError").hidden = true;
+  show("accounts");
+  renderAccounts();
+  loadPool();
+}
+
+function setAccError(msg) {
+  $("accError").hidden = !msg;
+  $("accError").textContent = msg || "";
+}
+
+function renderAccounts() {
+  const data = state?.accounts ?? pool;
+  const list = data.accounts ?? [];
+  const next = list.find((a) => a.isNext);
+  const usedCount = list.filter((a) => a.status === "used").length;
+  const unusedCount = list.filter((a) => a.enabled && a.status !== "used" && a.status !== "exhausted").length;
+  $("accMeta").textContent = list.length
+    ? `${list.length} account${list.length === 1 ? "" : "s"} · ${usedCount} used · ${unusedCount} unused · ${next ? `Next: ${next.label}` : "No unused accounts"}`
+    : "Using single .browser-profile";
+  $("accAutoRotate").checked = data.rotateAfterNewGeneration !== false;
+  $("accRotateBtn").disabled = unusedCount < 2;
+  $("accCloseBrowser").hidden = !state?.browser?.open;
+
+  const box = $("accList");
+  box.textContent = "";
+
+  if (list.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent =
+      "No accounts in the pool yet. Add Pixii accounts above (or click “Import current profile”) — Content Studio will automatically mark each account Used after one generation and switch to the next.";
+    box.appendChild(empty);
+    return;
+  }
+
+  for (const acc of list) {
+    const isUsed = acc.status === "used";
+    const card = document.createElement("div");
+    card.className = `acc-card${acc.isNext ? " next" : ""}${acc.enabled && !isUsed ? "" : " off"}`;
+
+    const info = document.createElement("div");
+    info.className = "acc-info";
+
+    const title = document.createElement("div");
+    title.className = "acc-title";
+    const name = document.createElement("span");
+    name.textContent = acc.label;
+    title.appendChild(name);
+
+    if (acc.isNext) {
+      const badge = document.createElement("span");
+      badge.className = "chip accent";
+      badge.textContent = "Next up";
+      title.appendChild(badge);
+    }
+
+    const sessChip = document.createElement("span");
+    if (!acc.enabled) {
+      sessChip.className = "chip";
+      sessChip.textContent = "Disabled";
+    } else if (isUsed) {
+      sessChip.className = "chip used";
+      sessChip.textContent = "Used";
+    } else if (acc.status === "exhausted") {
+      sessChip.className = "chip warn";
+      sessChip.textContent = "Exhausted";
+    } else if (acc.sessionExists) {
+      sessChip.className = "chip ok";
+      sessChip.textContent = "Session saved";
+    } else {
+      sessChip.className = "chip warn";
+      sessChip.textContent = "Needs sign-in";
+    }
+    title.appendChild(sessChip);
+
+    const meta = document.createElement("div");
+    meta.className = "acc-meta";
+    meta.textContent = [
+      acc.email || acc.profileDir,
+      `${acc.generations} generation${acc.generations === 1 ? "" : "s"}`,
+      acc.lastUsedAt ? `Used ${fmtTime(acc.lastUsedAt)}` : "Never used",
+      acc.hasPassword ? "Auto-login ready" : "",
+      acc.lastError ? `Error: ${acc.lastError}` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    info.append(title, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "acc-actions";
+
+    if (!acc.isNext && acc.enabled && !isUsed && acc.status !== "exhausted") {
+      const useBtn = document.createElement("button");
+      useBtn.type = "button";
+      useBtn.className = "btn small";
+      useBtn.textContent = "Use next";
+      useBtn.addEventListener("click", async () => {
+        setAccError("");
+        try {
+          pool = await api("/api/accounts/rotate", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ id: acc.id }),
+          });
+          if (state) state.accounts = pool;
+          renderAccounts();
+          renderStart();
+        } catch (err) {
+          setAccError(err.message);
+        }
+      });
+      actions.appendChild(useBtn);
+    }
+
+    if (acc.enabled) {
+      const usedBtn = document.createElement("button");
+      usedBtn.type = "button";
+      usedBtn.className = "btn ghost small acc-used-btn";
+      const resetMode = isUsed || acc.status === "exhausted";
+      usedBtn.textContent = resetMode ? "Mark unused" : "Mark used";
+      usedBtn.addEventListener("click", async () => {
+        setAccError("");
+        try {
+          pool = await api("/api/accounts/update", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              id: acc.id,
+              status: resetMode ? (acc.sessionExists ? "ready" : "needs_login") : "used",
+              lastError: null,
+            }),
+          });
+          if (state) state.accounts = pool;
+          renderAccounts();
+          renderStart();
+        } catch (err) {
+          setAccError(err.message);
+        }
+      });
+      actions.appendChild(usedBtn);
+    }
+
+    const signBtn = document.createElement("button");
+    signBtn.type = "button";
+    signBtn.className = "btn small";
+    signBtn.textContent = acc.hasPassword && !acc.sessionExists ? "Auto sign-in" : "Open browser";
+    signBtn.addEventListener("click", async () => {
+      setAccError("");
+      signBtn.disabled = true;
+      try {
+        state = await api("/api/accounts/login", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: acc.id, autoLogin: acc.hasPassword }),
+        });
+        renderState();
+      } catch (err) {
+        setAccError(err.message);
+      } finally {
+        signBtn.disabled = false;
+      }
+    });
+    actions.appendChild(signBtn);
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "btn ghost small";
+    toggleBtn.textContent = acc.enabled ? "Disable" : "Enable";
+    toggleBtn.addEventListener("click", async () => {
+      setAccError("");
+      try {
+        pool = await api("/api/accounts/update", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: acc.id, enabled: !acc.enabled, ...(acc.status === "exhausted" && !acc.enabled ? { status: "ready" } : {}) }),
+        });
+        if (state) state.accounts = pool;
+        renderAccounts();
+        renderStart();
+      } catch (err) {
+        setAccError(err.message);
+      }
+    });
+    actions.appendChild(toggleBtn);
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn ghost small";
+    delBtn.textContent = "Remove";
+    delBtn.addEventListener("click", async () => {
+      setAccError("");
+      try {
+        pool = await api("/api/accounts/delete", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: acc.id }),
+        });
+        if (state) state.accounts = pool;
+        renderAccounts();
+        renderStart();
+      } catch (err) {
+        setAccError(err.message);
+      }
+    });
+    actions.appendChild(delBtn);
+
+    card.append(info, actions);
+    box.appendChild(card);
+  }
+}
+
+$("accAutoRotate").addEventListener("change", async () => {
+  setAccError("");
+  try {
+    pool = await api("/api/accounts/toggle-rotate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: $("accAutoRotate").checked }),
+    });
+    if (state) state.accounts = pool;
+    renderAccounts();
+  } catch (err) {
+    setAccError(err.message);
+  }
+});
+
+$("accImportDefault").addEventListener("click", async () => {
+  setAccError("");
+  try {
+    pool = await api("/api/accounts/import-default", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    if (state) state.accounts = pool;
+    renderAccounts();
+    renderStart();
+  } catch (err) {
+    setAccError(err.message);
+  }
+});
+
+$("accRotateBtn").addEventListener("click", async () => {
+  setAccError("");
+  try {
+    pool = await api("/api/accounts/rotate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    if (state) state.accounts = pool;
+    renderAccounts();
+    renderStart();
+  } catch (err) {
+    setAccError(err.message);
+  }
+});
+
+$("accCloseBrowser").addEventListener("click", async () => {
+  try {
+    state = await api("/api/browser/close", { method: "POST" });
+    renderState();
+    loadPool();
+  } catch (err) {
+    setAccError(err.message);
+  }
+});
+
+$("accAddForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  setAccError("");
+  const label = $("accLabel").value.trim();
+  const email = $("accEmail").value.trim();
+  const password = $("accPass").value.trim();
+  if (!email && !label) {
+    $("accEmail").focus();
+    return;
+  }
+  try {
+    pool = await api("/api/accounts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ label, email, password }),
+    });
+    $("accLabel").value = "";
+    $("accEmail").value = "";
+    $("accPass").value = "";
+    if (state) state.accounts = pool;
+    renderAccounts();
+    renderStart();
+  } catch (err) {
+    setAccError(err.message);
+  }
+});
+
+$("accBulkBtn").addEventListener("click", async () => {
+  setAccError("");
+  const bulk = $("accBulkText").value.trim();
+  if (!bulk) return;
+  try {
+    pool = await api("/api/accounts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ bulk }),
+    });
+    $("accBulkText").value = "";
+    if (state) state.accounts = pool;
+    renderAccounts();
+    renderStart();
+  } catch (err) {
+    setAccError(err.message);
+  }
+});
+
+// ------------------------------------------------------------------ amazon scrapping studio
+
+let scrapes = [];
+let scrapeAsinOpen = null;
+let scraping = false;
+
+async function loadScrapes() {
+  try {
+    scrapes = await api("/api/scrapes");
+  } catch (err) {
+    console.error("Could not load scrapes:", err.message);
+    scrapes = [];
+  }
+  if (view === "scrape") renderScrapes();
+  if (view === "posts") renderComposer();
+}
+
+function openScrape() {
+  dismissed = true;
+  show("scrape");
+  renderScrapes();
+  loadScrapes();
+}
+
+function renderScrapes() {
+  $("scrapeMeta").textContent = scrapes.length ? `${scrapes.length} product${scrapes.length === 1 ? "" : "s"}` : "";
+
+  const list = $("scrapeList");
+  list.textContent = "";
+
+  if (scrapes.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "Nothing scraped yet.";
+    list.appendChild(empty);
+    renderScrapeDetail(null);
+    return;
+  }
+
+  if (!scrapes.some((record) => record.asin === scrapeAsinOpen)) scrapeAsinOpen = scrapes[0].asin;
+
+  for (const record of scrapes) {
+    const summary = record.summary ?? {};
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = `pitem${record.asin === scrapeAsinOpen ? " on" : ""}`;
+
+    const thumb = document.createElement("div");
+    thumb.className = "pthumb";
+    if (summary.thumbnail) {
+      const img = document.createElement("img");
+      img.src = summary.thumbnail;
+      img.alt = record.asin;
+      img.referrerPolicy = "no-referrer";
+      thumb.appendChild(img);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "pmeta";
+    const name = document.createElement("span");
+    name.className = "pname";
+    name.textContent = record.asin;
+    const count = document.createElement("span");
+    count.className = "pcount";
+    count.textContent = [
+      summary.price != null ? `${summary.currency ?? ""}${summary.price}` : "",
+      summary.brand || "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    meta.append(name, count);
+
+    row.append(thumb, meta);
+    row.addEventListener("click", () => {
+      scrapeAsinOpen = record.asin;
+      renderScrapes();
+    });
+    list.appendChild(row);
+  }
+
+  renderScrapeDetail(scrapes.find((record) => record.asin === scrapeAsinOpen) ?? null);
+}
+
+function sdSection(title, body) {
+  const section = document.createElement("div");
+  section.className = "sd-section";
+  const heading = document.createElement("h4");
+  heading.textContent = title;
+  section.append(heading, body);
+  return section;
+}
+
+function renderScrapeDetail(record) {
+  const box = $("scrapeDetail");
+  box.textContent = "";
+
+  if (!record) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = scrapes.length
+      ? "Pick a product on the left."
+      : "Paste an ASIN above to pull its live Amazon data — title, price, bullets, description, attributes and images.";
+    box.appendChild(empty);
+    return;
+  }
+
+  const summary = record.summary ?? {};
+  const item = record.item ?? {};
+
+  const head = document.createElement("div");
+  head.className = "sd-head";
+
+  const cover = document.createElement("div");
+  cover.className = "sd-cover";
+  if (summary.thumbnail) {
+    const img = document.createElement("img");
+    img.src = summary.thumbnail;
+    img.alt = summary.asin || record.asin;
+    img.referrerPolicy = "no-referrer";
+    cover.appendChild(img);
+  }
+
+  const info = document.createElement("div");
+  info.className = "sd-info";
+
+  const title = document.createElement("div");
+  title.className = "sd-title";
+  title.textContent = summary.title || record.asin;
+
+  const price = document.createElement("div");
+  price.className = "sd-price";
+  const current = document.createElement("b");
+  current.textContent = summary.price != null ? `${summary.currency ?? ""}${summary.price}` : "—";
+  price.appendChild(current);
+  if (summary.listPrice && summary.price && summary.listPrice > summary.price) {
+    const was = document.createElement("s");
+    was.textContent = `${summary.currency ?? ""}${summary.listPrice}`;
+    const off = document.createElement("span");
+    off.className = "muted small";
+    off.textContent = `${Math.round((1 - summary.price / summary.listPrice) * 100)}% off`;
+    price.append(was, off);
+  }
+
+  const tags = document.createElement("div");
+  tags.className = "sd-tags";
+  const chips = [
+    summary.brand ? `Brand · ${summary.brand}` : "",
+    summary.stockText || (summary.inStock ? "In stock" : ""),
+    summary.stars ? `★ ${summary.stars}` : "",
+    summary.reviews ? `${summary.reviews} reviews` : "",
+    summary.seller ? `Seller · ${summary.seller}` : "",
+    summary.imageCount ? `${summary.imageCount} images` : "",
+  ].filter(Boolean);
+  for (const text of chips) {
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    chip.textContent = text;
+    tags.appendChild(chip);
+  }
+
+  const crumbs = document.createElement("div");
+  crumbs.className = "muted small";
+  crumbs.textContent = summary.category || "";
+
+  info.append(title, price, tags, crumbs);
+  head.append(cover, info);
+  box.appendChild(head);
+
+  const images = Array.isArray(item.highResolutionImages) ? item.highResolutionImages.slice(0, 12) : [];
+  if (images.length > 1) {
+    const gallery = document.createElement("div");
+    gallery.className = "sd-gallery";
+    for (const src of images) {
+      const img = document.createElement("img");
+      img.src = src;
+      img.alt = "";
+      img.referrerPolicy = "no-referrer";
+      gallery.appendChild(img);
+    }
+    box.appendChild(gallery);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "sd-actions";
+
+  const use = document.createElement("button");
+  use.type = "button";
+  use.className = "btn primary";
+  use.textContent = "Use in Studio";
+  use.addEventListener("click", () => goStart(summary.asin || record.asin));
+
+  const again = document.createElement("button");
+  again.type = "button";
+  again.className = "btn";
+  again.textContent = "Re-scrape";
+  again.addEventListener("click", () => runScrape(summary.asin || record.asin, true));
+
+  const open = document.createElement("a");
+  open.className = "btn ghost";
+  open.href = summary.url || record.url;
+  open.target = "_blank";
+  open.rel = "noreferrer";
+  open.textContent = "Open on Amazon";
+
+  actions.append(use, again, open);
+  box.appendChild(actions);
+
+  const features = Array.isArray(item.features) ? item.features.filter((line) => typeof line === "string") : [];
+  if (features.length) {
+    const list = document.createElement("ul");
+    list.className = "sd-features";
+    for (const line of features.slice(0, 12)) {
+      const li = document.createElement("li");
+      li.textContent = line;
+      list.appendChild(li);
+    }
+    box.appendChild(sdSection("Bullets", list));
+  }
+
+  const attributes = Array.isArray(item.attributes)
+    ? item.attributes.filter((pair) => pair && pair.key && pair.value)
+    : [];
+  if (attributes.length) {
+    const grid = document.createElement("div");
+    grid.className = "sd-attrs";
+    for (const pair of attributes.slice(0, 18)) {
+      const row = document.createElement("div");
+      const key = document.createElement("span");
+      key.textContent = String(pair.key).slice(0, 48);
+      const value = document.createElement("span");
+      value.textContent = String(pair.value).slice(0, 90);
+      row.append(key, value);
+      grid.appendChild(row);
+    }
+    box.appendChild(sdSection("Attributes", grid));
+  }
+
+  if (typeof item.description === "string" && item.description.trim()) {
+    const description = document.createElement("div");
+    description.className = "sd-desc";
+    description.textContent = item.description.trim();
+    box.appendChild(sdSection("Description", description));
+  }
+
+  const raw = document.createElement("details");
+  const rawLabel = document.createElement("summary");
+  rawLabel.textContent = "Raw JSON";
+  rawLabel.style.cursor = "pointer";
+  rawLabel.style.color = "var(--muted)";
+  rawLabel.style.fontSize = "12.5px";
+  const pre = document.createElement("pre");
+  pre.className = "raw";
+  pre.textContent = JSON.stringify(item, null, 2);
+  raw.append(rawLabel, pre);
+  box.appendChild(raw);
+}
+
+async function runScrape(asin, refresh) {
+  if (scraping) return;
+  scraping = true;
+  $("scrapeError").hidden = true;
+  $("scrapeStage").hidden = false;
+  $("scrapeStageText").textContent = "Starting the Apify run…";
+  $("scrapeGo").disabled = true;
+
+  try {
+    const record = await api("/api/scrape", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ asin, refresh: refresh === true }),
+    });
+    scrapeAsinOpen = record.asin;
+    await loadScrapes();
+    renderScrapes();
+    $("scrapeStageText").textContent = record.cached ? "Loaded the earlier scrape." : "Scraped and saved.";
+    setTimeout(() => {
+      if (view === "scrape") $("scrapeStage").hidden = true;
+    }, 3_500);
+  } catch (err) {
+    $("scrapeError").hidden = false;
+    $("scrapeError").textContent = err.message;
+    $("scrapeStage").hidden = true;
+  } finally {
+    scraping = false;
+    $("scrapeGo").disabled = false;
+  }
+}
+
+$("scrapeForm").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const asin = $("scrapeAsin").value.trim().toUpperCase();
+  if (!asin) {
+    $("scrapeAsin").focus();
+    return;
+  }
+  runScrape(asin, false);
+});
+
+// ------------------------------------------------------------------ chatbot assistant
+
+let chatState = { messages: [], busy: false, pipeline: null };
+
+function openChat() {
+  dismissed = true;
+  $("chatError").hidden = true;
+  show("chat");
+  renderChat();
+  loadChat();
+  setTimeout(() => $("chatInput")?.focus(), 40);
+}
+
+async function loadChat() {
+  try {
+    chatState = await api("/api/chat");
+  } catch (err) {
+    console.error("Could not load chat:", err.message);
+  }
+  renderChat();
+}
+
+function appendFormattedChatText(container, text) {
+  const regex = /(https:\/\/[^\s<>()]+|\*\*[^*\n]+\*\*)/g;
+  let last = 0;
+  for (const match of text.matchAll(regex)) {
+    const idx = match.index ?? 0;
+    if (idx > last) container.appendChild(document.createTextNode(text.slice(last, idx)));
+    const token = match[0];
+    if (token.startsWith("https://")) {
+      const a = document.createElement("a");
+      a.href = token;
+      a.target = "_blank";
+      a.rel = "noreferrer";
+      a.textContent = token;
+      container.appendChild(a);
+    } else {
+      const strong = document.createElement("strong");
+      strong.textContent = token.slice(2, -2);
+      container.appendChild(strong);
+    }
+    last = idx + token.length;
+  }
+  if (last < text.length) container.appendChild(document.createTextNode(text.slice(last)));
+}
+
+function renderChat() {
+  const meta = $("chatPipelineMeta");
+  if (meta) {
+    meta.textContent = chatState.pipeline
+      ? `Running pipeline: ${chatState.pipeline.asin} (${chatState.pipeline.stage}) · ${(chatState.pipeline.publishModes || []).join(" + ")} → Instagram`
+      : "Add mails · generate · share ASIN on Instagram";
+  }
+
+  const typing = $("chatTyping");
+  if (typing) {
+    const showTyping = Boolean(chatState.busy || chatState.pipeline);
+    typing.hidden = !showTyping;
+    $("chatTypingText").textContent = chatState.busy
+      ? "Assistant is working…"
+      : chatState.pipeline
+        ? `Pipeline running for ${chatState.pipeline.asin} (${chatState.pipeline.stage}) — feel free to use Posts or History while this finishes.`
+        : "";
+  }
+  if ($("chatSendBtn")) $("chatSendBtn").disabled = Boolean(chatState.busy);
+
+  const feed = $("chatFeed");
+  if (!feed) return;
+  feed.textContent = "";
+
+  const list = chatState.messages ?? [];
+  if (list.length === 0) {
+    const welcome = document.createElement("div");
+    welcome.className = "chat-welcome";
+    const h = document.createElement("strong");
+    h.textContent = "Content Studio Assistant";
+    const p = document.createElement("p");
+    p.textContent = "Tell me what you want done in plain language — I can manage your Pixii account pool, generate assets, and post ASINs to Instagram.";
+    const ex = document.createElement("div");
+    ex.className = "chat-examples";
+    ex.textContent =
+      "• Add mails: paste email:password lines directly\n" +
+      "• Generate: \"generate B0HS84CF1R\"\n" +
+      "• Share to IG: \"post B0HS84CF1R carousel on Instagram\" or \"generate B0... and share carousel & reel on Instagram\"";
+    welcome.append(h, p, ex);
+    feed.appendChild(welcome);
+    return;
+  }
+
+  for (const m of list) {
+    const card = document.createElement("div");
+    card.className = `cmsg ${m.role === "user" ? "user" : "bot"}`;
+    const body = document.createElement("div");
+    appendFormattedChatText(body, m.text || "");
+    card.appendChild(body);
+
+    if (Array.isArray(m.actions) && m.actions.length > 0) {
+      const row = document.createElement("div");
+      row.className = "cactions";
+      for (const act of m.actions) {
+        const badge = document.createElement("span");
+        badge.className = `cact ${act.ok ? "ok" : "err"}`;
+        badge.textContent = `${act.ok ? "✓" : "✕"} ${act.summary}`;
+        row.appendChild(badge);
+      }
+      card.appendChild(row);
+    }
+    feed.appendChild(card);
+  }
+  feed.scrollTop = feed.scrollHeight;
+}
+
+async function sendChatText(rawText) {
+  const message = String(rawText ?? "").trim();
+  if (!message || chatState.busy) return;
+  $("chatError").hidden = true;
+  chatState = {
+    ...chatState,
+    busy: true,
+    messages: [...(chatState.messages ?? []), { id: "pending", role: "user", text: message, createdAt: new Date().toISOString() }],
+  };
+  $("chatInput").value = "";
+  renderChat();
+  try {
+    const res = await api("/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message }),
+    });
+    chatState = { messages: res.messages ?? [], busy: false, pipeline: res.pipeline ?? null };
+    renderChat();
+  } catch (err) {
+    chatState.busy = false;
+    $("chatError").hidden = false;
+    $("chatError").textContent = err.message;
+    renderChat();
+  }
+}
+
+$("chatForm")?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  sendChatText($("chatInput").value);
+});
+
+$("chatInput")?.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    sendChatText($("chatInput").value);
+  }
+});
+
+$("chatResetBtn")?.addEventListener("click", async () => {
+  $("chatError").hidden = true;
+  try {
+    const res = await api("/api/chat/reset", { method: "POST" });
+    chatState = { messages: res.messages ?? [], busy: false, pipeline: res.pipeline ?? null };
+    renderChat();
+  } catch (err) {
+    $("chatError").hidden = false;
+    $("chatError").textContent = err.message;
+  }
+});
+
+for (const btn of document.querySelectorAll("#chatStarters [data-chat-send], #chatStarters [data-chat-fill]")) {
+  btn.addEventListener("click", () => {
+    const toSend = btn.getAttribute("data-chat-send");
+    const toFill = btn.getAttribute("data-chat-fill");
+    if (toSend) {
+      sendChatText(toSend);
+    } else if (toFill) {
+      $("chatInput").value = toFill;
+      $("chatInput").focus();
+    }
+  });
+}
+
+// ------------------------------------------------------------------ published reels auto-dm
+
+let autoDmData = { reels: [], state: { pollingEnabled: false, pollIntervalSec: 30, rules: {}, logs: [], lastRunAt: null }, capabilities: null };
+let autoDmFocusMediaId = null;
+
+function openAutoDm(focusMediaId) {
+  dismissed = true;
+  if (focusMediaId) autoDmFocusMediaId = focusMediaId;
+  $("dmError").hidden = true;
+  $("dmNote").hidden = true;
+  show("autodm");
+  renderAutoDm();
+  loadAutoDm(false);
+}
+
+async function loadAutoDm(refresh = false) {
+  try {
+    autoDmData = await api(`/api/autodm${refresh ? "?refresh=1" : ""}`);
+  } catch (err) {
+    $("dmError").hidden = false;
+    $("dmError").textContent = err.message;
+  }
+  if (view === "autodm") renderAutoDm();
+}
+
+function setDmStatus(errMsg, okMsg) {
+  $("dmError").hidden = !errMsg;
+  $("dmError").textContent = errMsg || "";
+  $("dmNote").hidden = !okMsg;
+  $("dmNote").textContent = okMsg || "";
+}
+
+function renderAutoDm() {
+  const reels = autoDmData.reels ?? [];
+  const stateObj = autoDmData.state ?? { pollingEnabled: false, rules: {}, logs: [] };
+  const activeCount = reels.filter((r) => r.rule?.enabled).length;
+
+  $("dmMeta").textContent = `${reels.length} published Reel${reels.length === 1 ? "" : "s"} · ${activeCount} Auto-DM rule${activeCount === 1 ? "" : "s"} active`;
+  $("dmPollToggle").checked = Boolean(stateObj.pollingEnabled);
+  $("dmLastRun").textContent = stateObj.lastRunAt ? `Last checked ${fmtTime(stateObj.lastRunAt)}` : "Not run yet";
+
+  const banner = $("dmCapBanner");
+  const caps = autoDmData.capabilities;
+  if (caps) {
+    banner.hidden = false;
+    banner.className = `dm-banner${caps.ready ? " ok" : ""}`;
+    banner.textContent = caps.note;
+  } else {
+    banner.hidden = true;
+  }
+
+  const list = $("dmReelList");
+  list.textContent = "";
+
+  if (reels.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent =
+      "No published Reels found yet. Only Reels already published to Instagram appear here so you can map individual links.";
+    list.appendChild(empty);
+  } else {
+    for (const reel of reels) {
+      const rule = reel.rule;
+      const isFocused = autoDmFocusMediaId && autoDmFocusMediaId === reel.mediaId;
+      const card = document.createElement("div");
+      card.className = `dm-card${rule?.enabled ? " on" : ""}`;
+      card.dataset.mediaId = reel.mediaId;
+      if (isFocused) card.style.boxShadow = "0 0 0 2px var(--accent)";
+
+      const thumb = document.createElement("div");
+      thumb.className = "dm-thumb";
+      if (reel.thumbnailUrl) {
+        const img = document.createElement("img");
+        img.src = reel.thumbnailUrl;
+        img.alt = "";
+        img.referrerPolicy = "no-referrer";
+        thumb.appendChild(img);
+      } else {
+        thumb.textContent = "Reel";
+      }
+
+      const body = document.createElement("div");
+      body.className = "dm-body";
+
+      const head = document.createElement("div");
+      head.className = "dm-head";
+      const title = document.createElement("strong");
+      title.textContent = reel.asin ? `${reel.asin} · Reel` : `Reel ${reel.mediaId.slice(-6)}`;
+      head.appendChild(title);
+
+      const chip = document.createElement("span");
+      chip.className = `chip${rule?.enabled ? " ok" : ""}`;
+      chip.textContent = rule?.enabled ? `Auto-DM ON (${rule.sentCount ?? 0} sent)` : rule ? "Saved (OFF)" : "Unmapped";
+      head.appendChild(chip);
+
+      if (reel.timestamp) {
+        const ts = document.createElement("span");
+        ts.className = "muted small";
+        ts.textContent = fmtTime(reel.timestamp);
+        head.appendChild(ts);
+      }
+
+      if (reel.permalink) {
+        const a = document.createElement("a");
+        a.href = reel.permalink;
+        a.target = "_blank";
+        a.rel = "noreferrer";
+        a.className = "btn link small";
+        a.style.marginLeft = "auto";
+        a.textContent = "Open Reel ↗";
+        head.appendChild(a);
+      }
+
+      const capLine = document.createElement("div");
+      capLine.className = "dm-caption";
+      capLine.textContent = (reel.caption || "").replace(/\s+/g, " ").trim() || reel.mediaId;
+
+      const fields = document.createElement("div");
+      fields.className = "dm-fields";
+
+      const linkRow = document.createElement("div");
+      linkRow.className = "dm-row";
+      const linkInput = document.createElement("input");
+      linkInput.type = "url";
+      linkInput.className = "dm-link-input";
+      linkInput.style.flex = "1";
+      linkInput.placeholder = reel.suggestedLink ? `Product link (e.g. ${reel.suggestedLink})` : "https://www.amazon.in/dp/...";
+      linkInput.value = rule?.link ?? "";
+      linkRow.appendChild(linkInput);
+
+      if (reel.suggestedLink && !linkInput.value) {
+        const fillBtn = document.createElement("button");
+        fillBtn.type = "button";
+        fillBtn.className = "btn ghost small";
+        fillBtn.textContent = `Use ${reel.asin} link`;
+        fillBtn.addEventListener("click", () => {
+          linkInput.value = reel.suggestedLink;
+          linkInput.focus();
+        });
+        linkRow.appendChild(fillBtn);
+      }
+
+      const brandHandle = (ig?.username || autoDmData.instagram?.username || "aurnecom").replace(/^@+/, "");
+      const defVar1 = `Hi {name}, thanks for commenting! Grab yours directly here: {link}\n\nRegards,\n@${brandHandle}`;
+      const defVar2 = `Hey {name}! Here's the direct product link to check details & price: {link}\n\nBest regards,\n@${brandHandle}`;
+      const savedVars = Array.isArray(rule?.variations) && rule.variations.length ? rule.variations : rule?.message ? [rule.message] : [];
+
+      const varsGrid = document.createElement("div");
+      varsGrid.className = "dm-vars";
+
+      const makeVarBox = (label, cls, initialVal, placeholderText) => {
+        const wrap = document.createElement("div");
+        wrap.className = "dm-varbox";
+        const top = document.createElement("div");
+        top.className = "dm-varlabel";
+        const lSpan = document.createElement("span");
+        lSpan.textContent = label;
+        const cSpan = document.createElement("span");
+        cSpan.textContent = `${initialVal.length} chars`;
+        top.append(lSpan, cSpan);
+
+        const ta = document.createElement("textarea");
+        ta.className = cls;
+        ta.placeholder = placeholderText;
+        ta.value = initialVal;
+        ta.addEventListener("input", () => {
+          cSpan.textContent = `${ta.value.length} chars`;
+        });
+        wrap.append(top, ta);
+        return { wrap, ta, cSpan };
+      };
+
+      const v1 = makeVarBox("Variation 1 ({name}, CTA & Regards)", "dm-msg-input dm-msg-1", savedVars[0] ?? defVar1, defVar1);
+      const v2 = makeVarBox("Variation 2 (alternates per comment)", "dm-msg-2", savedVars[1] ?? (savedVars.length === 0 ? defVar2 : ""), "Optional 2nd short DM variation");
+      varsGrid.append(v1.wrap, v2.wrap);
+
+      const defCommentReplies = [
+        "Hi {name}, check your DM — just sent the link!",
+        "Sent to your DMs, {name}! Check Message Requests if you don't see it.",
+        "Link dropped in your DM, {name}! Please check your inbox.",
+      ];
+      const savedCommentReplies = Array.isArray(rule?.commentReplies) && rule.commentReplies.length ? rule.commentReplies : defCommentReplies;
+
+      const creplyWrap = document.createElement("div");
+      creplyWrap.className = "dm-varbox";
+      const creplyTop = document.createElement("div");
+      creplyTop.className = "dm-varlabel";
+      const creplyCheckLabel = document.createElement("label");
+      creplyCheckLabel.className = "toggle-row";
+      creplyCheckLabel.style.fontSize = "12px";
+      const creplyCheck = document.createElement("input");
+      creplyCheck.type = "checkbox";
+      creplyCheck.className = "dm-creply-enabled";
+      creplyCheck.checked = rule ? rule.commentReplyEnabled !== false : true;
+      const creplySpan = document.createElement("span");
+      creplySpan.textContent = "Also reply under comment after DM sends";
+      creplyCheckLabel.append(creplyCheck, creplySpan);
+      const creplyHint = document.createElement("span");
+      creplyHint.textContent = "1 per line (rotated)";
+      creplyTop.append(creplyCheckLabel, creplyHint);
+
+      const creplyInput = document.createElement("textarea");
+      creplyInput.className = "dm-creply-input";
+      creplyInput.placeholder = defCommentReplies.join("\n");
+      creplyInput.value = savedCommentReplies.join("\n");
+      creplyInput.disabled = !creplyCheck.checked;
+      creplyCheck.addEventListener("change", () => {
+        creplyInput.disabled = !creplyCheck.checked;
+      });
+      creplyWrap.append(creplyTop, creplyInput);
+
+      const kwInput = document.createElement("input");
+      kwInput.type = "text";
+      kwInput.className = "dm-kw-input";
+      kwInput.placeholder = "Trigger keywords (optional, comma-separated e.g. link, price, buy — empty = every comment)";
+      kwInput.value = (rule?.keywords ?? []).join(", ");
+
+      const actions = document.createElement("div");
+      actions.className = "dm-row";
+
+      const enLabel = document.createElement("label");
+      enLabel.className = "toggle-row";
+      const enCheck = document.createElement("input");
+      enCheck.type = "checkbox";
+      enCheck.className = "dm-enabled-input";
+      enCheck.checked = rule ? rule.enabled : true;
+      const enSpan = document.createElement("span");
+      enSpan.textContent = "Auto-DM enabled";
+      enLabel.append(enCheck, enSpan);
+
+      const genBtn = document.createElement("button");
+      genBtn.type = "button";
+      genBtn.className = "btn small dm-gen-btn";
+      genBtn.textContent = "✨ AI DMs (2)";
+      genBtn.addEventListener("click", async () => {
+        setDmStatus("", "");
+        genBtn.disabled = true;
+        genBtn.textContent = "Writing…";
+        try {
+          const res = await api("/api/autodm/generate", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              mediaId: reel.mediaId,
+              asin: reel.asin,
+              link: linkInput.value.trim(),
+              count: 2,
+              useApify: true,
+            }),
+          });
+          if (Array.isArray(res.variations) && res.variations.length > 0) {
+            v1.ta.value = res.variations[0] ?? "";
+            v2.ta.value = res.variations[1] ?? "";
+            v1.cSpan.textContent = `${v1.ta.value.length} chars`;
+            v2.cSpan.textContent = `${v2.ta.value.length} chars`;
+          }
+          if (Array.isArray(res.commentReplies) && res.commentReplies.length > 0) {
+            creplyInput.value = res.commentReplies.join("\n");
+          }
+          setDmStatus("", `Generated ${res.variations?.length ?? 0} DM + ${res.commentReplies?.length ?? 0} comment-reply variations via ${res.provider} — review & click Save rule.`);
+        } catch (err) {
+          setDmStatus(err.message, "");
+        } finally {
+          genBtn.disabled = false;
+          genBtn.textContent = "✨ AI DMs (2)";
+        }
+      });
+
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "btn primary small dm-save-btn";
+      saveBtn.textContent = "Save rule";
+      saveBtn.addEventListener("click", async () => {
+        setDmStatus("", "");
+        try {
+          const variations = [v1.ta.value.trim(), v2.ta.value.trim()].filter(Boolean);
+          const commentReplies = creplyInput.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+          autoDmData = await api("/api/autodm/rule", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              mediaId: reel.mediaId,
+              asin: reel.asin,
+              link: linkInput.value.trim(),
+              variations,
+              commentReplyEnabled: creplyCheck.checked,
+              commentReplies,
+              keywords: kwInput.value.trim(),
+              enabled: enCheck.checked,
+            }),
+          });
+          renderAutoDm();
+          setDmStatus("", `Saved Auto-DM link (${variations.length} variation${variations.length === 1 ? "" : "s"}) for ${reel.asin || reel.mediaId}`);
+        } catch (err) {
+          setDmStatus(err.message, "");
+        }
+      });
+
+      const testBtn = document.createElement("button");
+      testBtn.type = "button";
+      testBtn.className = "btn small";
+      testBtn.textContent = "Check comments";
+      testBtn.addEventListener("click", async () => {
+        setDmStatus("", "");
+        testBtn.disabled = true;
+        try {
+          const res = await api("/api/autodm/run", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ mediaId: reel.mediaId }),
+          });
+          autoDmData = res;
+          renderAutoDm();
+          const r = res.report;
+          setDmStatus(
+            r.failed > 0 ? `${r.failed} DM send(s) failed — see activity log / Meta token scopes.` : "",
+            `Checked ${r.checkedComments} comment(s): ${r.matched} matched, ${r.sent} DM sent${r.commentReplied ? `, ${r.commentReplied} comment replied` : ""}.`,
+          );
+        } catch (err) {
+          setDmStatus(err.message, "");
+        } finally {
+          testBtn.disabled = false;
+        }
+      });
+
+      actions.append(enLabel, genBtn, saveBtn, testBtn);
+      if (rule) {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn ghost small";
+        delBtn.textContent = "Remove";
+        delBtn.addEventListener("click", async () => {
+          setDmStatus("", "");
+          autoDmData = await api("/api/autodm/rule", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ mediaId: reel.mediaId, delete: true }),
+          });
+          renderAutoDm();
+        });
+        actions.appendChild(delBtn);
+      }
+
+      if (rule?.lastError) {
+        const errSpan = document.createElement("div");
+        errSpan.className = "small";
+        errSpan.style.color = "var(--err)";
+        errSpan.textContent = `Last error: ${rule.lastError}`;
+        fields.append(linkRow, varsGrid, creplyWrap, kwInput, actions, errSpan);
+      } else {
+        fields.append(linkRow, varsGrid, creplyWrap, kwInput, actions);
+      }
+
+      body.append(head, capLine, fields);
+      card.append(thumb, body);
+      list.appendChild(card);
+    }
+  }
+
+  const logs = [...(stateObj.logs ?? [])].reverse();
+  $("dmLogCount").textContent = String(logs.length);
+  const logsBox = $("dmLogs");
+  logsBox.textContent = "";
+  if (logs.length === 0) {
+    const none = document.createElement("div");
+    none.className = "muted small";
+    none.textContent = "No comment replies sent or matched yet.";
+    logsBox.appendChild(none);
+  } else {
+    for (const entry of logs.slice(0, 30)) {
+      const row = document.createElement("div");
+      row.className = "dm-log";
+      const st = document.createElement("span");
+      st.className = `chip ${entry.ok ? "ok" : "warn"}`;
+      st.textContent = entry.ok ? (entry.dryRun ? "Dry-run" : "Sent") : "Failed";
+      const txt = document.createElement("span");
+      const crNote = entry.commentReplyOk
+        ? ` · Comment reply: "${entry.commentReplyText}"`
+        : entry.commentReplyError
+          ? ` · Comment reply failed: ${entry.commentReplyError}`
+          : "";
+      txt.textContent = `@${entry.username}: "${entry.commentText}" → ${entry.ok ? entry.replyText : entry.error}${crNote}`;
+      const when = document.createElement("span");
+      when.className = "muted small";
+      when.style.marginLeft = "auto";
+      when.textContent = fmtTime(entry.at);
+      row.append(st, txt, when);
+      logsBox.appendChild(row);
+    }
+  }
+}
+
+$("dmRefreshBtn")?.addEventListener("click", () => loadAutoDm(true));
+
+$("dmPollToggle")?.addEventListener("change", async () => {
+  setDmStatus("", "");
+  try {
+    autoDmData = await api("/api/autodm/toggle", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pollingEnabled: $("dmPollToggle").checked }),
+    });
+    renderAutoDm();
+  } catch (err) {
+    setDmStatus(err.message, "");
+  }
+});
+
+$("dmRunBtn")?.addEventListener("click", async () => {
+  setDmStatus("", "");
+  $("dmRunBtn").disabled = true;
+  try {
+    const res = await api("/api/autodm/run", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    autoDmData = res;
+    renderAutoDm();
+    const r = res.report;
+    setDmStatus(
+      r.failed > 0 ? `${r.failed} DM(s) failed — check Meta token permissions / activity log.` : "",
+      `Checked ${r.checkedRules} Reel(s), ${r.checkedComments} comment(s): ${r.matched} matched, ${r.sent} sent.`,
+    );
+  } catch (err) {
+    setDmStatus(err.message, "");
+  } finally {
+    $("dmRunBtn").disabled = false;
+  }
+});
+
+// ------------------------------------------------------------------ boot
+
+const events = new EventSource("/api/events");
+events.addEventListener("log", (event) => appendLog(JSON.parse(event.data)));
+events.addEventListener("chat", (event) => {
+  chatState = JSON.parse(event.data);
+  if (view === "chat") renderChat();
+});
+events.addEventListener("autodm", (event) => {
+  autoDmData = JSON.parse(event.data);
+  if (view === "autodm") renderAutoDm();
+});
+events.addEventListener("state", (event) => {
+  state = JSON.parse(event.data);
+  renderState();
+  if (firstState) {
+    firstState = false;
+    if (state.progress?.phase !== "running") show("start");
+  }
+});
+events.addEventListener("progress", (event) => {
+  if (!state) return;
+  state.progress = JSON.parse(event.data);
+  renderState();
+});
+events.addEventListener("results", () => loadResults(true));
+events.addEventListener("publish", (event) => {
+  const data = JSON.parse(event.data);
+  if (data?.text) $("pubNote").textContent = data.text;
+});
+events.addEventListener("scrapes", loadScrapes);
+events.addEventListener("scrape", (event) => {
+  const data = JSON.parse(event.data);
+  if (!data?.text) return;
+  if (view === "scrape") $("scrapeStageText").textContent = data.text;
+  if (view === "posts") {
+    $("asinScrapeNote").hidden = false;
+    $("asinScrapeNote").textContent = data.text;
+  }
+});
+
+show("start");
+renderFields();
+loadIg();
+loadPool();
+loadScrapes();
+loadResults();
+loadChat();

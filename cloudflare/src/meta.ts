@@ -1,0 +1,194 @@
+/**
+ * Web-standard Meta Graph API client for the 24/7 Cloudflare Worker Auto-DM engine.
+ * Supports both Facebook-linked (`EAA...`) and Instagram-login (`IG...`) tokens.
+ */
+
+export type IgComment = {
+  id: string;
+  text: string;
+  username: string;
+  fromId?: string | null;
+  name?: string | null;
+  timestamp: string | null;
+};
+
+type Json = Record<string, any>;
+
+function hostFor(token: string): string {
+  return token.startsWith("IG") ? "https://graph.instagram.com" : "https://graph.facebook.com";
+}
+
+function parseGraphResponse(endpoint: string, res: Response, text: string): Json {
+  let json: Json;
+  try {
+    json = JSON.parse(text) as Json;
+  } catch {
+    throw new Error(`Instagram ${endpoint}: ${text.slice(0, 200)}`);
+  }
+  const error = json.error as Json | undefined;
+  if (!res.ok || error) {
+    const message = error?.error_user_msg || error?.message || text.slice(0, 200);
+    const code = error?.code ? ` (${error.code}${error.error_subcode ? `/${error.error_subcode}` : ""})` : "";
+    throw new Error(`Instagram: ${message}${code}`);
+  }
+  return json;
+}
+
+async function graph(
+  token: string,
+  version: string,
+  endpoint: string,
+  params: Record<string, string | undefined> = {},
+  method: "GET" | "POST" = "GET",
+): Promise<Json> {
+  const url = new URL(`${hostFor(token)}/${version}/${endpoint.replace(/^\/+/, "")}`);
+  const form = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") form.set(key, value);
+  }
+
+  let res: Response;
+  if (method === "GET") {
+    for (const [key, value] of form) url.searchParams.set(key, value);
+    url.searchParams.set("access_token", token);
+    res = await fetch(url.toString(), { signal: AbortSignal.timeout(15_000) });
+  } else {
+    form.set("access_token", token);
+    res = await fetch(url.toString(), {
+      method: "POST",
+      body: form,
+      signal: AbortSignal.timeout(15_000),
+    });
+  }
+  return parseGraphResponse(endpoint, res, await res.text());
+}
+
+async function graphJson(
+  token: string,
+  version: string,
+  endpoint: string,
+  body: Record<string, unknown>,
+  baseHost?: string,
+): Promise<Json> {
+  const url = new URL(`${baseHost ?? hostFor(token)}/${version}/${endpoint.replace(/^\/+/, "")}`);
+  url.searchParams.set("access_token", token);
+  const res = await fetch(url.toString(), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000),
+  });
+  return parseGraphResponse(endpoint, res, await res.text());
+}
+
+export async function resolvePageMessagingAuth(
+  token: string,
+  igUserId: string | undefined,
+  version: string,
+): Promise<{ pageId: string; pageToken: string }> {
+  const pages = await graph(token, version, "me/accounts", {
+    fields: "id,name,access_token,instagram_business_account{id}",
+  });
+  const list = Array.isArray(pages.data) ? (pages.data as Json[]) : [];
+  const matched =
+    (igUserId ? list.find((p) => String(p.instagram_business_account?.id ?? "") === igUserId) : undefined) ??
+    list.find((p) => Boolean(p.instagram_business_account?.id)) ??
+    list[0];
+  const pageId = String(matched?.id ?? "");
+  const pageToken = String(matched?.access_token ?? "");
+  if (!pageId || !pageToken) {
+    throw new Error("Could not resolve a Facebook Page Access Token — check token pages_show_list permissions.");
+  }
+  return { pageId, pageToken };
+}
+
+export async function fetchReelComments(
+  token: string,
+  mediaId: string,
+  version: string,
+  limit = 40,
+): Promise<IgComment[]> {
+  const res = await graph(token, version, `${mediaId}/comments`, {
+    fields: "id,text,username,from,timestamp",
+    limit: String(limit),
+  });
+  const items = Array.isArray(res.data) ? (res.data as Json[]) : [];
+  return items
+    .map((c) => ({
+      id: String(c.id ?? ""),
+      text: typeof c.text === "string" ? c.text : "",
+      username: typeof c.username === "string" ? c.username : (typeof c.from?.username === "string" ? c.from.username : ""),
+      fromId: typeof c.from?.id === "string" ? c.from.id : null,
+      name: typeof c.from?.name === "string" ? c.from.name : null,
+      timestamp: typeof c.timestamp === "string" ? c.timestamp : null,
+    }))
+    .filter((c) => Boolean(c.id));
+}
+
+export async function fetchCommenterName(
+  token: string,
+  fromId: string,
+  pageAuth: { pageId: string; pageToken: string } | null,
+  version: string,
+): Promise<string | null> {
+  const id = fromId.trim();
+  if (!id) return null;
+  try {
+    const authToken = token.startsWith("IG") ? token : pageAuth?.pageToken;
+    if (!authToken) return null;
+    const base = token.startsWith("IG") ? "https://graph.instagram.com" : "https://graph.facebook.com";
+    const url = new URL(`${base}/${version}/${encodeURIComponent(id)}`);
+    url.searchParams.set("fields", "name,username");
+    url.searchParams.set("access_token", authToken);
+    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(5_000) });
+    if (!res.ok) return null;
+    const json = (await res.json().catch(() => ({}))) as Json;
+    const full = typeof json.name === "string" ? json.name.trim() : "";
+    return full || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function sendCommentPrivateReply(
+  token: string,
+  input: {
+    commentId: string;
+    text: string;
+    igUserId?: string;
+    pageAuth?: { pageId: string; pageToken: string } | null;
+    version: string;
+  },
+): Promise<{ recipientId: string | null; messageId: string | null }> {
+  const text = input.text.trim().slice(0, 1000);
+  if (!text) throw new Error("DM reply text cannot be empty");
+  const payload = {
+    recipient: { comment_id: input.commentId },
+    message: { text },
+  };
+
+  let res: Json;
+  if (token.startsWith("IG")) {
+    res = await graphJson(token, input.version, "me/messages", payload, "https://graph.instagram.com");
+  } else {
+    const auth = input.pageAuth ?? (await resolvePageMessagingAuth(token, input.igUserId, input.version));
+    res = await graphJson(auth.pageToken, input.version, `${auth.pageId}/messages`, payload, "https://graph.facebook.com");
+  }
+
+  return {
+    recipientId: typeof res.recipient_id === "string" ? res.recipient_id : null,
+    messageId: typeof res.message_id === "string" ? res.message_id : null,
+  };
+}
+
+export async function replyToComment(
+  token: string,
+  input: { commentId: string; text: string; version: string },
+): Promise<{ id: string | null }> {
+  const cleanId = input.commentId.trim();
+  const message = input.text.trim().slice(0, 300);
+  if (!cleanId) throw new Error("Missing commentId for public comment reply");
+  if (!message) throw new Error("Comment reply text cannot be empty");
+  const res = await graph(token, input.version, `${encodeURIComponent(cleanId)}/replies`, { message }, "POST");
+  return { id: typeof res.id === "string" ? res.id : null };
+}
