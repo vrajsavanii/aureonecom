@@ -1,7 +1,7 @@
-import { bindings, defineConfig, triggers } from "cf/config";
+import { bindings, defineConfig, defineWorker, exports, triggers } from "cf/config";
 import type { InferEnv, UnwrapConfig } from "cf/config";
 
-const workerConfig = {
+const workerConfig = defineWorker({
   name: "aureon-autodm",
   compatibilityDate: "2026-11-29",
   compatibilityFlags: ["nodejs_compat"],
@@ -12,8 +12,12 @@ const workerConfig = {
     traces: { enabled: true, headSamplingRate: 0.05 },
   },
   triggers: [triggers.scheduled({ schedule: "* * * * *" })],
+  exports: {
+    AutoDmPoller: exports.durableObject({ storage: "sqlite" }),
+  },
   env: {
     AUTODM_KV: bindings.kv(),
+    AUTODM_POLLER: bindings.durableObject({ worker: "aureon-autodm", exportName: "AutoDmPoller" }),
     BRAND_HANDLE: bindings.text("aurnecom"),
     META_GRAPH_VERSION: bindings.text("v23.0"),
     META_IG_USER_ID: bindings.text("17841422567308341"),
@@ -22,7 +26,7 @@ const workerConfig = {
     META_VERIFY_TOKEN: bindings.secret(),
     ADMIN_API_KEY: bindings.secret(),
   },
-};
+});
 
 export type Env = InferEnv<UnwrapConfig<typeof workerConfig>>;
 

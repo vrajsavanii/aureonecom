@@ -350,8 +350,12 @@ describe("src/captions.ts", () => {
       },
     });
     expect(r5.usedScrape).toBe(true);
-    expect(r5.cta).toContain("B0HS9XKTQT");
+    expect(r5.cta).toContain("link");
+    expect(r5.cta).not.toContain("B0HS9XKTQT");
+    expect(r5.text).not.toMatch(/\bsearch\s+B0/i);
     expect(r5.product).toBe("AUREON Stainless Drain Strainer");
+    expect(capturedPrompt).toContain('DM "link" or comment "link"');
+    expect(capturedPrompt).not.toContain("ASIN: B0HS9XKTQT");
     expect(capturedPrompt).toContain("Verified Amazon product facts (Apify):");
     expect(capturedPrompt).toContain("Brand: AUREON");
     expect(capturedPrompt).toContain("Key Features:");

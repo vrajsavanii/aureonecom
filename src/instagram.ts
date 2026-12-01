@@ -511,7 +511,14 @@ export async function fetchCommenterName(token: string, fromId: string, igUserId
   }
 }
 
+const pageAuthCache = new Map<string, { pageId: string; pageToken: string; cachedAt: number }>();
+
 async function resolvePageMessagingAuth(token: string, igUserId?: string): Promise<{ pageId: string; pageToken: string }> {
+  const cacheKey = `${token}:${igUserId ?? ""}`;
+  const mem = pageAuthCache.get(cacheKey);
+  if (mem && Date.now() - mem.cachedAt < 6 * 3600_000) {
+    return { pageId: mem.pageId, pageToken: mem.pageToken };
+  }
   const pages = await graph(token, "me/accounts", {
     fields: "id,name,access_token,instagram_business_account{id}",
   });
@@ -525,6 +532,7 @@ async function resolvePageMessagingAuth(token: string, igUserId?: string): Promi
   if (!pageId || !pageToken) {
     throw new Error("Could not resolve a Facebook Page Access Token — reconnect with pages_show_list and pages_messaging.");
   }
+  pageAuthCache.set(cacheKey, { pageId, pageToken, cachedAt: Date.now() });
   return { pageId, pageToken };
 }
 
@@ -544,8 +552,20 @@ export async function sendCommentPrivateReply(
   if (token.startsWith("IG")) {
     res = await graphJson(token, "me/messages", payload, "https://graph.instagram.com");
   } else {
-    const { pageId, pageToken } = await resolvePageMessagingAuth(token, input.igUserId);
-    res = await graphJson(pageToken, `${pageId}/messages`, payload, "https://graph.facebook.com");
+    const cacheKey = `${token}:${input.igUserId ?? ""}`;
+    let auth = await resolvePageMessagingAuth(token, input.igUserId);
+    try {
+      res = await graphJson(auth.pageToken, `${auth.pageId}/messages`, payload, "https://graph.facebook.com");
+    } catch (err) {
+      const msg = (err as Error).message;
+      if (/\b(190|463|467)\b|OAuth|invalid.*token|expired/i.test(msg)) {
+        pageAuthCache.delete(cacheKey);
+        auth = await resolvePageMessagingAuth(token, input.igUserId);
+        res = await graphJson(auth.pageToken, `${auth.pageId}/messages`, payload, "https://graph.facebook.com");
+      } else {
+        throw err;
+      }
+    }
   }
 
   return {

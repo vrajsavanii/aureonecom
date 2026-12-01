@@ -132,20 +132,30 @@ function buildPrompt(
     ? "- Highlight real benefits and specs strictly from the Product title and Verified Amazon product facts above. Never invent unverified claims, ratings, or guarantees."
     : "- Only mention what the product name itself says. Never invent specs, prices, discounts, ratings or reviews.";
 
-  return `Write one Instagram caption for a product sold on Amazon ${input.marketplace} (${input.domain}).
+  return `Write one Instagram caption for a product featured by @${input.brand} (${input.marketplace}).
 
-Product: ${input.product || `Amazon product ${input.asin}`}
-ASIN: ${input.asin}
+Product: ${input.product || `Featured product`}
 Brand handle: @${input.brand}
 ${formatLine}${factSection}
 Rules:
 ${styleRule}
 ${groundingRule}
-- End with one clear, compelling call to action in "cta" directing shoppers to find ASIN ${input.asin} on ${input.domain} (e.g. search "${input.asin}" on ${input.domain} or tap the link in bio).
-- 6 to 10 lowercase hashtags, relevant and not spammy.
+- Never mention any Amazon ASIN code (like B0...) and never tell shoppers to search Amazon or tap link in bio.
+- End with one clear, friendly call to action in "cta" telling shoppers to DM or comment "link" to get the product link (e.g. 'DM "link" or comment "link" to get the link of the product!').
+- 6 to 10 lowercase hashtags, relevant to the product and not spammy (never include ASIN hashtags).
 
 Reply with JSON only, no prose:
 {"caption":"...","cta":"...","hashtags":["...","..."]}`;
+}
+
+const DEFAULT_DM_CTA = 'DM "link" or comment "link" to get the direct link of the product!';
+
+function sanitizeCaptionCta(rawCta: string): string {
+  const clean = rawCta.replace(/\bB0[A-Z0-9]{8}\b/gi, "").replace(/\s{2,}/g, " ").trim();
+  if (!clean || /\bsearch\b.*\bamazon/i.test(clean) || !/\b(dm|link|comment)\b/i.test(clean)) {
+    return DEFAULT_DM_CTA;
+  }
+  return clean;
 }
 
 function extractJsonObject(raw: string): Record<string, unknown> | null {
@@ -172,9 +182,9 @@ function parseParts(raw: string): Parts | null {
 
 function assemble(parts: Parts): string {
   const tags = [...new Set(parts.hashtags.map((tag) => `#${tag.replace(/^#+/, "").replace(/[^A-Za-z0-9_]/g, "")}`))]
-    .filter((tag) => tag.length > 1)
+    .filter((tag) => tag.length > 1 && !/^#b0[a-z0-9]{8}$/i.test(tag))
     .slice(0, 12);
-  return [parts.caption.trim(), parts.cta.trim(), tags.join(" ")]
+  return [parts.caption.trim(), sanitizeCaptionCta(parts.cta), tags.join(" ")]
     .filter(Boolean)
     .join("\n\n")
     .slice(0, 2200);
@@ -275,15 +285,15 @@ async function askAiJson<T>(
   return null;
 }
 
-function templateCaption(product: string, asin: string, brand: string, mode: "carousel" | "reel", domain: string): Parts {
-  const name = product || `Amazon listing ${asin}`;
+function templateCaption(product: string, asin: string, brand: string, mode: "carousel" | "reel", _domain: string): Parts {
+  const name = product || `this ${brand ? `@${brand} ` : ""}pick`;
   const cleanBrand = brand.replace(/^@/, "").replace(/[^A-Za-z0-9_]/g, "").toLowerCase();
   return {
     caption:
       mode === "reel"
         ? `${name}\n\nWatch it in action — clean, practical, and built for everyday use.`
         : `${name}\n\nAvailable now — swipe through to see every detail up close.`,
-    cta: `Search ${asin} on ${domain}, or tap the link in bio.`,
+    cta: DEFAULT_DM_CTA,
     hashtags: [cleanBrand || "amazonfinds", "amazonfinds", "amazonindia", "homeimprovement", "amazonmusthaves", "shopnow"],
   };
 }
@@ -327,7 +337,8 @@ export async function writeCaption(input: Input): Promise<CaptionResult> {
     0.9,
   );
   if (ai) {
-    return { text: assemble(ai.result), cta: ai.result.cta, provider: ai.provider, product: product || null, usedScrape };
+    const cleanCta = sanitizeCaptionCta(ai.result.cta);
+    return { text: assemble(ai.result), cta: cleanCta, provider: ai.provider, product: product || null, usedScrape };
   }
 
   const tpl = templateCaption(product, input.asin, brand, mode, domain);

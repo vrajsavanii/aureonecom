@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import worker from "../src/index";
+import worker, { AutoDmPoller } from "../src/index";
+import { computeAdaptivePollIntervalMs } from "../src/engine";
 import type { Env } from "../cloudflare.config";
 
 class MemoryKv {
@@ -206,8 +207,8 @@ describe("Cloudflare 24/7 Auto-DM Worker", () => {
     await idleCtx.flush();
     expect(kv.puts).toBe(putsBeforeIdle);
 
-    // 2. Cron tick with new comment from Alice (resolved full name -> Alice) sends DM variation 1 + comment reply 1
-    commentSet = [{ id: "cm_1", text: "Need link", username: "alice", from: { id: "igsid_alice" }, timestamp: nowIso }];
+    // 2. Cron tick with new comment from Alice (uses from.name -> Alice without extra profile lookup) sends DM variation 1 + comment reply 1
+    commentSet = [{ id: "cm_1", text: "Need link", username: "alice", from: { id: "igsid_alice", name: "Alice Patel" }, timestamp: nowIso }];
     const cronCtx = makeCtx() as ExecutionContext & { flush: () => Promise<void> };
     await worker.scheduled({} as ScheduledController, env, cronCtx);
     await cronCtx.flush();
@@ -519,5 +520,111 @@ describe("Cloudflare 24/7 Auto-DM Worker", () => {
     expect(cleared.logs).toEqual([]);
     expect(cleared.state.rules.reel_generic_new.sentCount).toBe(0);
     expect(cleared.state.rules.reel_generic_new.enabled).toBe(true);
+  });
+
+  test("caches pageAuth in KV (self-healing on #190), skips failing profile lookups, adapts interval safely, and runs DO fast alarm", async () => {
+    expect(computeAdaptivePollIntervalMs({ usagePct: 5, regainMinutes: 0 })).toBe(3_000);
+    expect(computeAdaptivePollIntervalMs({ usagePct: 30, regainMinutes: 0 })).toBe(6_000);
+    expect(computeAdaptivePollIntervalMs({ usagePct: 50, regainMinutes: 0 })).toBe(12_000);
+    expect(computeAdaptivePollIntervalMs({ usagePct: 75, regainMinutes: 0 })).toBe(22_000);
+    expect(computeAdaptivePollIntervalMs({ usagePct: 92, regainMinutes: 0 })).toBe(45_000);
+    expect(computeAdaptivePollIntervalMs({ usagePct: 100, regainMinutes: 4 })).toBe(240_000);
+    expect(computeAdaptivePollIntervalMs(undefined, "Instagram: Application request limit reached (4)")).toBe(60_000);
+
+    const kv = new MemoryKv();
+    await kv.put("autodm:page_auth", JSON.stringify({ pageId: "pg_stale", pageToken: "OLD_TOK", cachedAt: Date.now() }));
+    let accountsCalls = 0;
+    let profileCalls = 0;
+    const dmPayloads: Array<{ pageId: string; commentId: string }> = [];
+    const nowIso = new Date().toISOString();
+
+    let nextAlarmAt: number | null = null;
+    const mockState = {
+      storage: {
+        getAlarm: async () => nextAlarmAt,
+        setAlarm: async (ts: number) => {
+          nextAlarmAt = ts;
+        },
+        deleteAlarm: async () => {
+          nextAlarmAt = null;
+        },
+      },
+    } as unknown as DurableObjectState;
+
+    const env = makeEnv(kv, { META_IG_USER_ID: "17841422999999999" });
+    await worker.fetch(
+      new Request("https://example.workers.dev/api/sync", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({
+          pollingEnabled: true,
+          rules: { reel_fast: { mediaId: "reel_fast", asin: "B0HSJPVDPQ", enabled: true } },
+        }),
+      }),
+      env,
+      makeCtx(),
+    );
+
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      if (url.includes("me/accounts")) {
+        accountsCalls += 1;
+        return new Response(
+          JSON.stringify({ data: [{ id: "pg_fresh", access_token: "NEW_TOK", instagram_business_account: { id: "17841422999999999" } }] }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/igsid_")) {
+        profileCalls += 1;
+        return new Response(JSON.stringify({ error: { code: 230, message: "consent required" } }), { status: 403 });
+      }
+      if (url.includes("/17841422999999999/media")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "reel_fast",
+                media_product_type: "REELS",
+                comments: { data: [{ id: "cm_fast_1", text: "link", username: "fastbuyer", from: { id: "igsid_fast" }, timestamp: nowIso }] },
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "x-business-use-case-usage": JSON.stringify({ "1": [{ type: "instagram", call_count: 8 }] }) },
+          },
+        );
+      }
+      if (url.includes("/pg_stale/messages")) {
+        return new Response(JSON.stringify({ error: { code: 190, message: "Invalid OAuth access token" } }), { status: 400 });
+      }
+      if (url.includes("/pg_fresh/messages")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}"));
+        dmPayloads.push({ pageId: "pg_fresh", commentId: parsed.recipient.comment_id });
+        return new Response(JSON.stringify({ recipient_id: "r1", message_id: "m_fast" }), { status: 200 });
+      }
+      if (url.includes("/replies")) {
+        return new Response(JSON.stringify({ id: "cr_fast" }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+
+    const poller = new AutoDmPoller(mockState, env);
+    await poller.fetch(new Request("https://poller/ensure", { method: "POST" }));
+    expect(nextAlarmAt).not.toBeNull();
+
+    // First alarm catches stale pg_stale -> refreshes me/accounts once -> succeeds via pg_fresh without touching profile lookup
+    await poller.alarm();
+    expect(accountsCalls).toBe(1);
+    expect(profileCalls).toBe(0);
+    expect(dmPayloads).toEqual([{ pageId: "pg_fresh", commentId: "cm_fast_1" }]);
+
+    // Second idle alarm writes 0 KV entries and keeps polling at 3s cadence
+    const putsAfterReply = kv.puts;
+    await poller.alarm();
+    expect(kv.puts).toBe(putsAfterReply);
+    const st = (await (await poller.fetch(new Request("https://poller/status"))).json()) as { intervalMs: number; armed: boolean };
+    expect(st.armed).toBe(true);
+    expect(st.intervalMs).toBe(3_000);
   });
 });

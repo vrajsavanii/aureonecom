@@ -50,7 +50,6 @@ import { amazonDomain, deleteScrape, extractAsin, hasApifyToken, listScrapes, lo
 import {
   checkDmCapabilities,
   exchangeLongLivedToken,
-  fetchCommenterName,
   fetchPublishedReels,
   fetchReelComments,
   mapWithConcurrency,
@@ -2952,7 +2951,7 @@ async function fetchCloudAutoDmStatus() {
         signal: AbortSignal.timeout(3_500),
       });
       if (res.ok) {
-        const json = (await res.json()) as { state?: any; logs?: any[] };
+        const json = (await res.json()) as { state?: any; logs?: any[]; fastPoller?: any };
         const st = json.state ?? {};
         const rules = Object.values((st.rules ?? {}) as Record<string, any>);
         return {
@@ -2966,6 +2965,7 @@ async function fetchCloudAutoDmStatus() {
           logs: Array.isArray(json.logs) ? json.logs : [],
           lastPollAt: st.lastPollAt ?? null,
           lastError: st.lastError ?? null,
+          fastPoller: json.fastPoller ?? null,
         };
       }
     }
@@ -3046,7 +3046,6 @@ async function runAutoDmCycle(options: { dryRun?: boolean; onlyMediaId?: string 
         ownUsername: ig.username,
         brand: ig.username || brandName(),
         fetchComments: (mediaId) => fetchReelComments(token, mediaId),
-        resolveUserName: (c) => (c.fromId ? fetchCommenterName(token, c.fromId, ig.igUserId ?? undefined) : Promise.resolve(null)),
         sendReply: (commentId, text) =>
           sendCommentPrivateReply(token, { commentId, text, igUserId: ig.igUserId ?? undefined }),
         sendCommentReply: (commentId, text) => replyToComment(token, { commentId, text }),

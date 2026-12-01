@@ -6,14 +6,14 @@
  * Meta `comments` webhook pushes.
  */
 import {
-  fetchCommenterName,
   fetchMediaDetails,
-  fetchRecentMediaWithComments,
+  fetchRecentMediaWithCommentsAndUsage,
   fetchReelComments,
   replyToComment,
   resolvePageMessagingAuth,
   sendCommentPrivateReply,
   type IgComment,
+  type MetaUsageInfo,
   type PublishedMediaItem,
 } from "./meta";
 
@@ -81,17 +81,37 @@ export type WorkerRunReport = {
   commentReplied: number;
   failed: number;
   dryRun: boolean;
+  usage?: MetaUsageInfo;
   entries: AutoDmLogEntry[];
 };
 
 const STATE_KEY = "autodm:state";
 const LOGS_KEY = "autodm:logs";
+const PAGE_AUTH_KEY = "autodm:page_auth";
 const REPLIED_PREFIX = "replied:";
 const SEVEN_DAYS_MS = 7 * 86_400_000;
 const EIGHT_DAYS_SEC = 8 * 86_400;
-const MAX_RECENT_IDS = 300;
+const PAGE_AUTH_TTL_SEC = 6 * 3600;
+const MAX_RECENT_IDS = 500;
 const MAX_LOGS = 60;
 const RULES_PER_CRON_TICK = 2;
+
+const memPageAuthCache = new Map<string, { pageId: string; pageToken: string; cachedAt: number }>();
+
+export function computeAdaptivePollIntervalMs(usage?: MetaUsageInfo | null, errorMsg?: string | null): number {
+  if (errorMsg && /rate limit|too many calls|\(4\)|\(32\)|\(80002\)/i.test(errorMsg)) {
+    return Math.max((usage?.regainMinutes ?? 0) * 60_000, 60_000);
+  }
+  if (usage && usage.regainMinutes > 0) {
+    return Math.max(usage.regainMinutes * 60_000, 60_000);
+  }
+  const pct = usage?.usagePct ?? 0;
+  if (pct >= 88) return 45_000;
+  if (pct >= 70) return 22_000;
+  if (pct >= 45) return 12_000;
+  if (pct >= 25) return 6_000;
+  return 3_000;
+}
 
 const DEFAULT_VARIATIONS = [
   "Hi {name}, thanks for commenting! Grab yours directly here: {link}\n\nRegards,\n@{brand}",
@@ -369,7 +389,11 @@ async function isCommentAlreadyReplied(
 ): Promise<boolean> {
   if (state.recentRepliedIds.includes(commentId)) return true;
   const hit = await kv.get(`${REPLIED_PREFIX}${commentId}`);
-  return hit !== null;
+  if (hit !== null) {
+    recordRecentId(state, commentId);
+    return true;
+  }
+  return false;
 }
 
 function recordRecentId(state: WorkerAutoDmState, commentId: string) {
@@ -381,13 +405,19 @@ function recordRecentId(state: WorkerAutoDmState, commentId: string) {
   }
 }
 
+type PageAuth = { pageId: string; pageToken: string };
+type PageAuthManager = {
+  get: () => Promise<PageAuth | null>;
+  refresh: () => Promise<PageAuth | null>;
+};
+
 async function processSingleComment(params: {
   kv: KVNamespace;
   token: string;
   version: string;
   brand: string;
   igUserId: string;
-  getPageAuth: () => Promise<{ pageId: string; pageToken: string } | null>;
+  pageAuthMgr: PageAuthManager;
   state: WorkerAutoDmState;
   rule: ReelAutoDmRule;
   comment: IgComment;
@@ -395,7 +425,7 @@ async function processSingleComment(params: {
   dryRun: boolean;
   dryOffset?: number;
 }): Promise<{ matched: boolean; sent: boolean; commentReplied: boolean; failed: boolean; stateDirty: boolean; entry: AutoDmLogEntry | null }> {
-  const { kv, token, version, brand, igUserId, getPageAuth, state, rule, comment, source, dryRun, dryOffset = 0 } = params;
+  const { kv, token, version, brand, igUserId, pageAuthMgr, state, rule, comment, source, dryRun, dryOffset = 0 } = params;
   const ownUser = brand.trim().replace(/^@+/, "").toLowerCase();
 
   if (!comment.id) return { matched: false, sent: false, commentReplied: false, failed: false, stateDirty: false, entry: null };
@@ -420,8 +450,8 @@ async function processSingleComment(params: {
     return { matched: false, sent: false, commentReplied: false, failed: false, stateDirty: false, entry: null };
   }
 
-  const pageAuth = await getPageAuth();
-  const resolvedName = comment.name || (comment.fromId ? await fetchCommenterName(token, comment.fromId, pageAuth, version) : null);
+  // Use comment.name when supplied by Meta; avoid redundant GET /<fromId> lookups that waste ~850ms and hit #230 consent errors.
+  const resolvedName = comment.name || null;
   const replyText = renderDmText(
     rule,
     { name: resolvedName, username: comment.username },
@@ -457,25 +487,42 @@ async function processSingleComment(params: {
     return { matched: true, sent: true, commentReplied: Boolean(commentReplyText), failed: false, stateDirty: false, entry };
   }
 
+  let pageAuth = await pageAuthMgr.get();
   try {
-    await sendCommentPrivateReply(token, { commentId: comment.id, text: replyText, igUserId, pageAuth, version });
-    await kv.put(`${REPLIED_PREFIX}${comment.id}`, nowIso, { expirationTtl: EIGHT_DAYS_SEC });
+    try {
+      await sendCommentPrivateReply(token, { commentId: comment.id, text: replyText, igUserId, pageAuth, version });
+    } catch (dmErr) {
+      const dmMsg = dmErr instanceof Error ? dmErr.message : String(dmErr);
+      if (pageAuth && /\b(190|463|467)\b|OAuth|invalid.*token|expired/i.test(dmMsg)) {
+        pageAuth = await pageAuthMgr.refresh();
+        await sendCommentPrivateReply(token, { commentId: comment.id, text: replyText, igUserId, pageAuth, version });
+      } else {
+        throw dmErr;
+      }
+    }
+
     recordRecentId(state, comment.id);
     rule.sentCount += 1;
     rule.lastSentAt = nowIso;
     rule.lastError = null;
 
+    // Run KV dedup write and public comment reply concurrently as soon as Private Reply succeeds.
+    const kvDedupPromise = kv.put(`${REPLIED_PREFIX}${comment.id}`, nowIso, { expirationTtl: EIGHT_DAYS_SEC });
+    const commentReplyPromise = commentReplyText
+      ? replyToComment(token, { commentId: comment.id, text: commentReplyText, version })
+          .then(() => ({ ok: true as const }))
+          .catch((cErr) => ({ ok: false as const, error: cErr instanceof Error ? cErr.message : String(cErr) }))
+      : Promise.resolve(null);
+
+    const [, cRes] = await Promise.all([kvDedupPromise, commentReplyPromise]);
     let didCommentReply = false;
-    if (commentReplyText) {
-      try {
-        await replyToComment(token, { commentId: comment.id, text: commentReplyText, version });
-        entry.commentReplyText = commentReplyText;
-        entry.commentReplyOk = true;
+    if (cRes) {
+      entry.commentReplyText = commentReplyText;
+      entry.commentReplyOk = cRes.ok;
+      if (cRes.ok) {
         didCommentReply = true;
-      } catch (cErr) {
-        entry.commentReplyText = commentReplyText;
-        entry.commentReplyOk = false;
-        entry.commentReplyError = cErr instanceof Error ? cErr.message : String(cErr);
+      } else {
+        entry.commentReplyError = cRes.error;
       }
     }
 
@@ -497,14 +544,47 @@ async function processSingleComment(params: {
   }
 }
 
-function createPageAuthGetter(token: string, igUserId: string, version: string): () => Promise<{ pageId: string; pageToken: string } | null> {
-  let promise: Promise<{ pageId: string; pageToken: string } | null> | null = null;
-  return () => {
-    if (token.startsWith("IG")) return Promise.resolve(null);
-    if (!promise) {
-      promise = resolvePageMessagingAuth(token, igUserId || undefined, version).catch(() => null);
+function createPageAuthManager(kv: KVNamespace, token: string, igUserId: string, version: string): PageAuthManager {
+  const cacheKey = `${igUserId || "default"}:${token.slice(-10)}`;
+  let promise: Promise<PageAuth | null> | null = null;
+  const fetchFresh = async (): Promise<PageAuth | null> => {
+    const auth = await resolvePageMessagingAuth(token, igUserId || undefined, version).catch(() => null);
+    if (auth) {
+      const cached = { ...auth, cachedAt: Date.now() };
+      memPageAuthCache.set(cacheKey, cached);
+      await kv.put(PAGE_AUTH_KEY, JSON.stringify(cached), { expirationTtl: PAGE_AUTH_TTL_SEC }).catch(() => {});
     }
-    return promise;
+    return auth;
+  };
+  return {
+    get: () => {
+      if (token.startsWith("IG")) return Promise.resolve(null);
+      const mem = memPageAuthCache.get(cacheKey);
+      if (mem && Date.now() - mem.cachedAt < PAGE_AUTH_TTL_SEC * 1000) {
+        return Promise.resolve({ pageId: mem.pageId, pageToken: mem.pageToken });
+      }
+      if (!promise) {
+        promise = (async () => {
+          const kvCached = await kv.get<{ pageId?: string; pageToken?: string; cachedAt?: number }>(PAGE_AUTH_KEY, "json").catch(() => null);
+          if (kvCached?.pageId && kvCached?.pageToken) {
+            memPageAuthCache.set(cacheKey, {
+              pageId: kvCached.pageId,
+              pageToken: kvCached.pageToken,
+              cachedAt: typeof kvCached.cachedAt === "number" ? kvCached.cachedAt : Date.now(),
+            });
+            return { pageId: kvCached.pageId, pageToken: kvCached.pageToken };
+          }
+          return fetchFresh();
+        })();
+      }
+      return promise;
+    },
+    refresh: () => {
+      if (token.startsWith("IG")) return Promise.resolve(null);
+      memPageAuthCache.delete(cacheKey);
+      promise = fetchFresh();
+      return promise;
+    },
   };
 }
 
@@ -513,7 +593,7 @@ async function processRuleComments(params: {
   token: string;
   version: string;
   igUserId: string;
-  getPageAuth: () => Promise<{ pageId: string; pageToken: string } | null>;
+  pageAuthMgr: PageAuthManager;
   state: WorkerAutoDmState;
   rule: ReelAutoDmRule;
   comments: IgComment[];
@@ -533,7 +613,7 @@ async function processRuleComments(params: {
       version: params.version,
       brand: params.state.brand,
       igUserId: params.state.igUserId || params.igUserId,
-      getPageAuth: params.getPageAuth,
+      pageAuthMgr: params.pageAuthMgr,
       state: params.state,
       rule: params.rule,
       comment,
@@ -566,10 +646,12 @@ export async function runWorkerPollCycle(params: {
   source: "cron" | "manual";
   dryRun?: boolean;
   allRules?: boolean;
+  fastMode?: boolean;
+  stateOverride?: WorkerAutoDmState;
   tickMinute?: number;
 }): Promise<WorkerRunReport> {
-  const { kv, token, version, defaults, source, dryRun = false, allRules = false } = params;
-  const state = await loadWorkerState(kv, defaults);
+  const { kv, token, version, defaults, source, dryRun = false, allRules = false, fastMode = false } = params;
+  const state = params.stateOverride ?? (await loadWorkerState(kv, defaults));
   const igUserId = state.igUserId || defaults.igUserId;
 
   const report: WorkerRunReport = {
@@ -583,15 +665,28 @@ export async function runWorkerPollCycle(params: {
     entries: [],
   };
 
-  const getPageAuth = createPageAuthGetter(token, igUserId, version);
+  const pageAuthMgr = createPageAuthManager(kv, token, igUserId, version);
   let stateDirty = false;
   let lastError: string | null = null;
   const handledRuleIds = new Set<string>();
 
-  // 1) Fast path: 1 bundled Graph API read checks all recent Reels + comments and auto-discovers new Reels.
-  const recentMedia = igUserId
-    ? await fetchRecentMediaWithComments(token, igUserId, version, 25).catch(() => null)
-    : null;
+  // 1) Fast path: 1 bundled Graph API read checks recent Reels + comments and auto-discovers new Reels.
+  let recentMedia: PublishedMediaItem[] | null = null;
+  if (igUserId) {
+    try {
+      const feed = await fetchRecentMediaWithCommentsAndUsage(
+        token,
+        igUserId,
+        version,
+        fastMode ? 10 : 25,
+        fastMode ? 15 : 30,
+      );
+      recentMedia = feed.items;
+      report.usage = feed.usage;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
 
   if (recentMedia && recentMedia.length > 0) {
     for (const media of recentMedia) {
@@ -612,7 +707,7 @@ export async function runWorkerPollCycle(params: {
         token,
         version,
         igUserId,
-        getPageAuth,
+        pageAuthMgr,
         state,
         rule,
         comments: media.comments,
@@ -625,10 +720,12 @@ export async function runWorkerPollCycle(params: {
     }
   }
 
-  // 2) Fallback / older rules not covered in the bundled recent-25 response.
-  const remainingRules = Object.values(state.rules).filter(
-    (r) => !handledRuleIds.has(r.mediaId) && r.enabled && (Boolean(resolveProductLink(r, state.amazonDomain)) || Boolean(r.message)),
-  );
+  // 2) Fallback / older rules not covered in the bundled recent response (skipped in high-frequency fastMode).
+  const remainingRules = fastMode
+    ? []
+    : Object.values(state.rules).filter(
+        (r) => !handledRuleIds.has(r.mediaId) && r.enabled && (Boolean(resolveProductLink(r, state.amazonDomain)) || Boolean(r.message)),
+      );
   if (remainingRules.length > 0) {
     let targetRules = remainingRules;
     if (!allRules && remainingRules.length > RULES_PER_CRON_TICK) {
@@ -664,7 +761,7 @@ export async function runWorkerPollCycle(params: {
         token,
         version,
         igUserId,
-        getPageAuth,
+        pageAuthMgr,
         state,
         rule,
         comments,
@@ -677,15 +774,21 @@ export async function runWorkerPollCycle(params: {
     }
   }
 
-  // Write to KV ONLY when actual replies/failures/new rules/error-clears occurred (preserves free-tier write limit).
+  // Write to KV ONLY when actual replies/failures/new rules/error-clears occurred (0 idle KV writes).
   if (!dryRun && (stateDirty || report.entries.length > 0)) {
     state.lastPollAt = new Date().toISOString();
     state.lastError = lastError;
-    await kv.put(STATE_KEY, JSON.stringify(state));
+    const writes: Promise<unknown>[] = [kv.put(STATE_KEY, JSON.stringify(state))];
     if (report.entries.length > 0) {
-      const existingLogs = await loadWorkerLogs(kv);
-      await kv.put(LOGS_KEY, JSON.stringify([...existingLogs, ...report.entries].slice(-MAX_LOGS)));
+      writes.push(
+        loadWorkerLogs(kv).then((existingLogs) =>
+          kv.put(LOGS_KEY, JSON.stringify([...existingLogs, ...report.entries].slice(-MAX_LOGS))),
+        ),
+      );
     }
+    await Promise.all(writes);
+  } else if (!dryRun && lastError) {
+    state.lastError = lastError;
   }
 
   return report;
@@ -721,7 +824,7 @@ export async function handleWebhookComment(params: {
   }
 
   const igUserId = state.igUserId || defaults.igUserId;
-  const getPageAuth = createPageAuthGetter(token, igUserId, version);
+  const pageAuthMgr = createPageAuthManager(kv, token, igUserId, version);
 
   const out = await processSingleComment({
     kv,
@@ -729,7 +832,7 @@ export async function handleWebhookComment(params: {
     version,
     brand: state.brand,
     igUserId,
-    getPageAuth,
+    pageAuthMgr,
     state,
     rule,
     comment,
@@ -740,11 +843,15 @@ export async function handleWebhookComment(params: {
   if (createdRule || out.stateDirty || out.entry) {
     state.lastPollAt = new Date().toISOString();
     if (out.entry && !out.entry.ok) state.lastError = out.entry.error ?? null;
-    await kv.put(STATE_KEY, JSON.stringify(state));
+    const writes: Promise<unknown>[] = [kv.put(STATE_KEY, JSON.stringify(state))];
     if (out.entry) {
-      const existingLogs = await loadWorkerLogs(kv);
-      await kv.put(LOGS_KEY, JSON.stringify([...existingLogs, out.entry].slice(-MAX_LOGS)));
+      writes.push(
+        loadWorkerLogs(kv).then((existingLogs) =>
+          kv.put(LOGS_KEY, JSON.stringify([...existingLogs, out.entry].slice(-MAX_LOGS))),
+        ),
+      );
     }
+    await Promise.all(writes);
   }
 
   return out.entry;

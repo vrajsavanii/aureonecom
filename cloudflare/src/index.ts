@@ -9,6 +9,7 @@
 import type { Env } from "../cloudflare.config";
 import {
   clearWorkerHistory,
+  computeAdaptivePollIntervalMs,
   handleWebhookComment,
   loadWorkerLogs,
   loadWorkerState,
@@ -16,7 +17,129 @@ import {
   syncStateFromLocal,
   type AsinHint,
   type ReelAutoDmRule,
+  type WorkerAutoDmState,
 } from "./engine";
+
+function getPollerStub(env: Env): DurableObjectStub | null {
+  const ns = (env as Partial<Env>).AUTODM_POLLER;
+  if (!ns) return null;
+  return ns.get(ns.idFromName("global"));
+}
+
+export class AutoDmPoller {
+  private memState: WorkerAutoDmState | null = null;
+  private nextIntervalMs = 3_000;
+  private lastUsagePct = 0;
+  private lastFastPollAt: string | null = null;
+
+  constructor(
+    private readonly ctx: DurableObjectState,
+    private readonly env: Env,
+  ) {}
+
+  private defaults() {
+    return {
+      brand: (this.env.BRAND_HANDLE || "aurnecom").replace(/^@+/, ""),
+      igUserId: this.env.META_IG_USER_ID || "",
+    };
+  }
+
+  private async getState(forceReload = false): Promise<WorkerAutoDmState> {
+    if (!this.memState || forceReload) {
+      this.memState = await loadWorkerState(this.env.AUTODM_KV, this.defaults());
+    }
+    return this.memState;
+  }
+
+  async alarm(): Promise<void> {
+    const token = (this.env.META_ACCESS_TOKEN ?? "").trim();
+    const version = this.env.META_GRAPH_VERSION || "v23.0";
+    const state = await this.getState(false);
+    if (!state.pollingEnabled || !token) return;
+
+    try {
+      const report = await runWorkerPollCycle({
+        kv: this.env.AUTODM_KV,
+        token,
+        version,
+        defaults: this.defaults(),
+        source: "cron",
+        dryRun: false,
+        fastMode: true,
+        stateOverride: state,
+      });
+      this.lastFastPollAt = new Date().toISOString();
+      this.lastUsagePct = report.usage?.usagePct ?? this.lastUsagePct;
+      this.nextIntervalMs = computeAdaptivePollIntervalMs(report.usage, state.lastError);
+      if (report.sent > 0 || report.failed > 0) {
+        console.log(
+          JSON.stringify({
+            event: "fast_poll",
+            checkedRules: report.checkedRules,
+            checkedComments: report.checkedComments,
+            sent: report.sent,
+            commentReplied: report.commentReplied,
+            failed: report.failed,
+            usagePct: this.lastUsagePct,
+            nextIntervalMs: this.nextIntervalMs,
+          }),
+        );
+      }
+    } catch (err) {
+      this.nextIntervalMs = computeAdaptivePollIntervalMs(undefined, err instanceof Error ? err.message : String(err));
+      console.error(JSON.stringify({ event: "fast_poll_error", error: err instanceof Error ? err.message : String(err) }));
+    } finally {
+      const latest = await this.getState(false).catch(() => null);
+      if (latest?.pollingEnabled && token) {
+        await this.ctx.storage.setAlarm(Date.now() + this.nextIntervalMs);
+      }
+    }
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const token = (this.env.META_ACCESS_TOKEN ?? "").trim();
+
+    if (request.method === "POST" && (url.pathname === "/sync" || url.pathname === "/ensure")) {
+      const state = await this.getState(url.pathname === "/sync");
+      if (!state.pollingEnabled || !token) {
+        await this.ctx.storage.deleteAlarm();
+      } else {
+        const existingAlarm = await this.ctx.storage.getAlarm();
+        if (url.pathname === "/sync" || existingAlarm === null || existingAlarm < Date.now() - 30_000) {
+          await this.ctx.storage.setAlarm(Date.now() + 250);
+        }
+      }
+      return Response.json({
+        ok: true,
+        pollingEnabled: state.pollingEnabled,
+        nextIntervalMs: this.nextIntervalMs,
+        lastUsagePct: this.lastUsagePct,
+        lastFastPollAt: this.lastFastPollAt,
+      });
+    }
+
+    if (request.method === "POST" && url.pathname === "/replied") {
+      const body = (await request.json().catch(() => ({}))) as { commentId?: string };
+      if (body.commentId && this.memState && !this.memState.recentRepliedIds.includes(body.commentId)) {
+        this.memState.recentRepliedIds.push(body.commentId);
+        if (this.memState.recentRepliedIds.length > 500) {
+          this.memState.recentRepliedIds = this.memState.recentRepliedIds.slice(-500);
+        }
+      }
+      return Response.json({ ok: true });
+    }
+
+    const alarmAt = await this.ctx.storage.getAlarm();
+    return Response.json({
+      armed: alarmAt !== null,
+      alarmAt,
+      intervalMs: this.nextIntervalMs,
+      usagePct: this.lastUsagePct,
+      lastFastPollAt: this.lastFastPollAt,
+    });
+  }
+}
 
 async function timingSafeStringEqual(provided: string, expected: string): Promise<boolean> {
   if (!provided || !expected) return false;
@@ -81,7 +204,16 @@ export default {
 
     try {
       if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
-        const state = await loadWorkerState(env.AUTODM_KV, { brand, igUserId });
+        const poller = getPollerStub(env);
+        const [state, pollerInfo] = await Promise.all([
+          loadWorkerState(env.AUTODM_KV, { brand, igUserId }),
+          poller
+            ? poller
+                .fetch("https://poller/ensure", { method: "POST" })
+                .then((r) => r.json())
+                .catch(() => null)
+            : Promise.resolve(null),
+        ]);
         const enabledRules = Object.values(state.rules).filter((r) => r.enabled).length;
         return Response.json({
           ok: true,
@@ -97,6 +229,7 @@ export default {
           lastError: state.lastError,
           hasMetaToken: Boolean(env.META_ACCESS_TOKEN),
           hasWebhookSecret: Boolean(env.META_APP_SECRET),
+          fastPoller: pollerInfo,
           endpoints: ["/webhook", "/privacy", "/terms", "/data-deletion", "/api/state", "/api/sync", "/api/run", "/api/history/clear"],
         });
       }
@@ -196,6 +329,18 @@ export default {
                       timestamp: new Date().toISOString(),
                     },
                   });
+                  if (entry) {
+                    const poller = getPollerStub(env);
+                    if (poller) {
+                      await poller
+                        .fetch("https://poller/replied", {
+                          method: "POST",
+                          headers: { "content-type": "application/json" },
+                          body: JSON.stringify({ commentId }),
+                        })
+                        .catch(() => {});
+                    }
+                  }
                   console.log(
                     JSON.stringify({
                       event: "webhook_comment_handled",
@@ -224,11 +369,18 @@ export default {
         }
 
         if (request.method === "GET" && url.pathname === "/api/state") {
-          const [state, logs] = await Promise.all([
+          const poller = getPollerStub(env);
+          const [state, logs, fastPoller] = await Promise.all([
             loadWorkerState(env.AUTODM_KV, { brand, igUserId }),
             loadWorkerLogs(env.AUTODM_KV),
+            poller
+              ? poller
+                  .fetch("https://poller/status")
+                  .then((r) => r.json())
+                  .catch(() => null)
+              : Promise.resolve(null),
           ]);
-          return Response.json({ state, logs });
+          return Response.json({ state, logs, fastPoller });
         }
 
         if (request.method === "POST" && url.pathname === "/api/sync") {
@@ -246,6 +398,10 @@ export default {
             repliedCommentIds?: Record<string, string>;
           };
           const res = await syncStateFromLocal(env.AUTODM_KV, { brand, igUserId }, payload);
+          const poller = getPollerStub(env);
+          if (poller) {
+            ctx.waitUntil(poller.fetch("https://poller/sync", { method: "POST" }).catch(() => {}));
+          }
           console.log(
             JSON.stringify({
               event: "synced_rules",
@@ -260,6 +416,10 @@ export default {
 
         if (request.method === "POST" && url.pathname === "/api/history/clear") {
           const state = await clearWorkerHistory(env.AUTODM_KV, { brand, igUserId });
+          const poller = getPollerStub(env);
+          if (poller) {
+            ctx.waitUntil(poller.fetch("https://poller/sync", { method: "POST" }).catch(() => {}));
+          }
           console.log(JSON.stringify({ event: "cleared_history", totalRules: Object.keys(state.rules).length }));
           return Response.json({ ok: true, state, logs: [] });
         }
@@ -304,6 +464,16 @@ export default {
 
     ctx.waitUntil(
       (async () => {
+        const poller = getPollerStub(env);
+        if (poller) {
+          const pRes = await poller
+            .fetch("https://poller/ensure", { method: "POST" })
+            .then((r) => r.json() as Promise<{ lastFastPollAt?: string | null }>)
+            .catch(() => null);
+          const lastFastMs = pRes?.lastFastPollAt ? Date.parse(pRes.lastFastPollAt) : 0;
+          // When Durable Object fast poller ran within the last 30s, skip duplicate cron polling to save Meta quota.
+          if (lastFastMs && Date.now() - lastFastMs < 30_000) return;
+        }
         const state = await loadWorkerState(env.AUTODM_KV, { brand, igUserId });
         if (!state.pollingEnabled) return;
         const report = await runWorkerPollCycle({

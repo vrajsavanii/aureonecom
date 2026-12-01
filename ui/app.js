@@ -3870,9 +3870,11 @@ function renderAutoDm() {
     if (cloud?.configured) {
       cloudEl.hidden = false;
       cloudEl.className = `chip ${cloud.ok && cloud.pollingEnabled ? "ok" : "warn"}`;
+      const intervalMs = cloud.fastPoller?.intervalMs;
+      const speedNote = cloud.fastPoller?.armed && intervalMs ? ` (~${Math.max(1, Math.round(intervalMs / 1000))}s)` : "";
       cloudEl.textContent = cloud.ok
         ? cloud.pollingEnabled
-          ? `☁️ 24/7 Cloudflare ON · ${cloud.activeRules}/${cloud.totalRules} rules`
+          ? `☁️ 24/7 Cloudflare ON${speedNote} · ${cloud.activeRules}/${cloud.totalRules} rules`
           : `☁️ Cloudflare Paused · ${cloud.activeRules}/${cloud.totalRules} rules`
         : `☁️ Cloudflare offline: ${cloud.lastError || "check worker"}`;
     } else {

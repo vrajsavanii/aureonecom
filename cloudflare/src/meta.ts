@@ -22,10 +22,54 @@ export type PublishedMediaItem = {
   comments: IgComment[];
 };
 
+export type MetaUsageInfo = {
+  usagePct: number;
+  regainMinutes: number;
+};
+
 type Json = Record<string, any>;
 
 function hostFor(token: string): string {
   return token.startsWith("IG") ? "https://graph.instagram.com" : "https://graph.facebook.com";
+}
+
+export function parseUsageHeaders(headers: Headers): MetaUsageInfo {
+  let usagePct = 0;
+  let regainMinutes = 0;
+
+  const bucRaw = headers.get("x-business-use-case-usage");
+  if (bucRaw) {
+    try {
+      const parsed = JSON.parse(bucRaw) as Record<string, Array<Record<string, number>>>;
+      for (const entries of Object.values(parsed)) {
+        if (!Array.isArray(entries)) continue;
+        for (const e of entries) {
+          usagePct = Math.max(
+            usagePct,
+            Number(e.call_count ?? 0) || 0,
+            Number(e.total_cputime ?? 0) || 0,
+            Number(e.total_time ?? 0) || 0,
+          );
+          regainMinutes = Math.max(regainMinutes, Number(e.estimated_time_to_regain_access ?? 0) || 0);
+        }
+      }
+    } catch {}
+  }
+
+  const appRaw = headers.get("x-app-usage");
+  if (appRaw) {
+    try {
+      const e = JSON.parse(appRaw) as Record<string, number>;
+      usagePct = Math.max(
+        usagePct,
+        Number(e.call_count ?? 0) || 0,
+        Number(e.total_cputime ?? 0) || 0,
+        Number(e.total_time ?? 0) || 0,
+      );
+    } catch {}
+  }
+
+  return { usagePct, regainMinutes };
 }
 
 function parseGraphResponse(endpoint: string, res: Response, text: string): Json {
@@ -44,13 +88,13 @@ function parseGraphResponse(endpoint: string, res: Response, text: string): Json
   return json;
 }
 
-async function graph(
+async function graphWithMeta(
   token: string,
   version: string,
   endpoint: string,
   params: Record<string, string | undefined> = {},
   method: "GET" | "POST" = "GET",
-): Promise<Json> {
+): Promise<{ json: Json; usage: MetaUsageInfo }> {
   const url = new URL(`${hostFor(token)}/${version}/${endpoint.replace(/^\/+/, "")}`);
   const form = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -61,16 +105,29 @@ async function graph(
   if (method === "GET") {
     for (const [key, value] of form) url.searchParams.set(key, value);
     url.searchParams.set("access_token", token);
-    res = await fetch(url.toString(), { signal: AbortSignal.timeout(15_000) });
+    res = await fetch(url.toString(), { signal: AbortSignal.timeout(12_000) });
   } else {
     form.set("access_token", token);
     res = await fetch(url.toString(), {
       method: "POST",
       body: form,
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(12_000),
     });
   }
-  return parseGraphResponse(endpoint, res, await res.text());
+  return {
+    json: parseGraphResponse(endpoint, res, await res.text()),
+    usage: parseUsageHeaders(res.headers),
+  };
+}
+
+async function graph(
+  token: string,
+  version: string,
+  endpoint: string,
+  params: Record<string, string | undefined> = {},
+  method: "GET" | "POST" = "GET",
+): Promise<Json> {
+  return (await graphWithMeta(token, version, endpoint, params, method)).json;
 }
 
 async function graphJson(
@@ -137,32 +194,47 @@ export async function fetchReelComments(
   return items.map(mapRawComment).filter((c) => Boolean(c.id));
 }
 
+/** Fetches the latest IG media + bundled comments AND returns Meta rate-usage telemetry in 1 Graph API call. */
+export async function fetchRecentMediaWithCommentsAndUsage(
+  token: string,
+  igUserId: string,
+  version: string,
+  limit = 10,
+  commentLimit = 15,
+): Promise<{ items: PublishedMediaItem[]; usage: MetaUsageInfo }> {
+  const { json: res, usage } = await graphWithMeta(token, version, `${encodeURIComponent(igUserId)}/media`, {
+    fields: `id,caption,media_type,media_product_type,permalink,timestamp,comments.limit(${commentLimit}){id,text,username,from,timestamp}`,
+    limit: String(limit),
+  });
+  const items = Array.isArray(res.data) ? (res.data as Json[]) : [];
+  return {
+    items: items
+      .map((m) => {
+        const rawComments = Array.isArray(m.comments?.data) ? (m.comments.data as Json[]) : [];
+        return {
+          mediaId: String(m.id ?? ""),
+          permalink: typeof m.permalink === "string" ? m.permalink : null,
+          caption: typeof m.caption === "string" ? m.caption : "",
+          mediaProductType: typeof m.media_product_type === "string" ? m.media_product_type : null,
+          mediaType: typeof m.media_type === "string" ? m.media_type : null,
+          timestamp: typeof m.timestamp === "string" ? m.timestamp : null,
+          comments: rawComments.map(mapRawComment).filter((c) => Boolean(c.id)),
+        };
+      })
+      .filter((m) => Boolean(m.mediaId)),
+    usage,
+  };
+}
+
 /** Fetches the latest IG media + bundled comments in 1 Graph API call (reduces latency & API usage). */
 export async function fetchRecentMediaWithComments(
   token: string,
   igUserId: string,
   version: string,
   limit = 25,
+  commentLimit = 30,
 ): Promise<PublishedMediaItem[]> {
-  const res = await graph(token, version, `${encodeURIComponent(igUserId)}/media`, {
-    fields: "id,caption,media_type,media_product_type,permalink,timestamp,comments.limit(30){id,text,username,from,timestamp}",
-    limit: String(limit),
-  });
-  const items = Array.isArray(res.data) ? (res.data as Json[]) : [];
-  return items
-    .map((m) => {
-      const rawComments = Array.isArray(m.comments?.data) ? (m.comments.data as Json[]) : [];
-      return {
-        mediaId: String(m.id ?? ""),
-        permalink: typeof m.permalink === "string" ? m.permalink : null,
-        caption: typeof m.caption === "string" ? m.caption : "",
-        mediaProductType: typeof m.media_product_type === "string" ? m.media_product_type : null,
-        mediaType: typeof m.media_type === "string" ? m.media_type : null,
-        timestamp: typeof m.timestamp === "string" ? m.timestamp : null,
-        comments: rawComments.map(mapRawComment).filter((c) => Boolean(c.id)),
-      };
-    })
-    .filter((m) => Boolean(m.mediaId));
+  return (await fetchRecentMediaWithCommentsAndUsage(token, igUserId, version, limit, commentLimit)).items;
 }
 
 /** Fetches metadata for one IG media object (used on real-time webhook auto-discovery for unconfigured Reels). */

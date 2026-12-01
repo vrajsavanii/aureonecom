@@ -608,7 +608,9 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
     expect(capJson.provider).toBe("template");
     expect(capJson.product).toBe("Test Stainless Steel Strainer");
     expect(capJson.usedScrape).toBe(true);
-    expect(capJson.cta).toContain("B0TEST1234");
+    expect(capJson.cta).toContain('DM "link"');
+    expect(capJson.cta).not.toContain("B0TEST1234");
+    expect(capJson.text).not.toContain("Search B0TEST1234");
     expect(capJson.scrape?.summary?.brand).toBe("AUREON");
     expect(capJson.text).toContain("Watch it in action");
   });
