@@ -50,7 +50,21 @@ const visibleFiles = (run) =>
   );
 const currentRun = () => runs.find((r) => r.id === currentRunId) ?? null;
 
-const runAsinKey = (run) => (run?.asin || run?.item || run?.prompt || run?.id || "").trim().toUpperCase();
+function extractAsin(raw) {
+  const s = String(raw || "").trim().toUpperCase();
+  if (!s) return "";
+  const urlMatch = /\/(?:DP|GP\/PRODUCT)\/([A-Z0-9]{10})/i.exec(s);
+  if (urlMatch) return urlMatch[1].toUpperCase();
+  const b0Match = /\b(B0[A-Z0-9]{8})\b/.exec(s);
+  if (b0Match) return b0Match[1].toUpperCase();
+  const exact = /^([A-Z0-9]{10})$/.exec(s);
+  return exact ? exact[1].toUpperCase() : "";
+}
+
+const runAsinKey = (run) =>
+  extractAsin(run?.asin) ||
+  extractAsin(run?.item) ||
+  (run?.asin || run?.item || run?.prompt || run?.id || "").trim().toUpperCase();
 const formatGenLabel = (run) => fmtTime(run?.savedAt) || run?.generationId || run?.id || "";
 
 /** Images mapped strictly for Instagram Carousels for one ASIN generation. */
@@ -1436,7 +1450,11 @@ function upsertScrapeRecord(record) {
 }
 
 function renderPostAsinCard(run) {
-  const targetAsin = ($("asinScrapeInput").value.trim() || run?.item || "").toUpperCase();
+  const targetAsin =
+    extractAsin($("asinScrapeInput").value) ||
+    extractAsin(run?.asin) ||
+    extractAsin(run?.item) ||
+    ($("asinScrapeInput").value.trim() || run?.item || "").toUpperCase();
   const record = targetAsin ? scrapes.find((s) => s.asin === targetAsin) ?? null : null;
 
   $("asinCard").classList.toggle("ready", Boolean(record));
@@ -1456,9 +1474,10 @@ function renderPostAsinCard(run) {
   if (!record) {
     $("asinCardTitle").textContent = targetAsin ? `${targetAsin} — Not scraped yet` : "Product data for AI captions & CTA";
     $("asinCardMeta").textContent = targetAsin
-      ? "Fetch live Amazon product details via Apify or auto-fetch when writing AI captions."
-      : "Enter a 10-character Amazon ASIN to pull product bullets & specs via Apify.";
+      ? "Will scrape Amazon once via Apify and cache it for all future captions."
+      : "Enter a 10-character Amazon ASIN to pull product bullets & specs once via Apify.";
     $("asinFetchBtn").textContent = "⌕ Fetch ASIN data";
+    $("asinFetchBtn").title = "Scrape product details once from Amazon via Apify and save locally";
     $("asinDetails").hidden = true;
     return;
   }
@@ -1470,18 +1489,24 @@ function renderPostAsinCard(run) {
     : [];
   const desc = typeof item.description === "string" ? item.description.trim() : "";
 
+  if (s.title && !$("productName").value.trim()) {
+    $("productName").value = s.title;
+  }
+
   $("asinCardTitle").textContent = s.title || targetAsin;
   const priceTag = s.price != null ? `${s.currency ?? ""}${s.price}` : null;
   $("asinCardMeta").textContent = [
+    "Cached",
     s.brand,
     priceTag,
     s.inStock === true ? "In stock" : null,
     features.length ? `${features.length} bullet${features.length === 1 ? "" : "s"}` : null,
-    "Apify product data",
+    "Reused automatically (no re-scrape)",
   ]
     .filter(Boolean)
     .join(" · ");
   $("asinFetchBtn").textContent = "↻ Refresh ASIN";
+  $("asinFetchBtn").title = "Optional: force a fresh Apify scrape (AI captions already reuse cached data automatically)";
 
   for (const bullet of features.slice(0, 5)) {
     const li = document.createElement("li");
@@ -1968,7 +1993,7 @@ $("caption").addEventListener("input", () => {
 
 $("asinScrapeInput").addEventListener("input", () => {
   const run = runs.find((item) => item.id === postRunId);
-  const typed = $("asinScrapeInput").value.trim().toUpperCase();
+  const typed = extractAsin($("asinScrapeInput").value) || $("asinScrapeInput").value.trim().toUpperCase();
   const matched = /^[A-Z0-9]{10}$/.test(typed) ? scrapes.find((s) => s.asin === typed) : null;
   if (matched?.summary?.title && !$("productName").value.trim()) {
     $("productName").value = matched.summary.title;
@@ -1978,7 +2003,11 @@ $("asinScrapeInput").addEventListener("input", () => {
 
 $("asinFetchBtn").addEventListener("click", async () => {
   const run = runs.find((item) => item.id === postRunId);
-  const asin = ($("asinScrapeInput").value.trim() || run?.item || "").toUpperCase();
+  const asin =
+    extractAsin($("asinScrapeInput").value) ||
+    extractAsin(run?.asin) ||
+    extractAsin(run?.item) ||
+    ($("asinScrapeInput").value.trim() || run?.item || "").toUpperCase();
   const note = $("asinScrapeNote");
   if (!/^[A-Z0-9]{10}$/.test(asin)) {
     note.hidden = false;
@@ -2012,7 +2041,9 @@ $("asinFetchBtn").addEventListener("click", async () => {
     if (record.summary?.title) $("productName").value = record.summary.title;
     renderPostAsinCard(run);
     if (view === "scrape") renderScrapes();
-    note.textContent = `Loaded Apify data for ${record.asin}${record.summary?.title ? " — ready for AI captions & CTA." : "."}`;
+    note.textContent = record.cached
+      ? `Using saved ASIN cache for ${record.asin} — reused automatically for all captions.`
+      : `Scraped & cached ${record.asin}${record.summary?.title ? " — ready for AI captions & CTA without re-scraping." : "."}`;
   } catch (err) {
     note.textContent = err.message;
   } finally {
@@ -2027,16 +2058,22 @@ $("aiCaption").addEventListener("click", async () => {
   const run = runs.find((item) => item.id === postRunId);
   if (!run) return;
 
-  const targetAsin = ($("asinScrapeInput").value.trim() || run.item || "").toUpperCase();
+  const targetAsin =
+    extractAsin($("asinScrapeInput").value) ||
+    extractAsin(run.asin) ||
+    extractAsin(run.item) ||
+    runAsinKey(run);
   const useApify = $("useApifyCaption").checked;
   const hasCached = targetAsin ? scrapes.some((s) => s.asin === targetAsin) : false;
 
   const button = $("aiCaption");
   button.disabled = true;
   $("pubNote").textContent =
-    useApify && !hasCached && /^[A-Z0-9]{10}$/.test(targetAsin)
-      ? `Scraping ${targetAsin} via Apify & writing ${postMode === "reel" ? "Reel" : "Carousel"} caption…`
-      : `Writing ${postMode === "reel" ? "Reel" : "Carousel"} caption…`;
+    hasCached
+      ? `Writing ${postMode === "reel" ? "Reel" : "Carousel"} caption (using cached ASIN info)…`
+      : useApify && /^[A-Z0-9]{10}$/.test(targetAsin)
+        ? `Scraping ${targetAsin} once via Apify & writing ${postMode === "reel" ? "Reel" : "Carousel"} caption…`
+        : `Writing ${postMode === "reel" ? "Reel" : "Carousel"} caption…`;
   try {
     const result = await api("/api/caption", {
       method: "POST",
@@ -2059,10 +2096,15 @@ $("aiCaption").addEventListener("click", async () => {
     if (result.product && !$("productName").value.trim()) $("productName").value = result.product;
     savePostDraft();
     updateCaptionCount();
+    const scrapeTag = result.usedScrape
+      ? result.scrapeCached
+        ? " (cached ASIN data — no re-scrape)"
+        : " (scraped once via Apify & saved)"
+      : "";
     $("pubNote").textContent =
       result.provider === "template"
-        ? "AI keys were unavailable — a basic caption was written instead."
-        : `${postMode === "reel" ? "Reel" : "Carousel"} caption + CTA written with ${result.provider === "gemini" ? "Gemini" : "Groq"}${result.usedScrape ? " (Apify product data)" : ""}.`;
+        ? `AI keys unavailable — basic caption written${scrapeTag}.`
+        : `${postMode === "reel" ? "Reel" : "Carousel"} caption + CTA written with ${result.provider === "gemini" ? "Gemini" : "Groq"}${scrapeTag}.`;
   } catch (err) {
     $("pubNote").textContent = err.message;
   } finally {
@@ -2915,7 +2957,8 @@ async function loadScrapes() {
     scrapes = [];
   }
   if (view === "scrape") renderScrapes();
-  if (view === "posts") renderComposer();
+  if (view === "history") renderHistory();
+  if (view === "posts") renderPostAsinCard(runs.find((item) => item.id === postRunId) ?? null);
 }
 
 function openScrape() {

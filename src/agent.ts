@@ -75,7 +75,13 @@ export type AgentDeps = {
     action: "list" | "rotate" | "mark_used" | "mark_unused" | "enable" | "disable" | "remove";
     accountQuery?: string;
   }) => Promise<{ message: string; pool: PublicPoolSnapshot }>;
-  scrapeAsin: (asin: string, refresh?: boolean) => Promise<ScrapeRecord>;
+  scrapeAsin: (asin: string, refresh?: boolean) => Promise<ScrapeRecord & { cached?: boolean }>;
+  writeCaption?: (input: {
+    asin: string;
+    mode?: PublishMode;
+    product?: string;
+    useApify?: boolean;
+  }) => Promise<CaptionResult & { scrapeCached?: boolean }>;
   startGeneration: (input: {
     asin: string;
     asins?: string[];
@@ -184,12 +190,27 @@ const AGENT_TOOLS: ToolSpec[] = [
   },
   {
     name: "scrape_asin",
-    description: "Scrape live Amazon product title, brand, price, bullets, and images via Apify for a 10-character ASIN.",
+    description:
+      "Return cached Amazon product title, brand, price, bullets, and images if already scraped (no duplicate Apify run), or scrape once via Apify if missing. Never set refresh=true unless explicitly asked to re-scrape.",
     parameters: {
       type: "object",
       properties: {
         asin: { type: "string", description: "10-character Amazon ASIN (e.g. B0HS84CF1R)" },
         refresh: { type: "boolean", description: "Force live re-scrape even if cached" },
+      },
+      required: ["asin"],
+    },
+  },
+  {
+    name: "write_caption",
+    description:
+      "Write an Instagram Carousel or Reel caption + CTA for an ASIN. Automatically reuses already-scraped Amazon product info without re-scraping Apify (only scrapes once if uncached).",
+    parameters: {
+      type: "object",
+      properties: {
+        asin: { type: "string", description: "10-character Amazon ASIN" },
+        mode: { type: "string", enum: ["carousel", "reel"], description: "Caption format (default 'carousel')" },
+        product: { type: "string", description: "Optional product name override" },
       },
       required: ["asin"],
     },
@@ -336,7 +357,7 @@ const SYSTEM_PROMPT = `You are the Content Studio Assistant — an interactive o
 
 Capabilities via your tools:
 1. Pool management: add Pixii emails/passwords (add_accounts_pool), switch/rotate, mark used/unused, enable/disable, inspect status. Each Pixii mail runs 1 new generation, marks Used automatically, and switches to the next mail.
-2. Amazon Scraping: fetch product facts/bullets/pricing via Apify (scrape_asin).
+2. Amazon Scraping & Reuse: fetch product facts/bullets/pricing via Apify (scrape_asin), or write captions directly with write_caption. Once an ASIN has been scraped once, write_caption and publishing automatically reuse its cached data from disk — NEVER call scrape_asin with refresh=true unless the user explicitly asks to re-scrape.
 3. Background Generation: start generating listing Carousel images & Reels via Pixii (start_generation). Runs in the background so the user can keep browsing Posts/Home/History.
 4. Instagram Publishing & End-to-End Pipeline: share an ASIN on Instagram by drafting grounded AI captions (from Apify) and posting Carousel and/or Reel (publish_asin_to_instagram when generated assets already exist, or run_asin_pipeline when user wants generate -> auto-post).
 
@@ -447,16 +468,43 @@ export async function executeAgentTool(
       case "scrape_asin": {
         const asin = normalizeAsin(args.asin);
         const rec = await deps.scrapeAsin(asin, args.refresh === true);
+        const cached = Boolean((rec as { cached?: boolean }).cached);
         return {
           ok: true,
-          summary: `Scraped ${rec.asin}: ${(rec.summary.title ?? "").slice(0, 60)}`,
+          summary: `${cached ? "Loaded cached info for" : "Scraped"} ${rec.asin}: ${(rec.summary.title ?? "").slice(0, 60)}${cached ? " (no re-scrape needed)" : ""}`,
           data: {
             asin: rec.asin,
+            cached,
             title: rec.summary.title,
             brand: rec.summary.brand,
             price: rec.summary.price,
             currency: rec.summary.currency,
             bullets: (rec.item?.features ?? []).slice(0, 5),
+          },
+        };
+      }
+      case "write_caption": {
+        if (!deps.writeCaption) throw new Error("Caption writer is not enabled in this runner");
+        const asin = normalizeAsin(args.asin);
+        const mode: PublishMode = args.mode === "reel" ? "reel" : "carousel";
+        const product = typeof args.product === "string" ? args.product : undefined;
+        const cap = await deps.writeCaption({ asin, mode, product, useApify: true });
+        const sourceNote = cap.usedScrape
+          ? cap.scrapeCached !== false
+            ? "reused cached ASIN info — no re-scrape"
+            : "scraped once via Apify & saved"
+          : "no Apify scrape data";
+        return {
+          ok: true,
+          summary: `Wrote ${mode} caption for ${asin} (${cap.provider}, ${sourceNote})`,
+          data: {
+            asin,
+            mode,
+            text: cap.text,
+            cta: cap.cta,
+            provider: cap.provider,
+            usedScrape: cap.usedScrape,
+            scrapeCached: cap.scrapeCached !== false,
           },
         };
       }
@@ -811,8 +859,21 @@ async function runDeterministicFallback(
 
   if (asin) {
     const wantsPost = /\b(post|publish|share|upload)\b|\binsta(gram)?\b/.test(lower);
+    const wantsCaption = /\b(caption|captions|copy|cta|hashtags?)\b/.test(lower);
     const wantsGen = /\b(generat\w*|create|make|render|build|parallel|batch)\b/.test(lower);
     const wantsScrape = /\b(scrape|fetch|details|apify)\b/.test(lower);
+
+    if (wantsCaption && !wantsPost && deps.writeCaption) {
+      const mode = parseModesFromText(trimmed)[0] ?? "carousel";
+      const r = await executeAgentTool("write_caption", { asin, mode }, deps);
+      actions.push({ tool: "write_caption", summary: r.summary, ok: r.ok });
+      if (!r.ok) return { text: r.summary, actions };
+      const d = r.data as Record<string, any>;
+      return {
+        text: `${r.summary}:\n\n${d.text ?? ""}`,
+        actions,
+      };
+    }
 
     if ((wantsRerun || wantsVerifyAll) && !wantsPost) {
       if (deps.verifyOrRerunAsins) {

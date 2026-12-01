@@ -45,7 +45,7 @@ import {
   verifyRunCompleteness,
 } from "./run";
 import { writeCaption, writeDmReplies } from "./captions";
-import { amazonDomain, hasApifyToken, listScrapes, loadScrape, scrapeAsin } from "./amazon";
+import { amazonDomain, extractAsin, hasApifyToken, listScrapes, loadScrape, scrapeAsin, type ScrapeRecord } from "./amazon";
 import {
   checkDmCapabilities,
   exchangeLongLivedToken,
@@ -1353,29 +1353,53 @@ async function publishBatchQueue(params: {
 
 // ---------------------------------------------------------------- amazon scrape
 
-let scraping = false;
+// Single-flight map so concurrent requests for the same ASIN never trigger duplicate Apify runs.
+const inFlightScrapes = new Map<string, Promise<ScrapeRecord>>();
+
+async function runSingleFlightScrape(asin: string): Promise<ScrapeRecord> {
+  const existing = inFlightScrapes.get(asin);
+  if (existing) return await existing;
+
+  const task = (async () => {
+    const record = await scrapeAsin(asin, (text) => broadcast("scrape", { asin, text }), loadConfig().country);
+    broadcast("scrapes");
+    log("ok", `Scraped ${asin}${record.summary.title ? ` — ${record.summary.title.slice(0, 60)}` : ""}`);
+    return record;
+  })();
+
+  inFlightScrapes.set(asin, task);
+  try {
+    return await task;
+  } finally {
+    if (inFlightScrapes.get(asin) === task) inFlightScrapes.delete(asin);
+  }
+}
 
 async function scrapeOne(body: Record<string, unknown>) {
-  const asin = String(body.asin ?? "").trim().toUpperCase();
+  const raw = String(body.asin ?? "").trim().toUpperCase();
+  const asin = extractAsin(raw) ?? raw;
   const refresh = body.refresh === true;
 
   if (!/^[A-Z0-9]{10}$/.test(asin)) throw new HttpError(400, "Enter a 10-character Amazon ASIN");
-  if (scraping) throw new HttpError(409, "A scrape is already running — wait for it to finish");
 
   if (!refresh) {
     const cached = await loadScrape(asin);
     if (cached) return { ...cached, cached: true };
+    const inflight = inFlightScrapes.get(asin);
+    if (inflight) {
+      const record = await inflight;
+      return { ...record, cached: true };
+    }
   }
 
-  scraping = true;
-  try {
-    const record = await scrapeAsin(asin, (text) => broadcast("scrape", { asin, text }), loadConfig().country);
-    broadcast("scrapes");
-    log("ok", `Scraped ${asin}${record.summary.title ? ` — ${record.summary.title.slice(0, 60)}` : ""}`);
-    return { ...record, cached: false };
-  } finally {
-    scraping = false;
+  const inflight = inFlightScrapes.get(asin);
+  if (inflight) {
+    const record = await inflight;
+    return { ...record, cached: true };
   }
+
+  const record = await runSingleFlightScrape(asin);
+  return { ...record, cached: false };
 }
 
 // ---------------------------------------------------------------- http helpers
@@ -1491,40 +1515,71 @@ async function closeBrowser() {
   broadcastState();
 }
 
-async function resolveScrapeForAsin(asin: string, useApify = true) {
-  const clean = asin.trim().toUpperCase();
+async function resolveAsinForCaption(rawAsin: unknown, runId?: string): Promise<string> {
+  const direct = extractAsin(rawAsin);
+  if (direct) return direct;
+  if (runId) {
+    const runDir = resolveSafeSubpath(OUT_ROOT, runId, 1, 2);
+    if (runDir) {
+      try {
+        const meta = JSON.parse(await readFile(path.join(runDir, "meta.json"), "utf8")) as { asin?: string; input?: string };
+        const fromMeta = extractAsin(meta.asin) ?? extractAsin(meta.input);
+        if (fromMeta) return fromMeta;
+      } catch {}
+    }
+    const fromRunId = extractAsin(runId);
+    if (fromRunId) return fromRunId;
+  }
+  return String(rawAsin ?? "").trim().toUpperCase();
+}
+
+async function resolveScrapeForAsin(asin: string, useApify = true, runId = "") {
+  const clean = await resolveAsinForCaption(asin, runId);
   const market = loadConfig().country;
+
+  // Always reuse cached out/scrape/<ASIN>.json first before any Apify call.
   let scraped = clean ? await loadScrape(clean) : null;
-  if (!scraped && useApify && hasApifyToken() && /^[A-Z0-9]{10}$/.test(clean) && !scraping) {
-    scraping = true;
-    try {
-      broadcast("scrape", { asin: clean, text: "Scraping Amazon product data via Apify…" });
-      scraped = await scrapeAsin(clean, (text) => broadcast("scrape", { asin: clean, text }), market);
-      broadcast("scrapes");
-      log("ok", `Scraped ${clean} via Apify for copy context`);
-    } catch (err) {
-      log("warn", `Apify lookup skipped for ${clean}: ${(err as Error).message}`);
-    } finally {
-      scraping = false;
+  let cached = Boolean(scraped);
+
+  if (!scraped && /^[A-Z0-9]{10}$/.test(clean)) {
+    const inflight = inFlightScrapes.get(clean);
+    if (inflight) {
+      try {
+        scraped = await inflight;
+        cached = true;
+      } catch (err) {
+        log("warn", `Apify lookup skipped for ${clean}: ${(err as Error).message}`);
+      }
+    } else if (useApify && hasApifyToken()) {
+      try {
+        broadcast("scrape", { asin: clean, text: "Scraping Amazon product data via Apify…" });
+        scraped = await runSingleFlightScrape(clean);
+        cached = false;
+      } catch (err) {
+        log("warn", `Apify lookup skipped for ${clean}: ${(err as Error).message}`);
+      }
     }
   }
-  return { scraped, market };
+  return { asin: clean, scraped, market, cached };
 }
 
 async function draftCaption(body: Record<string, unknown>) {
-  const asin = String(body.asin ?? "").trim().toUpperCase();
+  const rawAsin = String(body.asin ?? "").trim().toUpperCase();
+  const runId = typeof body.runId === "string" ? body.runId.trim() : "";
   let product = String(body.product ?? "").trim();
   const count = Number(body.count) || 1;
   const mode: "carousel" | "reel" = body.mode === "reel" ? "reel" : "carousel";
   const useApify = body.useApify !== false;
-  if (!asin) throw new HttpError(400, "Open a generation from History first");
+  if (!rawAsin && !runId) throw new HttpError(400, "Open a generation from History first");
 
-  const { scraped, market } = await resolveScrapeForAsin(asin, useApify);
+  const { asin, scraped, market, cached } = await resolveScrapeForAsin(rawAsin, useApify, runId);
+  const effectiveAsin = asin || rawAsin;
+  if (!effectiveAsin) throw new HttpError(400, "Open a generation from History first");
 
   if (!product && scraped?.summary?.title) product = scraped.summary.title;
 
   const caption = await writeCaption({
-    asin,
+    asin: effectiveAsin,
     product,
     brand: brandName(),
     count,
@@ -1532,8 +1587,11 @@ async function draftCaption(body: Record<string, unknown>) {
     mode,
     scrape: scraped,
   });
-  log("info", `Caption (${mode}${caption.usedScrape ? " + Apify" : ""}) written with ${caption.provider}`);
-  return { ...caption, scrape: scraped ?? null };
+  log(
+    "info",
+    `Caption (${mode}${caption.usedScrape ? (cached ? " · cached ASIN data" : " · Apify scrape saved") : ""}) written with ${caption.provider}`,
+  );
+  return { ...caption, scrape: scraped ?? null, scrapeCached: cached };
 }
 
 async function draftAutoDmVariations(body: Record<string, unknown>) {
@@ -1546,7 +1604,7 @@ async function draftAutoDmVariations(body: Record<string, unknown>) {
   const asin = String(body.asin ?? publishedReel.asin ?? "").trim().toUpperCase();
   const useApify = body.useApify !== false;
   const count: 1 | 2 = Number(body.count) === 1 ? 1 : 2;
-  const { scraped, market } = asin ? await resolveScrapeForAsin(asin, useApify) : { scraped: null, market: loadConfig().country };
+  const { scraped, market } = await resolveScrapeForAsin(asin, useApify);
   const ig = await igStatus();
 
   const generated = await writeDmReplies({
@@ -2247,6 +2305,23 @@ function buildAgentDeps(): AgentDeps {
       return { message: `Updated ${target.email || target.label} (${action.replace("_", " ")}).`, pool: poolSnapshot() };
     },
     scrapeAsin: async (asin, refresh = false) => scrapeOne({ asin, refresh }),
+    writeCaption: async ({ asin, mode = "carousel", product, useApify = true }) => {
+      const clean = extractAsin(asin) ?? asin.trim().toUpperCase();
+      const library = buildLibrary(await listRuns());
+      const gen = library.find((entry) => entry.asin === clean)?.generations[0];
+      const count =
+        mode === "reel"
+          ? 1
+          : Math.max(1, gen?.carousels.slice(0, MAX_CAROUSEL).length ?? 5);
+      return await draftCaption({
+        asin: clean,
+        runId: gen?.runId,
+        product,
+        count,
+        mode,
+        useApify,
+      });
+    },
     startGeneration: async ({ asin, asins, country, prompt, concurrency, autoVerify, forceFresh }) => {
       const list = Array.isArray(asins) && asins.length > 0 ? asins : asin ? [asin] : [];
       if (list.length === 0) throw new Error("Provide at least one 10-character Amazon ASIN");

@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 export const SCRAPE_DIR = path.join(ROOT, "out", "scrape");
 
-const BASE = "https://api.apify.com/v2";
+const apifyBase = () => (process.env.APIFY_API_BASE ?? "").trim().replace(/\/+$/, "") || "https://api.apify.com/v2";
 const ACTOR = (process.env.APIFY_AMAZON_ACTOR ?? "").trim() || "junglee~Amazon-crawler";
 const DEFAULT_MARKET = ((process.env.AMAZON_MARKET ?? "").trim() || "IN").toUpperCase();
 const RUN_TIMEOUT_MS = 8 * 60_000;
@@ -46,6 +46,18 @@ const MARKET_DOMAINS: Record<string, string> = {
 export function amazonDomain(market = DEFAULT_MARKET): string {
   const code = market.trim().toUpperCase();
   return MARKET_DOMAINS[code] ?? `amazon.${code.toLowerCase()}`;
+}
+
+/** Extracts a normalized 10-character Amazon ASIN from a raw ASIN or product URL. */
+export function extractAsin(raw: unknown): string | null {
+  const text = String(raw ?? "").trim().toUpperCase();
+  if (!text) return null;
+  const urlMatch = /\/(?:DP|GP\/PRODUCT)\/([A-Z0-9]{10})/i.exec(text);
+  if (urlMatch) return urlMatch[1].toUpperCase();
+  const b0Match = /\b(B0[A-Z0-9]{8})\b/.exec(text);
+  if (b0Match) return b0Match[1].toUpperCase();
+  const exact = /^([A-Z0-9]{10})$/.exec(text);
+  return exact ? exact[1].toUpperCase() : null;
 }
 
 export function hasApifyToken(): boolean {
@@ -88,7 +100,7 @@ function token(): string {
 }
 
 async function call(pathname: string, init: RequestInit = {}): Promise<any> {
-  const url = `${BASE}${pathname}${pathname.includes("?") ? "&" : "?"}token=${encodeURIComponent(token())}`;
+  const url = `${apifyBase()}${pathname}${pathname.includes("?") ? "&" : "?"}token=${encodeURIComponent(token())}`;
   const res = await fetch(url, { ...init, signal: AbortSignal.timeout(60_000) });
   const text = await res.text();
   let json: any = null;
@@ -136,7 +148,7 @@ export async function scrapeAsin(
   onStage: (text: string) => void = () => {},
   marketplace = DEFAULT_MARKET,
 ): Promise<ScrapeRecord> {
-  const id = asin.trim().toUpperCase();
+  const id = extractAsin(asin) ?? asin.trim().toUpperCase();
   if (!/^[A-Z0-9]{10}$/.test(id)) throw new Error("Enter a 10-character Amazon ASIN");
 
   const market = (marketplace || DEFAULT_MARKET).trim().toUpperCase() || "IN";
@@ -173,7 +185,7 @@ export async function scrapeAsin(
   }
 
   if (status !== "SUCCEEDED") {
-    const tail = await fetch(`${BASE}/logs/${run.id}?token=${encodeURIComponent(token())}`)
+    const tail = await fetch(`${apifyBase()}/logs/${run.id}?token=${encodeURIComponent(token())}`)
       .then((res) => res.text())
       .then((text) => text.trim().split(/\r?\n/).slice(-3).join(" | "))
       .catch(() => "");
@@ -201,7 +213,7 @@ export async function scrapeAsin(
 }
 
 export async function loadScrape(asin: string): Promise<ScrapeRecord | null> {
-  const id = asin.trim().toUpperCase();
+  const id = extractAsin(asin) ?? asin.trim().toUpperCase();
   if (!/^[A-Z0-9]{10}$/.test(id)) return null;
   const file = path.join(SCRAPE_DIR, `${id}.json`);
   if (!existsSync(file)) return null;

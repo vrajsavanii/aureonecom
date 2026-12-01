@@ -289,8 +289,15 @@ function templateCaption(product: string, asin: string, brand: string, mode: "ca
 }
 
 export async function writeCaption(input: Input): Promise<CaptionResult> {
-  const scrapedTitle = input.scrape?.summary?.title?.trim() || "";
-  const product = input.product?.trim() || scrapedTitle || (await fetchProductTitle(input.asin)) || "";
+  const scrapedTitle =
+    input.scrape?.summary?.title?.trim() ||
+    (typeof input.scrape?.item?.title === "string" ? input.scrape.item.title.trim() : "") ||
+    "";
+  // Reuse cached scrape data when present instead of hitting Amazon live HTML again.
+  const product =
+    input.product?.trim() ||
+    scrapedTitle ||
+    (input.scrape ? "" : (await fetchProductTitle(input.asin)) || "");
   const brand = input.brand.replace(/^@/, "");
   const mode: "carousel" | "reel" = input.mode === "reel" ? "reel" : "carousel";
   const market = (input.marketplace ?? "IN").toUpperCase();

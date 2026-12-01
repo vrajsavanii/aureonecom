@@ -1417,4 +1417,136 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
       await rm(pubBox, { recursive: true, force: true });
     }
   }, 90_000);
+
+  test("Scraped ASIN info is cached once and never re-scraped across concurrent or repeated caption requests", async () => {
+    const capBox = await createIsolatedProject();
+    const outAsinDir = path.join(capBox, "out", "B0ONCESCR1", "20261201-110000");
+    await mkdir(path.join(outAsinDir, "carousels"), { recursive: true });
+    await mkdir(path.join(outAsinDir, "reels"), { recursive: true });
+    await writeFile(path.join(outAsinDir, "carousels", "01.jpg"), assets.jpg);
+    await writeFile(path.join(outAsinDir, "reels", "01-reel.mp4"), assets.mp4);
+    await writeFile(
+      path.join(outAsinDir, "meta.json"),
+      JSON.stringify({ asin: "B0ONCESCR1", generationId: "20261201-110000", savedAt: "2026-12-01T11:00:00.000Z" }),
+    );
+    await writeFile(path.join(capBox, ".env"), "IG_BRAND=aurnecom\n", "utf8");
+
+    let apifyRunCount = 0;
+    const mockApify = http.createServer(async (req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "POST" && u.pathname.includes("/acts/") && u.pathname.endsWith("/runs")) {
+        apifyRunCount += 1;
+        await new Promise((r) => setTimeout(r, 120));
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: { id: `apify_run_${apifyRunCount}`, status: "SUCCEEDED", defaultDatasetId: "ds_once" } }));
+        return;
+      }
+      if (u.pathname === "/v2/datasets/ds_once/items") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify([
+            {
+              asin: "B0ONCESCR1",
+              title: "Once-Scraped Bamboo Organizer",
+              brand: "AUREON",
+              price: { value: 799, currency: "₹" },
+              inStock: true,
+              features: ["Eco-friendly bamboo dividers", "Non-slip base pads"],
+              attributes: [{ key: "Material", value: "Natural Bamboo" }],
+              description: "Keeps drawers tidy without re-scraping.",
+            },
+          ]),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise<void>((resolve) => mockApify.listen(0, "127.0.0.1", resolve));
+    const apifyPort = (mockApify.address() as { port: number }).port;
+    const testPort = await new Promise<number>((resolve) => {
+      const s = http.createServer();
+      s.listen(0, "127.0.0.1", () => {
+        const p = (s.address() as { port: number }).port;
+        s.close(() => resolve(p));
+      });
+    });
+
+    const proc = Bun.spawn([BUN_BIN, "run", "src/server.ts"], {
+      cwd: capBox,
+      env: {
+        ...process.env,
+        PORT: String(testPort),
+        APIFY_TOKEN: "test_apify_token",
+        APIFY_API_BASE: `http://127.0.0.1:${apifyPort}/v2`,
+        GEMINI_API_KEY: "",
+        GROQ_API_KEY: "",
+        META_ACCESS_TOKEN: "",
+        META_IG_USER_ID: "",
+        CLOUDFLARE_WORKER_URL: "",
+        CLOUDFLARE_WORKER_ADMIN_KEY: "",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const base = `http://127.0.0.1:${testPort}`;
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        if (await fetch(`${base}/api/state`).then((r) => r.ok).catch(() => false)) break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      // 1. Two concurrent /api/caption calls for an uncached ASIN share ONE single-flight Apify run
+      const [c1, c2] = await Promise.all([
+        fetch(`${base}/api/caption`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ asin: "B0ONCESCR1", count: 1, mode: "carousel" }),
+        }).then((r) => r.json()),
+        fetch(`${base}/api/caption`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ asin: "https://www.amazon.in/dp/B0ONCESCR1", count: 1, mode: "reel" }),
+        }).then((r) => r.json()),
+      ]);
+      expect(apifyRunCount).toBe(1);
+      expect(c1.usedScrape).toBe(true);
+      expect(c2.usedScrape).toBe(true);
+      expect(c1.product).toBe("Once-Scraped Bamboo Organizer");
+      expect(c2.product).toBe("Once-Scraped Bamboo Organizer");
+
+      // 2. Repeated /api/caption + /api/caption with useApify=false + UI Write Carousel/Reel caption NEVER re-scrape
+      const c3 = await fetch(`${base}/api/caption`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ asin: "B0ONCESCR1", count: 1, mode: "carousel", useApify: false }),
+      }).then((r) => r.json());
+      expect(c3.usedScrape).toBe(true);
+      expect(c3.scrapeCached).toBe(true);
+      expect(apifyRunCount).toBe(1);
+
+      const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+      await page.goto(base, { waitUntil: "networkidle" });
+      await page.click('button[data-goto="posts"]');
+      await page.waitForSelector("#viewPosts:not([hidden])");
+      await page.waitForFunction(() => document.getElementById("asinCardMeta")?.textContent?.includes("Cached"));
+
+      await page.click("#aiCaption");
+      await page.waitForFunction(() => document.getElementById("pubNote")?.textContent?.includes("cached ASIN data"));
+      await page.click("#tabReel");
+      await page.click("#aiCaption");
+      await page.waitForFunction(() => (document.getElementById("caption") as HTMLTextAreaElement)?.value?.includes("Watch it in action"));
+      expect(apifyRunCount).toBe(1);
+    } finally {
+      await browser.close();
+      proc.kill();
+      await proc.exited.catch(() => {});
+      await new Promise<void>((resolve) => mockApify.close(() => resolve()));
+      await rm(capBox, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

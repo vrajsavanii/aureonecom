@@ -1589,4 +1589,100 @@ describe("src/audio.ts + parallel Instagram publish + agent batch publish", () =
     expect(capturedBatch.music).toEqual({ source: "preset", presetId: "lofi-chill", delivery: "carousel_slide1" });
     expect(res.text).toContain("Queued 4 parallel Instagram publish job(s)");
   });
+
+  test("extractAsin, cached scrape caption reuse, and agent write_caption skip redundant scrapes", async () => {
+    const amazon = await import(`../src/amazon.ts?t=${Date.now()}`);
+    expect(amazon.extractAsin("https://www.amazon.in/Some-Product/dp/b0hs9xktqt/ref=sr_1_1")).toBe("B0HS9XKTQT");
+    expect(amazon.extractAsin("https://www.amazon.com/gp/product/B0TEST9999?tag=abc")).toBe("B0TEST9999");
+    expect(amazon.extractAsin("bad")).toBeNull();
+
+    const realFetch = globalThis.fetch;
+    let htmlFetches = 0;
+    globalThis.fetch = (async () => {
+      htmlFetches += 1;
+      return new Response("<title>Should not be fetched</title>", { status: 200 });
+    }) as typeof fetch;
+    try {
+      const { writeCaption } = await import(`../src/captions.ts?t=${Date.now()}-${Math.random()}`);
+      const cap = await writeCaption({
+        asin: "B0CACHED01",
+        brand: "@aureonclips",
+        count: 3,
+        scrape: {
+          asin: "B0CACHED01",
+          url: "https://www.amazon.in/dp/B0CACHED01",
+          scrapedAt: "2026-12-01T10:00:00.000Z",
+          summary: {
+            asin: "B0CACHED01",
+            title: "Cached Steel Dispenser",
+            brand: "AUREON",
+            url: "https://www.amazon.in/dp/B0CACHED01",
+            scrapedAt: "2026-12-01T10:00:00.000Z",
+            price: 499,
+            currency: "₹",
+            listPrice: 899,
+            inStock: true,
+            stockText: "In stock",
+            stars: 4.7,
+            reviews: 44,
+            category: "Home",
+            thumbnail: "",
+            imageCount: 5,
+            seller: "AUREON",
+          },
+          item: { features: ["Rustproof body"] },
+        },
+      });
+      expect(htmlFetches).toBe(0);
+      expect(cap.usedScrape).toBe(true);
+      expect(cap.product).toBe("Cached Steel Dispenser");
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+
+    const agent = await import(`../src/agent.ts?t=${Date.now()}`);
+    let scrapeCalls = 0;
+    let captionCalls = 0;
+    const mockDeps: import("../src/agent").AgentDeps = {
+      getSnapshot: async () => ({
+        country: "IN",
+        running: false,
+        progress: { phase: "idle", item: null, note: "", runId: null },
+        accounts: { total: 0, readyCount: 0, usedCount: 0, disabledCount: 0, exhaustedCount: 0, needsLoginCount: 0, activeAccountId: null, nextAccountId: null, rotateAfterNewGeneration: true, accounts: [] },
+        instagram: { connected: true, username: "aurnecom", igUserId: "1", brand: "aurnecom", error: null },
+        library: [],
+        scrapes: [],
+      }),
+      addAccounts: async () => ({ added: 0, skipped: 0, accounts: [], nextAccountId: null } as any),
+      manageAccount: async () => ({ message: "ok", pool: {} as any }),
+      scrapeAsin: async () => {
+        scrapeCalls += 1;
+        return {} as any;
+      },
+      writeCaption: async ({ asin, mode }) => {
+        captionCalls += 1;
+        return {
+          text: `Cached ${mode} copy for ${asin}`,
+          cta: `Search ${asin}`,
+          provider: "template",
+          product: "Cached Product",
+          usedScrape: true,
+          scrapeCached: true,
+        };
+      },
+      startGeneration: async () => ({ queued: true, asin: "B0", accountLabel: null, accountEmail: null }),
+      publishAsin: async () => ({ runId: "r", asin: "B0", published: [], captions: [] }),
+      runPipeline: async () => ({ stage: "published_existing", runId: "r", asin: "B0", published: [] }),
+    };
+
+    const reply = await agent.runChatTurn(
+      [{ id: "c1", role: "user", text: "Write a reel caption for B0CACHED01", createdAt: new Date().toISOString() }],
+      mockDeps,
+    );
+    expect(reply.provider).toBe("router");
+    expect(scrapeCalls).toBe(0);
+    expect(captionCalls).toBe(1);
+    expect(reply.text).toContain("reused cached ASIN info");
+    expect(reply.text).toContain("Cached reel copy for B0CACHED01");
+  });
 });
