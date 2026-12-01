@@ -52,14 +52,27 @@ import {
   fetchCommenterName,
   fetchPublishedReels,
   fetchReelComments,
+  mapWithConcurrency,
   publishToInstagram,
   replyToComment,
   resolveAccount,
+  searchIgAudio,
   sendCommentPrivateReply,
   type DmCapabilities,
   type PublishedReel,
 } from "./instagram";
 import { publicUrl, toJpegs } from "./mediahost";
+import {
+  findFfmpeg,
+  INSTRUMENTAL_PRESETS,
+  listUploadedAudio,
+  readMusicAsset,
+  renderCarouselSlideshowVideo,
+  renderCoverSlideWithAudio,
+  resolveMusicAudioPath,
+  saveUploadedAudio,
+  type CarouselMusicOption,
+} from "./audio";
 import { runChatTurn, type AgentDeps, type ChatMessage, type PublishMode, type PublishResult } from "./agent";
 import {
   deleteAutoDmRule,
@@ -355,6 +368,10 @@ function snapshotState() {
     concurrency: maxConcurrency,
     jobs: jobs.map(toPublicJob),
     progress: currentProgress(),
+    publishConcurrency: maxPublishConcurrency,
+    publishActiveCount: publishJobs.filter((j) => j.phase === "running").length,
+    publishQueuedCount: publishJobs.filter((j) => j.phase === "queued").length,
+    publishJobs: publishJobs.map(toPublicPublishJob),
   };
 }
 
@@ -387,6 +404,8 @@ type PublishedEntry = {
   permalink: string | null;
   files: string[];
   caption: string;
+  musicTitle?: string | null;
+  musicDelivery?: string | null;
 };
 
 type FileInfo = {
@@ -663,8 +682,75 @@ const brandName = () => (process.env.IG_BRAND ?? "").trim().replace(/^@/, "") ||
 let igCache: { at: number; status: IgStatus } | null = null;
 let dmCapCache: { at: number; caps: DmCapabilities } | null = null;
 let reelsCache: { at: number; igUserId: string; reels: PublishedReel[] } | null = null;
-let publishing = false;
 let dmRunning = false;
+
+type PublishJob = {
+  id: string;
+  runId: string;
+  runDir: string;
+  asin: string;
+  mode: "carousel" | "reel";
+  effectiveMode: "carousel" | "reel";
+  files: string[];
+  caption: string;
+  music: CarouselMusicOption | null;
+  autoDmEnabled: boolean;
+  phase: "queued" | "running" | "done" | "error";
+  stage: string;
+  error: string | null;
+  mediaId: string | null;
+  permalink: string | null;
+  username: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+};
+
+let maxPublishConcurrency = 3;
+let publishJobs: PublishJob[] = [];
+const activePublishKeys = new Set<string>();
+const publishWaiters = new Map<string, Array<(job: PublishJob) => void>>();
+const runDirLocks = new Map<string, Promise<unknown>>();
+
+function toPublicPublishJob(job: PublishJob) {
+  return {
+    id: job.id,
+    runId: job.runId,
+    asin: job.asin,
+    mode: job.mode,
+    effectiveMode: job.effectiveMode,
+    files: job.files,
+    musicTitle: job.music && job.music.source !== "none" ? job.music.title || job.music.presetId || job.music.uploadName || "Instrumental" : null,
+    musicDelivery: job.music && job.music.source !== "none" ? job.music.delivery : null,
+    phase: job.phase,
+    stage: job.stage,
+    error: job.error,
+    mediaId: job.mediaId,
+    permalink: job.permalink,
+    username: job.username,
+    createdAt: job.createdAt,
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt,
+  };
+}
+
+function broadcastPublishJobs() {
+  broadcast("publishJobs", {
+    publishConcurrency: maxPublishConcurrency,
+    activeCount: publishJobs.filter((j) => j.phase === "running").length,
+    queuedCount: publishJobs.filter((j) => j.phase === "queued").length,
+    jobs: publishJobs.map(toPublicPublishJob),
+  });
+}
+
+function withRunDirLock<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+  const prev = runDirLocks.get(dir) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  runDirLocks.set(dir, next);
+  return next.finally(() => {
+    if (runDirLocks.get(dir) === next) runDirLocks.delete(dir);
+  });
+}
 
 async function igStatus(refresh = false): Promise<IgStatus> {
   const token = (process.env.META_ACCESS_TOKEN ?? "").trim();
@@ -753,14 +839,317 @@ async function resolveReelContext(runDir: string, runId: string, caption = "") {
   return { asin, market, scraped, link };
 }
 
-/** Prepare media, host it publicly, then hand it to Instagram. */
-async function publishPost(body: Record<string, unknown>) {
-  if (publishing) throw new HttpError(409, "A publish is already running");
+function parseMusicOption(raw: unknown): CarouselMusicOption | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const srcRaw = String(obj.source ?? "none").trim().toLowerCase();
+  if (srcRaw !== "ig" && srcRaw !== "preset" && srcRaw !== "upload") return null;
+  const delivery = obj.delivery === "slideshow_reel" ? "slideshow_reel" : "carousel_slide1";
+  const audioId = typeof obj.audioId === "string" && obj.audioId.trim() ? obj.audioId.trim() : null;
+  const presetId = typeof obj.presetId === "string" && obj.presetId.trim() ? obj.presetId.trim() : null;
+  const uploadName = typeof obj.uploadName === "string" && obj.uploadName.trim() ? obj.uploadName.trim() : null;
+  const downloadUrl = typeof obj.downloadUrl === "string" && obj.downloadUrl.trim() ? obj.downloadUrl.trim() : null;
+  const title = typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : null;
+  const artist = typeof obj.artist === "string" && obj.artist.trim() ? obj.artist.trim() : null;
+  const slideDurationSec =
+    typeof obj.slideDurationSec === "number" && Number.isFinite(obj.slideDurationSec)
+      ? Math.max(1.8, Math.min(8, obj.slideDurationSec))
+      : undefined;
+  return {
+    source: srcRaw,
+    delivery,
+    audioId,
+    presetId,
+    uploadName,
+    downloadUrl,
+    title,
+    artist,
+    slideDurationSec,
+  };
+}
 
+function notifyPublishWaiters(job: PublishJob) {
+  const arr = publishWaiters.get(job.id);
+  if (!arr) return;
+  publishWaiters.delete(job.id);
+  for (const resolve of arr) resolve(job);
+}
+
+function waitForPublishJob(jobId: string): Promise<PublishJob> {
+  const cur = publishJobs.find((j) => j.id === jobId);
+  if (cur && (cur.phase === "done" || cur.phase === "error")) {
+    return Promise.resolve(cur);
+  }
+  return new Promise((resolve) => {
+    const arr = publishWaiters.get(jobId) ?? [];
+    arr.push(resolve);
+    publishWaiters.set(jobId, arr);
+  });
+}
+
+function trimPublishJobs() {
+  const active = publishJobs.filter((j) => j.phase === "queued" || j.phase === "running");
+  const finished = publishJobs.filter((j) => j.phase === "done" || j.phase === "error").slice(-24);
+  publishJobs = [...finished, ...active];
+}
+
+async function autoEnableReelAutoDm(params: {
+  runDir: string;
+  runId: string;
+  caption: string;
+  mediaId: string;
+  permalink: string | null;
+  username: string;
+}) {
+  reelsCache = null;
+  const ctx = await resolveReelContext(params.runDir, params.runId, params.caption);
+  if (ctx.asin && ctx.link) {
+    try {
+      const existing = loadAutoDmState(OUT_ROOT).rules[params.mediaId];
+      if (!existing) {
+        upsertAutoDmRule(OUT_ROOT, {
+          mediaId: params.mediaId,
+          permalink: params.permalink ?? null,
+          asin: ctx.asin,
+          link: ctx.link,
+          defaultLink: ctx.link,
+          country: ctx.market,
+          enabled: true,
+        });
+        const draft = await writeDmReplies({
+          asin: ctx.asin,
+          product: ctx.scraped?.summary?.title ?? undefined,
+          reelCaption: params.caption,
+          brand: params.username || brandName(),
+          marketplace: ctx.market,
+          scrape: ctx.scraped,
+          count: 2,
+        }).catch(() => null);
+        if (draft) {
+          upsertAutoDmRule(OUT_ROOT, {
+            mediaId: params.mediaId,
+            permalink: params.permalink ?? null,
+            asin: ctx.asin,
+            link: ctx.link,
+            defaultLink: ctx.link,
+            country: ctx.market,
+            variations: draft.variations,
+            commentReplies: draft.commentReplies,
+            enabled: true,
+          });
+        }
+        log("info", `Auto-DM enabled for new Reel ${params.mediaId} (${ctx.asin} → ${ctx.link})`);
+      }
+    } catch (dmErr) {
+      log("warn", `Auto-DM rule creation failed: ${(dmErr as Error).message}`);
+    }
+  }
+  void autoDmPayload().then((payload) => broadcast("autodm", payload)).catch(() => {});
+  await syncAutoDmToCloud().catch(() => {});
+}
+
+async function executePublishJob(job: PublishJob) {
+  const token = (process.env.META_ACCESS_TOKEN ?? "").trim();
+  if (!token) throw new HttpError(400, "Connect an Instagram account first");
+  const account = await resolveAccount(token, (process.env.META_IG_USER_ID ?? "").trim() || undefined).catch((err) => {
+    throw new HttpError(400, (err as Error).message);
+  });
+
+  const setStage = (stage: string) => {
+    job.stage = stage;
+    broadcast("publish", { jobId: job.id, asin: job.asin, mode: job.mode, text: `[${job.asin}] ${stage}` });
+    broadcastPublishJobs();
+  };
+
+  const resolvedFiles: { file: string; isVideo: boolean }[] = [];
+  for (const name of job.files) {
+    const file = resolveSafeSubpath(job.runDir, name, 1, 2);
+    if (!file) throw new HttpError(400, `Bad file name: ${name}`);
+    if (!existsSync(file)) throw new HttpError(404, `Missing file ${name}`);
+    resolvedFiles.push({ file, isVideo: VIDEO_EXT.has(path.extname(name).toLowerCase()) });
+  }
+
+  const imageFiles = resolvedFiles.filter((r) => !r.isVideo).map((r) => r.file);
+  let preparedImages: string[] = [];
+  if (imageFiles.length > 0) {
+    setStage(`Preparing ${imageFiles.length} image(s) for Instagram`);
+    preparedImages = await toJpegs(imageFiles);
+  }
+
+  let media: { url: string; kind: "image" | "video" }[] = [];
+  let effectiveMode: "carousel" | "reel" = job.mode;
+  let attachAudioId: string | null = null;
+  const music = job.music;
+
+  if (job.mode === "carousel" && music && music.source !== "none") {
+    const label = music.title || music.presetId || music.uploadName || "Instrumental";
+    const audioPath = await resolveMusicAudioPath(OUT_ROOT, music);
+    if (!audioPath && !(music.delivery === "slideshow_reel" && music.source === "ig" && music.audioId)) {
+      throw new HttpError(400, `Could not load audio track "${label}"`);
+    }
+
+    if (music.delivery === "slideshow_reel") {
+      setStage(`Rendering musical slideshow Reel with "${label}"`);
+      const videoFile = await renderCarouselSlideshowVideo({
+        outRoot: OUT_ROOT,
+        imagePaths: preparedImages,
+        audioPath,
+        slideSec: music.slideDurationSec,
+      });
+      setStage("Uploading slideshow Reel to public host");
+      const url = await publicUrl(videoFile, job.runId, OUT_ROOT);
+      media = [{ url, kind: "video" }];
+      effectiveMode = "reel";
+      job.effectiveMode = "reel";
+      if (music.source === "ig" && music.audioId && !token.startsWith("IG")) {
+        attachAudioId = music.audioId;
+      }
+    } else {
+      if (!audioPath) {
+        throw new HttpError(400, "Selected IG track has no preview stream available — pick another track or Built-in Instrumental.");
+      }
+      setStage(`Mixing "${label}" into slide 1 of Carousel`);
+      const coverVideo = await renderCoverSlideWithAudio({
+        outRoot: OUT_ROOT,
+        imagePath: preparedImages[0],
+        audioPath,
+        durationSec: 8,
+      });
+      const uploadTargets: Array<{ file: string; kind: "image" | "video" }> = [
+        { file: coverVideo, kind: "video" },
+        ...preparedImages.slice(1).map((img) => ({ file: img, kind: "image" as const })),
+      ];
+      let uploaded = 0;
+      setStage(`Uploading ${uploadTargets.length} carousel items in parallel`);
+      media = await mapWithConcurrency(uploadTargets, 4, async (item) => {
+        const url = await publicUrl(item.file, job.runId, OUT_ROOT);
+        uploaded += 1;
+        setStage(`Uploaded ${uploaded}/${uploadTargets.length} items to public host`);
+        return { url, kind: item.kind };
+      });
+    }
+  } else {
+    let imgIdx = 0;
+    const uploadTargets = resolvedFiles.map((entry) => ({
+      file: entry.isVideo ? entry.file : preparedImages[imgIdx++],
+      kind: (entry.isVideo ? "video" : "image") as "image" | "video",
+    }));
+    let uploaded = 0;
+    if (uploadTargets.length > 1) {
+      setStage(`Uploading ${uploadTargets.length} items to public host in parallel`);
+    } else {
+      setStage("Uploading media to public host");
+    }
+    media = await mapWithConcurrency(uploadTargets, 4, async (item) => {
+      const url = await publicUrl(item.file, job.runId, OUT_ROOT);
+      uploaded += 1;
+      setStage(`Uploaded ${uploaded}/${uploadTargets.length} item(s) to public host`);
+      return { url, kind: item.kind };
+    });
+  }
+
+  let result: { mediaId: string; permalink: string | null };
+  try {
+    result = await publishToInstagram({
+      token,
+      igUserId: account.igUserId,
+      caption: job.caption,
+      media,
+      audioId: attachAudioId,
+      audioVolume: 100,
+      videoVolume: 0,
+      onStage: setStage,
+    });
+  } catch (err) {
+    const msg = (err as Error).message;
+    if (/\(190|expired|session|OAuth/i.test(msg)) igCache = null;
+    // If Meta rejects native audio_configuration on a slideshow video, fall back to the muxed video audio seamlessly.
+    if (attachAudioId && /audio|100|2207|parameter|not supported/i.test(msg)) {
+      log("warn", `[${job.asin}] IG audio_configuration fallback to embedded audio: ${msg}`);
+      result = await publishToInstagram({
+        token,
+        igUserId: account.igUserId,
+        caption: job.caption,
+        media,
+        onStage: setStage,
+      });
+    } else {
+      throw err;
+    }
+  }
+
+  const musicLabel = music && music.source !== "none" ? music.title || music.presetId || music.uploadName || "Instrumental" : null;
+  await withRunDirLock(job.runDir, async () => {
+    const history = await readPublished(job.runDir);
+    history.unshift({
+      publishedAt: new Date().toISOString(),
+      mode: effectiveMode,
+      username: account.username,
+      mediaId: result.mediaId,
+      permalink: result.permalink,
+      files: job.files,
+      caption: job.caption.slice(0, 2200),
+      ...(musicLabel ? { musicTitle: musicLabel, musicDelivery: music?.delivery ?? null } : {}),
+    });
+    await writeFile(path.join(job.runDir, "published.json"), `${JSON.stringify(history, null, 2)}\n`, "utf8").catch(() => {});
+  });
+
+  broadcast("results");
+  if (effectiveMode === "reel" && job.autoDmEnabled) {
+    await autoEnableReelAutoDm({
+      runDir: job.runDir,
+      runId: job.runId,
+      caption: job.caption,
+      mediaId: result.mediaId,
+      permalink: result.permalink,
+      username: account.username,
+    });
+  }
+
+  job.mediaId = result.mediaId;
+  job.permalink = result.permalink;
+  job.username = account.username;
+  job.phase = "done";
+  job.stage = `Posted ${effectiveMode} to @${account.username} ✓`;
+  job.finishedAt = new Date().toISOString();
+  log("ok", `Posted ${effectiveMode} (${job.asin}) to @${account.username}${result.permalink ? ` → ${result.permalink}` : ""}`);
+  broadcastPublishJobs();
+}
+
+function pumpPublishQueue() {
+  while (publishJobs.filter((j) => j.phase === "running").length < maxPublishConcurrency) {
+    const next = publishJobs.find((j) => j.phase === "queued");
+    if (!next) break;
+    next.phase = "running";
+    next.startedAt = new Date().toISOString();
+    next.stage = "Starting publish worker…";
+    broadcastPublishJobs();
+
+    const key = `${next.runId}:${next.mode}`;
+    void executePublishJob(next)
+      .catch((err) => {
+        next.phase = "error";
+        next.error = (err as Error).message;
+        next.stage = next.error;
+        next.finishedAt = new Date().toISOString();
+        log("error", `Publish ${next.asin} (${next.mode}) failed: ${next.error}`);
+      })
+      .finally(() => {
+        activePublishKeys.delete(key);
+        trimPublishJobs();
+        broadcastPublishJobs();
+        notifyPublishWaiters(next);
+        pumpPublishQueue();
+      });
+  }
+}
+
+function enqueuePublishJob(body: Record<string, unknown>): PublishJob {
   const runId = String(body.runId ?? "").trim();
   const names = Array.isArray(body.files) ? body.files.filter((f): f is string => typeof f === "string") : [];
   const caption = String(body.caption ?? "").trim();
   const mode: "carousel" | "reel" = body.mode === "reel" ? "reel" : "carousel";
+  const music = mode === "carousel" ? parseMusicOption(body.music) : null;
 
   const runDir = resolveSafeSubpath(OUT_ROOT, runId, 1, 2);
   if (!runDir) throw new HttpError(400, "Pick a generation first");
@@ -778,119 +1167,188 @@ async function publishPost(body: Record<string, unknown>) {
     }
   }
   if (!caption) throw new HttpError(400, "Add a caption before posting");
+  if (!(process.env.META_ACCESS_TOKEN ?? "").trim()) throw new HttpError(400, "Connect an Instagram account first");
 
-  const token = (process.env.META_ACCESS_TOKEN ?? "").trim();
-  if (!token) throw new HttpError(400, "Connect an Instagram account first");
-  const account = await resolveAccount(token, (process.env.META_IG_USER_ID ?? "").trim() || undefined).catch((err) => {
-    throw new HttpError(400, (err as Error).message);
+  const key = `${runId}:${mode}`;
+  if (activePublishKeys.has(key)) {
+    throw new HttpError(409, `${runId} (${mode}) is already queued or publishing`);
+  }
+
+  const asin = String(body.asin ?? "").trim().toUpperCase() || extractAsinFromText(runId) || path.basename(path.dirname(runDir)) || runId;
+  const job: PublishJob = {
+    id: `pub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    runId,
+    runDir,
+    asin,
+    mode,
+    effectiveMode: music && music.source !== "none" && music.delivery === "slideshow_reel" ? "reel" : mode,
+    files: names,
+    caption,
+    music,
+    autoDmEnabled: body.autoDmEnabled !== false,
+    phase: "queued",
+    stage: "Queued for Instagram…",
+    error: null,
+    mediaId: null,
+    permalink: null,
+    username: null,
+    createdAt: new Date().toISOString(),
+    startedAt: null,
+    finishedAt: null,
+  };
+
+  activePublishKeys.add(key);
+  publishJobs.push(job);
+  trimPublishJobs();
+  broadcastPublishJobs();
+  pumpPublishQueue();
+  return job;
+}
+
+/** Queues & awaits a post publish to Instagram; supports concurrent parallel calls across ASINs & modes. */
+async function publishPost(body: Record<string, unknown>) {
+  const job = enqueuePublishJob(body);
+  const done = await waitForPublishJob(job.id);
+  if (done.phase === "error") {
+    throw new HttpError(500, done.error || "Instagram publish failed");
+  }
+  return {
+    mediaId: done.mediaId!,
+    permalink: done.permalink,
+    mode: done.effectiveMode,
+    requestedMode: done.mode,
+    username: done.username!,
+    jobId: done.id,
+  };
+}
+
+type BatchPublishInputItem = {
+  runId?: string;
+  asin?: string;
+  mode?: PublishMode;
+  files?: string[];
+  caption?: string;
+  useApify?: boolean;
+  music?: CarouselMusicOption | null;
+};
+
+/** Queues multiple ASINs / modes onto the parallel Instagram publishing pool (up to 5 concurrently). */
+async function publishBatchQueue(params: {
+  items: BatchPublishInputItem[];
+  concurrency?: unknown;
+  defaultMusic?: CarouselMusicOption | null;
+  useApify?: boolean;
+}) {
+  if (params.concurrency !== undefined) {
+    maxPublishConcurrency = clampConcurrency(params.concurrency, maxPublishConcurrency);
+  }
+  if (!(process.env.META_ACCESS_TOKEN ?? "").trim()) {
+    throw new HttpError(400, "Connect an Instagram account first before batch publishing");
+  }
+
+  const library = buildLibrary(await listRuns());
+  const byRunId = new Map<string, { asin: string; carousels: FileInfo[]; reels: FileInfo[] }>();
+  const latestByAsin = new Map<string, { runId: string; asin: string; carousels: FileInfo[]; reels: FileInfo[] }>();
+  for (const entry of library) {
+    const first = entry.generations[0];
+    if (first) {
+      latestByAsin.set(entry.asin.toUpperCase(), {
+        runId: first.runId,
+        asin: entry.asin,
+        carousels: first.carousels,
+        reels: first.reels,
+      });
+    }
+    for (const gen of entry.generations) {
+      byRunId.set(gen.runId, { asin: entry.asin, carousels: gen.carousels, reels: gen.reels });
+    }
+  }
+
+  const skipped: Array<{ asin: string; reason: string }> = [];
+  const preparedSpecs: Array<{
+    runId: string;
+    asin: string;
+    mode: PublishMode;
+    files: string[];
+    caption: string;
+    music: CarouselMusicOption | null;
+    useApify: boolean;
+  }> = [];
+
+  for (const raw of params.items) {
+    const mode: PublishMode = raw.mode === "reel" ? "reel" : "carousel";
+    const asinKey = String(raw.asin ?? "").trim().toUpperCase();
+    const resolved =
+      (raw.runId ? byRunId.get(raw.runId.trim()) : undefined) ??
+      (asinKey ? latestByAsin.get(asinKey) : undefined);
+    const runId = raw.runId?.trim() || resolved?.asin ? (raw.runId?.trim() || (latestByAsin.get(asinKey)?.runId ?? "")) : "";
+    const asin = resolved?.asin || asinKey || extractAsinFromText(runId) || "POST";
+    if (!runId) {
+      skipped.push({ asin, reason: "No generated content found" });
+      continue;
+    }
+    const files =
+      Array.isArray(raw.files) && raw.files.length > 0
+        ? raw.files
+        : mode === "reel"
+          ? resolved?.reels[0]?.name
+            ? [resolved.reels[0].name]
+            : []
+          : (resolved?.carousels ?? []).slice(0, MAX_CAROUSEL).map((c) => c.name);
+    if (files.length === 0) {
+      skipped.push({ asin, reason: `No ${mode === "reel" ? "reel video" : "carousel images"} found` });
+      continue;
+    }
+    const music = mode === "carousel" ? raw.music ?? params.defaultMusic ?? null : null;
+    preparedSpecs.push({
+      runId,
+      asin,
+      mode,
+      files,
+      caption: typeof raw.caption === "string" ? raw.caption.trim() : "",
+      music,
+      useApify: raw.useApify ?? params.useApify ?? true,
+    });
+  }
+
+  // Generate any missing captions concurrently (up to 3 in parallel) before queueing IG uploads.
+  const captionJobs = await mapWithConcurrency(preparedSpecs, 3, async (spec) => {
+    if (spec.caption) return spec;
+    const targetMode: PublishMode = spec.mode === "carousel" && spec.music?.source !== "none" && spec.music?.delivery === "slideshow_reel" ? "reel" : spec.mode;
+    const cap = await draftCaption({
+      asin: spec.asin,
+      runId: spec.runId,
+      count: spec.files.length,
+      mode: targetMode,
+      useApify: spec.useApify,
+    });
+    return { ...spec, caption: cap.text };
   });
 
-  publishing = true;
-  try {
-    const resolvedFiles: { file: string; isVideo: boolean }[] = [];
-    for (const name of names) {
-      const file = resolveSafeSubpath(runDir, name, 1, 2);
-      if (!file) throw new HttpError(400, `Bad file name: ${name}`);
-      if (!existsSync(file)) throw new HttpError(404, `Missing file ${name}`);
-      resolvedFiles.push({ file, isVideo: VIDEO_EXT.has(path.extname(name).toLowerCase()) });
+  const queuedJobs: PublishJob[] = [];
+  for (const spec of captionJobs) {
+    try {
+      const job = enqueuePublishJob({
+        runId: spec.runId,
+        asin: spec.asin,
+        mode: spec.mode,
+        files: spec.files,
+        caption: spec.caption,
+        music: spec.music,
+      });
+      queuedJobs.push(job);
+    } catch (err) {
+      skipped.push({ asin: spec.asin, reason: (err as Error).message });
     }
-
-    const imageFiles = resolvedFiles.filter((r) => !r.isVideo).map((r) => r.file);
-    let preparedImages: string[] = [];
-    if (imageFiles.length > 0) {
-      broadcast("publish", { text: `Preparing ${imageFiles.length} image(s) for Instagram` });
-      preparedImages = await toJpegs(imageFiles);
-    }
-
-    let imgIdx = 0;
-    const media: { url: string; kind: "image" | "video" }[] = [];
-    for (const [index, entry] of resolvedFiles.entries()) {
-      const prepared = entry.isVideo ? entry.file : preparedImages[imgIdx++];
-      broadcast("publish", { text: `Uploading item ${index + 1}/${names.length} to a public host` });
-      const url = await publicUrl(prepared, runId, OUT_ROOT);
-      media.push({ url, kind: entry.isVideo ? "video" : "image" });
-    }
-
-    const result = await publishToInstagram({
-      token,
-      igUserId: account.igUserId,
-      caption,
-      media,
-      onStage: (text) => broadcast("publish", { text }),
-    }).catch((err) => {
-      if (/\(190|expired|session|OAuth/i.test((err as Error).message)) igCache = null;
-      throw err;
-    });
-
-    const history = await readPublished(runDir);
-    history.unshift({
-      publishedAt: new Date().toISOString(),
-      mode,
-      username: account.username,
-      mediaId: result.mediaId,
-      permalink: result.permalink,
-      files: names,
-      caption: caption.slice(0, 2200),
-    });
-    await writeFile(path.join(runDir, "published.json"), `${JSON.stringify(history, null, 2)}\n`, "utf8").catch(() => {});
-
-    broadcast("results");
-    if (mode === "reel") {
-      reelsCache = null;
-      // Auto-create & enable an ASIN-linked Auto-DM rule for every newly published Reel,
-      // then enhance with AI variations and push to the 24/7 Cloudflare Worker immediately.
-      if (body.autoDmEnabled !== false) {
-        const ctx = await resolveReelContext(runDir, runId, caption);
-        if (ctx.asin && ctx.link) {
-          try {
-            const existing = loadAutoDmState(OUT_ROOT).rules[result.mediaId];
-            if (!existing) {
-              upsertAutoDmRule(OUT_ROOT, {
-                mediaId: result.mediaId,
-                permalink: result.permalink ?? null,
-                asin: ctx.asin,
-                link: ctx.link,
-                defaultLink: ctx.link,
-                country: ctx.market,
-                enabled: true,
-              });
-              const draft = await writeDmReplies({
-                asin: ctx.asin,
-                product: ctx.scraped?.summary?.title ?? undefined,
-                reelCaption: caption,
-                brand: account.username || brandName(),
-                marketplace: ctx.market,
-                scrape: ctx.scraped,
-                count: 2,
-              }).catch(() => null);
-              if (draft) {
-                upsertAutoDmRule(OUT_ROOT, {
-                  mediaId: result.mediaId,
-                  permalink: result.permalink ?? null,
-                  asin: ctx.asin,
-                  link: ctx.link,
-                  defaultLink: ctx.link,
-                  country: ctx.market,
-                  variations: draft.variations,
-                  commentReplies: draft.commentReplies,
-                  enabled: true,
-                });
-              }
-              log("info", `Auto-DM enabled for new Reel ${result.mediaId} (${ctx.asin} → ${ctx.link})`);
-            }
-          } catch (dmErr) {
-            log("warn", `Auto-DM rule creation failed: ${(dmErr as Error).message}`);
-          }
-        }
-      }
-      void autoDmPayload().then((payload) => broadcast("autodm", payload)).catch(() => {});
-      await syncAutoDmToCloud().catch(() => {});
-    }
-    log("ok", `Posted ${mode} to @${account.username}${result.permalink ? ` → ${result.permalink}` : ""}`);
-    return { ...result, mode, username: account.username };
-  } finally {
-    publishing = false;
   }
+
+  return {
+    queuedCount: queuedJobs.length,
+    concurrency: maxPublishConcurrency,
+    skipped,
+    jobs: queuedJobs.map(toPublicPublishJob),
+    allJobs: publishJobs.map(toPublicPublishJob),
+  };
 }
 
 // ---------------------------------------------------------------- amazon scrape
@@ -936,6 +1394,18 @@ async function readJson(req: http.IncomingMessage): Promise<Record<string, unkno
   }
   if (!body.trim()) return {};
   return JSON.parse(body) as Record<string, unknown>;
+}
+
+async function readRawBytes(req: http.IncomingMessage, maxBytes = 26 * 1024 * 1024): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > maxBytes) throw new HttpError(413, `File exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`);
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
 }
 
 async function serveFile(req: http.IncomingMessage, res: http.ServerResponse, file: string, type: string) {
@@ -1817,7 +2287,7 @@ function buildAgentDeps(): AgentDeps {
         concurrency,
       });
     },
-    publishAsin: async ({ asin, modes, caption, useApify = true }) => {
+    publishAsin: async ({ asin, modes, caption, useApify = true, music = null }) => {
       const library = buildLibrary(await listRuns());
       const item = library.find((entry) => entry.asin === asin);
       const gen = item?.generations[0];
@@ -1826,9 +2296,8 @@ function buildAgentDeps(): AgentDeps {
       const ig = await igStatus();
       if (!ig.connected) throw new Error(`Instagram is not connected (${ig.error || "save a token in the sidebar first"}).`);
 
-      const published: PublishResult[] = [];
-      const captions: Awaited<ReturnType<typeof draftCaption>>[] = [];
-      for (const mode of modes) {
+      // Publish all requested modes for this ASIN concurrently via the parallel publish pool.
+      const entries = await mapWithConcurrency(modes, Math.min(maxPublishConcurrency, modes.length), async (mode) => {
         const files =
           mode === "reel"
             ? gen.reels[0]?.name
@@ -1839,22 +2308,61 @@ function buildAgentDeps(): AgentDeps {
           throw new Error(`No ${mode === "reel" ? "reel videos" : "carousel images"} found for ${asin} (${gen.runId}).`);
         }
         let postCaption = (caption ?? "").trim();
+        let drafted: Awaited<ReturnType<typeof draftCaption>> | null = null;
         if (!postCaption) {
-          const cap = await draftCaption({ asin, runId: gen.runId, count: files.length, mode, useApify });
-          captions.push(cap);
-          postCaption = cap.text;
+          const capMode: PublishMode =
+            mode === "carousel" && music && music.source !== "none" && music.delivery === "slideshow_reel" ? "reel" : mode;
+          drafted = await draftCaption({ asin, runId: gen.runId, count: files.length, mode: capMode, useApify });
+          postCaption = drafted.text;
         }
-        const res = await publishPost({ runId: gen.runId, mode, files, caption: postCaption, asin });
-        published.push({
-          mediaId: res.mediaId,
-          permalink: res.permalink,
+        const res = await publishPost({
+          runId: gen.runId,
           mode,
-          username: res.username,
+          files,
           caption: postCaption,
-          provider: captions[captions.length - 1]?.provider,
+          asin,
+          ...(mode === "carousel" && music ? { music } : {}),
         });
+        return {
+          published: {
+            mediaId: res.mediaId,
+            permalink: res.permalink,
+            mode: res.mode,
+            username: res.username,
+            caption: postCaption,
+            provider: drafted?.provider,
+          } satisfies PublishResult,
+          drafted,
+        };
+      });
+
+      return {
+        runId: gen.runId,
+        asin,
+        published: entries.map((e) => e.published),
+        captions: entries.map((e) => e.drafted).filter((c): c is Awaited<ReturnType<typeof draftCaption>> => Boolean(c)),
+      };
+    },
+    publishBatch: async ({ asins, modes, concurrency, music = null, useApify = true }) => {
+      const library = buildLibrary(await listRuns());
+      const targets =
+        asins && asins.length > 0
+          ? asins
+          : library
+              .filter((e) => e.generations[0] && modes.some((m) => (m === "reel" ? e.generations[0].reels.length > 0 : e.generations[0].carousels.length > 0)))
+              .map((e) => e.asin);
+      const items: BatchPublishInputItem[] = [];
+      for (const a of targets) {
+        for (const mode of modes) {
+          items.push({ asin: a, mode, ...(mode === "carousel" && music ? { music } : {}), useApify });
+        }
       }
-      return { runId: gen.runId, asin, published, captions };
+      const res = await publishBatchQueue({ items, concurrency, defaultMusic: music, useApify });
+      return {
+        queuedCount: res.queuedCount,
+        skipped: res.skipped,
+        jobs: res.jobs.map((j) => ({ id: j.id, asin: j.asin, mode: j.mode, phase: j.phase })),
+      };
     },
     runPipeline: async ({ asin, publishModes, country, prompt }) => {
       const library = buildLibrary(await listRuns());
@@ -2395,7 +2903,99 @@ const server = http.createServer(async (req, res) => {
 
     if (route === "POST /api/instagram/publish") {
       const body = await readJson(req);
+      if (body.wait === false) {
+        const job = enqueuePublishJob(body);
+        return sendJson(res, 202, {
+          queued: true,
+          job: toPublicPublishJob(job),
+          jobs: publishJobs.map(toPublicPublishJob),
+        });
+      }
       return sendJson(res, 200, await publishPost(body));
+    }
+
+    if (route === "POST /api/instagram/publish/batch") {
+      const body = await readJson(req);
+      const items = Array.isArray(body.items) ? (body.items as BatchPublishInputItem[]) : [];
+      if (items.length === 0) return sendJson(res, 400, { error: "Select at least one ASIN post to publish in parallel" });
+      const out = await publishBatchQueue({
+        items,
+        concurrency: body.concurrency,
+        defaultMusic: parseMusicOption(body.defaultMusic),
+        useApify: body.useApify !== false,
+      });
+      return sendJson(res, 202, out);
+    }
+
+    if (route === "GET /api/instagram/publish/jobs") {
+      return sendJson(res, 200, {
+        publishConcurrency: maxPublishConcurrency,
+        activeCount: publishJobs.filter((j) => j.phase === "running").length,
+        queuedCount: publishJobs.filter((j) => j.phase === "queued").length,
+        jobs: publishJobs.map(toPublicPublishJob),
+      });
+    }
+
+    if (route === "POST /api/instagram/publish/concurrency") {
+      const body = await readJson(req);
+      maxPublishConcurrency = clampConcurrency(body.concurrency, maxPublishConcurrency);
+      pumpPublishQueue();
+      broadcastPublishJobs();
+      broadcastState();
+      return sendJson(res, 200, { publishConcurrency: maxPublishConcurrency, jobs: publishJobs.map(toPublicPublishJob) });
+    }
+
+    if (route === "GET /api/audio/presets") {
+      const [ffmpegPath, uploads] = await Promise.all([findFfmpeg(), listUploadedAudio(OUT_ROOT)]);
+      return sendJson(res, 200, {
+        ffmpegAvailable: Boolean(ffmpegPath),
+        presets: INSTRUMENTAL_PRESETS.map((p) => ({
+          ...p,
+          url: `/api/audio/file/presets/${encodeURIComponent(`${p.id}.m4a`)}`,
+        })),
+        uploads,
+      });
+    }
+
+    if (route === "GET /api/audio/search") {
+      const q = url.searchParams.get("q") ?? "instrumental";
+      const ig = await igStatus();
+      const token = (process.env.META_ACCESS_TOKEN ?? "").trim();
+      if (!ig.connected || !ig.igUserId || !token) {
+        return sendJson(res, 200, {
+          tracks: [],
+          supported: false,
+          note: "Connect Instagram first to search Instagram's music catalog.",
+        });
+      }
+      const resAudio = await searchIgAudio(token, ig.igUserId, q, 18);
+      return sendJson(res, 200, resAudio);
+    }
+
+    if (route === "POST /api/audio/upload") {
+      const filename = String(req.headers["x-filename"] ?? url.searchParams.get("name") ?? "track.mp3");
+      const bytes = await readRawBytes(req);
+      const saved = await saveUploadedAudio(OUT_ROOT, filename, bytes);
+      log("ok", `Uploaded instrumental audio track ${saved.name}`);
+      return sendJson(res, 200, saved);
+    }
+
+    if (req.method === "GET" && url.pathname.startsWith("/api/audio/file/")) {
+      const tail = url.pathname.slice("/api/audio/file/".length);
+      const parts = tail.split("/").map((p) => decodeURIComponent(p));
+      if (parts.length !== 2 || (parts[0] !== "presets" && parts[0] !== "uploads")) {
+        return sendJson(res, 404, { error: "Not found" });
+      }
+      const asset = await readMusicAsset(OUT_ROOT, parts[0], parts[1]);
+      if (!asset) return sendJson(res, 404, { error: "Audio track not found" });
+      res.writeHead(200, {
+        "content-type": asset.mime,
+        "content-length": String(asset.bytes.byteLength),
+        "accept-ranges": "bytes",
+        "cache-control": "no-store",
+      });
+      res.end(asset.bytes);
+      return;
     }
 
     if (route === "GET /api/accounts") {
@@ -2740,6 +3340,14 @@ const server = http.createServer(async (req, res) => {
       res.write(": connected\n\n");
       for (const line of logBuffer) res.write(sse("log", line));
       res.write(sse("state", snapshotState()));
+      res.write(
+        sse("publishJobs", {
+          publishConcurrency: maxPublishConcurrency,
+          activeCount: publishJobs.filter((j) => j.phase === "running").length,
+          queuedCount: publishJobs.filter((j) => j.phase === "queued").length,
+          jobs: publishJobs.map(toPublicPublishJob),
+        }),
+      );
       res.write(sse("chat", { messages: loadChat(), busy: chatBusy, pipeline: activePipeline }));
       clients.add(res);
 

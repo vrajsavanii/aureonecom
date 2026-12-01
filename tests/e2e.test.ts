@@ -462,7 +462,19 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
 
     serverProc = Bun.spawn([BUN_BIN, "run", "src/server.ts"], {
       cwd: sandbox,
-      env: { ...process.env, PORT: String(port), PIXII_HEADLESS: "1", META_ACCESS_TOKEN: "", GEMINI_API_KEY: "", GROQ_API_KEY: "", APIFY_TOKEN: "" },
+      env: {
+        ...process.env,
+        PORT: String(port),
+        PIXII_HEADLESS: "1",
+        META_ACCESS_TOKEN: "",
+        META_IG_USER_ID: "",
+        CLOUDFLARE_WORKER_URL: "",
+        CLOUDFLARE_WORKER_ADMIN_KEY: "",
+        ADMIN_API_KEY: "",
+        GEMINI_API_KEY: "",
+        GROQ_API_KEY: "",
+        APIFY_TOKEN: "",
+      },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -1167,4 +1179,242 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
       });
     }
   }, 120_000);
+
+  test("Parallel Instagram publishing & Carousel instrumental music presets/delivery work end-to-end", async () => {
+    const pubBox = await createIsolatedProject();
+    await mkdir(path.join(pubBox, "out", "B0PARPUB01", "20261201-100000", "carousels"), { recursive: true });
+    await mkdir(path.join(pubBox, "out", "B0PARPUB01", "20261201-100000", "reels"), { recursive: true });
+    await mkdir(path.join(pubBox, "out", "B0PARPUB02", "20261201-100500", "carousels"), { recursive: true });
+
+    await writeFile(path.join(pubBox, "out", "B0PARPUB01", "20261201-100000", "meta.json"), JSON.stringify({ asin: "B0PARPUB01", country: "IN" }));
+    await writeFile(path.join(pubBox, "out", "B0PARPUB01", "20261201-100000", "carousels", "01.jpg"), assets.jpg);
+    await writeFile(path.join(pubBox, "out", "B0PARPUB01", "20261201-100000", "carousels", "02.jpg"), assets.jpg);
+    await writeFile(path.join(pubBox, "out", "B0PARPUB01", "20261201-100000", "reels", "01-reel.mp4"), assets.mp4);
+
+    await writeFile(path.join(pubBox, "out", "B0PARPUB02", "20261201-100500", "meta.json"), JSON.stringify({ asin: "B0PARPUB02", country: "IN" }));
+    await mkdir(path.join(pubBox, "out", "B0PARPUB02", "20261201-100500", "reels"), { recursive: true });
+    await writeFile(path.join(pubBox, "out", "B0PARPUB02", "20261201-100500", "carousels", "01.jpg"), assets.jpg);
+    await writeFile(path.join(pubBox, "out", "B0PARPUB02", "20261201-100500", "carousels", "02.jpg"), assets.jpg);
+    await writeFile(path.join(pubBox, "out", "B0PARPUB02", "20261201-100500", "reels", "01-reel.mp4"), assets.mp4);
+
+    // Mock Meta Graph API + Public Media Host server on localhost
+    let activeMetaPublishes = 0;
+    let maxConcurrentMetaPublishes = 0;
+    let seq = 0;
+    const publishedPayloads: Array<{ mediaType: string; children?: string; audioConfig?: string }> = [];
+
+    const mockMeta = http.createServer(async (req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (u.pathname.startsWith("/public/")) {
+        res.writeHead(200, { "content-type": u.pathname.endsWith(".mp4") ? "video/mp4" : "image/jpeg" });
+        res.end(Buffer.from("ok"));
+        return;
+      }
+      let raw = "";
+      for await (const c of req) raw += c;
+      const form = new URLSearchParams(raw);
+
+      if (u.pathname === "/v23.0/17841422567308341") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ username: "aurnecom", followers_count: 100 }));
+        return;
+      }
+      if (u.pathname === "/v23.0/ig_audio") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            audio: [
+              { audio_id: "ig_inst_99", title: "Sunset Acoustic (Instrumental)", display_artist: "Indie", duration_in_ms: 90000, download_url: "" },
+            ],
+          }),
+        );
+        return;
+      }
+      if (u.pathname.endsWith("/17841422567308341/media")) {
+        if (req.method === "GET") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ data: [] }));
+          return;
+        }
+        seq += 1;
+        const mType = form.get("media_type") || "IMAGE";
+        const isChild = form.get("is_carousel_item") === "true";
+        if (!isChild) {
+          activeMetaPublishes += 1;
+          maxConcurrentMetaPublishes = Math.max(maxConcurrentMetaPublishes, activeMetaPublishes);
+          await new Promise((r) => setTimeout(r, 120));
+          activeMetaPublishes -= 1;
+          publishedPayloads.push({
+            mediaType: mType,
+            children: form.get("children") || undefined,
+            audioConfig: form.get("audio_configuration") || undefined,
+          });
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: `cont_${seq}` }));
+        return;
+      }
+      if (u.searchParams.get("fields")?.includes("status_code")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ status_code: "FINISHED" }));
+        return;
+      }
+      if (u.pathname.endsWith("/17841422567308341/media_publish")) {
+        activeMetaPublishes += 1;
+        maxConcurrentMetaPublishes = Math.max(maxConcurrentMetaPublishes, activeMetaPublishes);
+        await new Promise((r) => setTimeout(r, 400));
+        activeMetaPublishes -= 1;
+        seq += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: `pub_ig_${seq}` }));
+        return;
+      }
+      if (u.searchParams.get("fields")?.includes("permalink")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ permalink: `https://instagram.com/p/${u.pathname.split("/").pop()}` }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [] }));
+    });
+
+    await new Promise<void>((resolve) => mockMeta.listen(0, "127.0.0.1", resolve));
+    const metaPort = (mockMeta.address() as { port: number }).port;
+    const mockOrigin = `http://127.0.0.1:${metaPort}`;
+
+    const pubPort = await new Promise<number>((resolve) => {
+      const s = http.createServer();
+      s.listen(0, "127.0.0.1", () => {
+        const p = (s.address() as { port: number }).port;
+        s.close(() => resolve(p));
+      });
+    });
+
+    await writeFile(
+      path.join(pubBox, ".env"),
+      `IG_BRAND=aurnecom\nMETA_ACCESS_TOKEN=EAA_MOCK_TOKEN\nMETA_IG_USER_ID=17841422567308341\n`,
+      "utf8",
+    );
+
+    const proc = Bun.spawn([BUN_BIN, "run", "src/server.ts"], {
+      cwd: pubBox,
+      env: {
+        ...process.env,
+        PORT: String(pubPort),
+        META_GRAPH_ORIGIN: mockOrigin,
+        PUBLIC_MEDIA_BASE: `${mockOrigin}/public`,
+        META_ACCESS_TOKEN: "EAA_MOCK_TOKEN",
+        META_IG_USER_ID: "17841422567308341",
+        CLOUDFLARE_WORKER_URL: "",
+        CLOUDFLARE_WORKER_ADMIN_KEY: "",
+        ADMIN_API_KEY: "",
+        META_APP_ID: "",
+        META_APP_SECRET: "",
+        META_VERIFY_TOKEN: "",
+        GEMINI_API_KEY: "",
+        GROQ_API_KEY: "",
+        APIFY_TOKEN: "",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const base = `http://127.0.0.1:${pubPort}`;
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        try {
+          if ((await fetch(`${base}/api/state`)).ok) break;
+        } catch {}
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      // 1. Verify audio presets & IG music catalog search endpoints
+      const presetsRes = await (await fetch(`${base}/api/audio/presets`)).json();
+      expect(presetsRes.ffmpegAvailable).toBe(true);
+      expect(presetsRes.presets.length).toBeGreaterThanOrEqual(4);
+
+      const searchRes = await (await fetch(`${base}/api/audio/search?q=instrumental`)).json();
+      expect(searchRes.supported).toBe(true);
+      expect(searchRes.tracks[0].audioId).toBe("ig_inst_99");
+
+      // 2. Playwright UI check for Parallel Publish controls & Carousel Music Picker
+      const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+      await page.goto(base, { waitUntil: "networkidle" });
+      await page.click('button[data-goto="posts"]');
+      await page.waitForSelector("#viewPosts:not([hidden])");
+      await page.waitForSelector("#pubBatchBar");
+      await page.waitForSelector("#musicBox");
+      await page.click("#musicTabPreset");
+      await page.waitForSelector("#musicPresetPane .mtrack");
+      expect(await page.textContent("#publish")).toContain("Carousel + Song");
+      await page.selectOption("#musicDeliverySel", "slideshow_reel");
+      expect(await page.textContent("#publish")).toContain("Musical Slideshow Reel");
+
+      // 3. Batch Parallel Publish (4 jobs across 2 ASINs: B0PARPUB01 Carousel+Slide1 Music, B0PARPUB01 Reel, B0PARPUB02 Slideshow Reel w/ IG Audio, B0PARPUB02 Reel)
+      const batchRes = await fetch(`${base}/api/instagram/publish/batch`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          concurrency: 4,
+          items: [
+            {
+              asin: "B0PARPUB01",
+              mode: "carousel",
+              caption: "Slide 1 musical carousel",
+              music: { source: "preset", presetId: "lofi-chill", delivery: "carousel_slide1", title: "Warm Lo-Fi Chords" },
+            },
+            {
+              asin: "B0PARPUB01",
+              mode: "reel",
+              caption: "Regular reel parallel",
+            },
+            {
+              asin: "B0PARPUB02",
+              mode: "carousel",
+              caption: "Slideshow musical reel",
+              music: { source: "ig", audioId: "ig_inst_99", delivery: "slideshow_reel", title: "Sunset Acoustic (Instrumental)" },
+            },
+            {
+              asin: "B0PARPUB02",
+              mode: "reel",
+              caption: "Second reel parallel",
+            },
+          ],
+        }),
+      });
+      expect(batchRes.status).toBe(202);
+      const batchJson = await batchRes.json();
+      expect(batchJson.queuedCount).toBe(4);
+
+      // Wait until all 4 parallel publish jobs complete
+      let finalJobs: any[] = [];
+      const pollEnd = Date.now() + 30_000;
+      while (Date.now() < pollEnd) {
+        const st = await (await fetch(`${base}/api/instagram/publish/jobs`)).json();
+        finalJobs = st.jobs;
+        if (finalJobs.length === 4 && finalJobs.every((j: any) => j.phase === "done" || j.phase === "error")) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      expect(finalJobs.every((j) => j.phase === "done")).toBe(true);
+      expect(maxConcurrentMetaPublishes).toBeGreaterThanOrEqual(2);
+      expect(publishedPayloads.some((p) => p.mediaType === "CAROUSEL")).toBe(true);
+      expect(publishedPayloads.some((p) => p.audioConfig?.includes("ig_inst_99"))).toBe(true);
+
+      // Ensure per-runDir lock kept BOTH Carousel and Reel in B0PARPUB01's published.json
+      const pub1 = JSON.parse(await readFile(path.join(pubBox, "out", "B0PARPUB01", "20261201-100000", "published.json"), "utf8"));
+      expect(pub1.length).toBe(2);
+      expect(pub1.map((p: any) => p.mode).sort()).toEqual(["carousel", "reel"]);
+    } finally {
+      await browser.close();
+      proc.kill();
+      await proc.exited.catch(() => {});
+      await new Promise<void>((resolve) => mockMeta.close(() => resolve()));
+      await rm(pubBox, { recursive: true, force: true });
+    }
+  }, 90_000);
 });

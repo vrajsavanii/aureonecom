@@ -11,6 +11,7 @@
  */
 import type { PublicAccountView, PublicPoolSnapshot } from "./accounts";
 import type { ScrapeRecord } from "./amazon";
+import type { CarouselMusicOption } from "./audio";
 import type { CaptionResult } from "./captions";
 
 export type ChatAction = {
@@ -107,7 +108,19 @@ export type AgentDeps = {
     modes: PublishMode[];
     caption?: string;
     useApify?: boolean;
+    music?: CarouselMusicOption | null;
   }) => Promise<{ runId: string; asin: string; published: PublishResult[]; captions: CaptionResult[] }>;
+  publishBatch?: (input: {
+    asins?: string[];
+    modes: PublishMode[];
+    concurrency?: number;
+    music?: CarouselMusicOption | null;
+    useApify?: boolean;
+  }) => Promise<{
+    queuedCount: number;
+    skipped: Array<{ asin: string; reason: string }>;
+    jobs: Array<{ id: string; asin: string; mode: PublishMode; phase: string }>;
+  }>;
   runPipeline: (input: {
     asin: string;
     publishModes: PublishMode[];
@@ -206,7 +219,7 @@ const AGENT_TOOLS: ToolSpec[] = [
   {
     name: "publish_asin_to_instagram",
     description:
-      "Write Apify-grounded AI caption(s) and publish already-generated Carousel images and/or Reel video for an ASIN to the connected Instagram account.",
+      "Write Apify-grounded AI caption(s) and publish already-generated Carousel images and/or Reel video for an ASIN to the connected Instagram account. Carousel + Reel modes publish in parallel.",
     parameters: {
       type: "object",
       properties: {
@@ -217,8 +230,50 @@ const AGENT_TOOLS: ToolSpec[] = [
           description: "Which Instagram formats to post. Default ['carousel'] unless user asks for reel or both.",
         },
         caption: { type: "string", description: "Optional custom caption; leave omitted to auto-generate AI caption from Apify" },
+        instrumentalPreset: {
+          type: "string",
+          enum: ["lofi-chill", "warm-piano", "ambient-zen", "upbeat-acoustic"],
+          description: "Optional built-in instrumental song for Carousel posts",
+        },
+        musicDelivery: {
+          type: "string",
+          enum: ["carousel_slide1", "slideshow_reel"],
+          description: "How carousel instrumental audio should be packaged (carousel_slide1 keeps swipeable Carousel; slideshow_reel converts slides to musical Reel)",
+        },
       },
       required: ["asin"],
+    },
+  },
+  {
+    name: "publish_parallel_batch",
+    description:
+      "Publish multiple generated ASINs to Instagram concurrently in parallel (Carousels, Reels, or both, with optional built-in instrumental music for carousels). Automatically drafts missing AI captions.",
+    parameters: {
+      type: "object",
+      properties: {
+        asins: {
+          type: "array",
+          items: { type: "string" },
+          description: "10-character ASINs to publish in parallel (omit to publish all ready unposted ASINs)",
+        },
+        modes: {
+          type: "array",
+          items: { type: "string", enum: ["carousel", "reel"] },
+          description: "Formats to publish per ASIN (e.g. ['carousel'], ['reel'], or ['carousel','reel'])",
+        },
+        concurrency: { type: "number", description: "Parallel publish workers (1–5, default 3)" },
+        instrumentalPreset: {
+          type: "string",
+          enum: ["lofi-chill", "warm-piano", "ambient-zen", "upbeat-acoustic"],
+          description: "Optional built-in instrumental song applied to carousels",
+        },
+        musicDelivery: {
+          type: "string",
+          enum: ["carousel_slide1", "slideshow_reel"],
+          description: "Delivery mode when instrumentalPreset is selected",
+        },
+      },
+      required: [],
     },
   },
   {
@@ -431,15 +486,39 @@ export async function executeAgentTool(
       case "publish_asin_to_instagram": {
         const asin = normalizeAsin(args.asin);
         const modes = normalizeModes(args.modes);
+        const presetId = typeof args.instrumentalPreset === "string" && args.instrumentalPreset.trim() ? args.instrumentalPreset.trim() : null;
+        const delivery = args.musicDelivery === "slideshow_reel" ? "slideshow_reel" : "carousel_slide1";
         const res = await deps.publishAsin({
           asin,
           modes,
           caption: typeof args.caption === "string" ? args.caption : undefined,
           useApify: true,
+          ...(presetId ? { music: { source: "preset", presetId, delivery } } : {}),
         });
         return {
           ok: true,
           summary: `Published ${res.published.map((p) => `${p.mode} (${p.permalink ?? p.mediaId})`).join(", ")}`,
+          data: res,
+        };
+      }
+      case "publish_parallel_batch": {
+        if (!deps.publishBatch) throw new Error("Parallel batch publish is not enabled in this runner");
+        const asins = Array.isArray(args.asins)
+          ? [...new Set(args.asins.map((x) => normalizeAsin(x)).filter(Boolean))]
+          : undefined;
+        const modes = normalizeModes(args.modes);
+        const presetId = typeof args.instrumentalPreset === "string" && args.instrumentalPreset.trim() ? args.instrumentalPreset.trim() : null;
+        const delivery = args.musicDelivery === "slideshow_reel" ? "slideshow_reel" : "carousel_slide1";
+        const res = await deps.publishBatch({
+          asins,
+          modes,
+          concurrency: typeof args.concurrency === "number" ? args.concurrency : undefined,
+          ...(presetId ? { music: { source: "preset", presetId, delivery } } : {}),
+          useApify: true,
+        });
+        return {
+          ok: true,
+          summary: `Queued ${res.queuedCount} parallel Instagram publish job(s)${res.skipped.length ? ` (${res.skipped.length} skipped)` : ""}`,
           data: res,
         };
       }
@@ -752,6 +831,20 @@ async function runDeterministicFallback(
 
     if (wantsPost) {
       const modes = parseModesFromText(trimmed);
+      if (allAsins.length > 1 && deps.publishBatch) {
+        const wantsMusic = /\b(instrumental|music|song|lofi|piano|ambient)\b/.test(lower);
+        const r = await executeAgentTool(
+          "publish_parallel_batch",
+          {
+            asins: allAsins,
+            modes,
+            ...(wantsMusic ? { instrumentalPreset: "lofi-chill", musicDelivery: "carousel_slide1" } : {}),
+          },
+          deps,
+        );
+        actions.push({ tool: "publish_parallel_batch", summary: r.summary, ok: r.ok });
+        return { text: r.summary, actions };
+      }
       const r = await executeAgentTool("run_asin_pipeline", { asin, publishModes: modes }, deps);
       actions.push({ tool: "run_asin_pipeline", summary: r.summary, ok: r.ok });
       if (!r.ok) return { text: r.summary, actions };

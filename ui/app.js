@@ -91,6 +91,19 @@ function show(name) {
 
 function renderState() {
   if (!state) return;
+  if (Array.isArray(state.publishJobs)) {
+    publishQueueState = {
+      publishConcurrency: state.publishConcurrency ?? publishQueueState.publishConcurrency,
+      activeCount: state.publishActiveCount ?? 0,
+      queuedCount: state.publishQueuedCount ?? 0,
+      jobs: state.publishJobs,
+    };
+    if (view === "posts") {
+      renderPublishQueue();
+      updateBatchControls();
+      updatePublishButton();
+    }
+  }
   const p = state.progress;
   const jobsList = Array.isArray(state.jobs) ? state.jobs : [];
   const activeJobs = jobsList.filter((j) => j.phase === "running" || j.phase === "queued");
@@ -1161,9 +1174,24 @@ let postMode = "carousel"; // "carousel" | "reel"
 let postOrder = [];
 let postReel = null;
 let dragPayload = null;
-let publishing = false;
+const publishingKeys = new Set();
+const batchSelectedAsins = new Set();
+let publishQueueState = { publishConcurrency: 3, activeCount: 0, queuedCount: 0, jobs: [] };
+let musicData = { ffmpegAvailable: true, presets: [], uploads: [], igTracks: [], igLoaded: false, igNote: "" };
+let activeMusic = { source: "none", delivery: "carousel_slide1", audioId: null, presetId: null, uploadName: null, downloadUrl: null, title: null, artist: null };
 let productFor = null;
 let composerRunId = null;
+
+function currentPublishKey(runId = postRunId, mode = postMode) {
+  return runId ? `${runId}:${mode}` : "";
+}
+
+function isJobPublishing(runId = postRunId, mode = postMode) {
+  const k = currentPublishKey(runId, mode);
+  if (!k) return false;
+  if (publishingKeys.has(k)) return true;
+  return (publishQueueState.jobs ?? []).some((j) => j.runId === runId && j.mode === mode && (j.phase === "queued" || j.phase === "running"));
+}
 
 async function loadIg(refresh = false) {
   try {
@@ -1190,13 +1218,22 @@ function updatePublishButton() {
   if (!button) return;
   const hasMedia = postMode === "reel" ? Boolean(postReel) : postOrder.length > 0;
   const hasCaption = Boolean($("caption").value.trim());
-  button.textContent = postMode === "reel" ? "Publish Reel to Instagram" : "Publish Carousel to Instagram";
-  button.disabled = !ig.connected || publishing || !hasMedia || !hasCaption;
+  const busyHere = isJobPublishing();
+  if (postMode === "reel") {
+    button.textContent = busyHere ? "Publishing Reel…" : "Publish Reel to Instagram";
+  } else if (activeMusic.source !== "none" && activeMusic.delivery === "slideshow_reel") {
+    button.textContent = busyHere ? "Publishing Slideshow Reel…" : "Publish Musical Slideshow Reel";
+  } else if (activeMusic.source !== "none") {
+    button.textContent = busyHere ? "Publishing Musical Carousel…" : "Publish Carousel + Song";
+  } else {
+    button.textContent = busyHere ? "Publishing Carousel…" : "Publish Carousel to Instagram";
+  }
+  button.disabled = !ig.connected || busyHere || !hasMedia || !hasCaption;
 
   const blocker = $("pubBlocker");
   if (!blocker) return;
   blocker.textContent = "";
-  if (publishing || !button.disabled) {
+  if (busyHere || !button.disabled) {
     blocker.hidden = true;
     return;
   }
@@ -1237,10 +1274,16 @@ function openPosts(runId, mode) {
   postRunId = wanted && validRun(wanted) ? wanted : groups[0]?.latest.id ?? null;
   if (mode === "carousel" || mode === "reel") postMode = mode;
   show("posts");
+  loadAudioPresets();
+  refreshPublishJobs();
   renderPosts();
 }
 
 const postKey = (runId, mode = postMode) => `studio:post:${runId}:${mode}`;
+
+function defaultMusicState() {
+  return { source: "none", delivery: "carousel_slide1", audioId: null, presetId: null, uploadName: null, downloadUrl: null, title: null, artist: null };
+}
 
 function loadPostDraft(runId, mode = postMode) {
   try {
@@ -1253,6 +1296,7 @@ function loadPostDraft(runId, mode = postMode) {
       order: Array.isArray(parsed.order) ? parsed.order.filter((name) => typeof name === "string") : [],
       file: typeof parsed.file === "string" ? parsed.file : null,
       caption: typeof parsed.caption === "string" ? parsed.caption : "",
+      music: parsed.music && typeof parsed.music === "object" ? parsed.music : null,
     };
   } catch {
     return null;
@@ -1272,7 +1316,7 @@ function savePostDraft() {
   if (postMode === "reel") {
     savePostDraftData(postRunId, "reel", { file: postReel, caption: $("caption").value });
   } else {
-    savePostDraftData(postRunId, "carousel", { order: postOrder, caption: $("caption").value });
+    savePostDraftData(postRunId, "carousel", { order: postOrder, caption: $("caption").value, music: activeMusic });
   }
 }
 
@@ -1309,13 +1353,28 @@ function renderPosts(preserveActive = false) {
 
     const head = document.createElement("div");
     head.className = "pgroup-head";
+    const checkWrap = document.createElement("label");
+    checkWrap.style.display = "inline-flex";
+    checkWrap.style.alignItems = "center";
+    checkWrap.style.gap = "6px";
+    checkWrap.style.cursor = "pointer";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.className = "pcheck";
+    cb.checked = batchSelectedAsins.has(group.item);
+    cb.addEventListener("change", () => {
+      if (cb.checked) batchSelectedAsins.add(group.item);
+      else batchSelectedAsins.delete(group.item);
+      updateBatchControls();
+    });
     const asinEl = document.createElement("span");
     asinEl.className = "pgroup-asin";
     asinEl.textContent = group.item;
+    checkWrap.append(cb, asinEl);
     const countEl = document.createElement("span");
     countEl.className = "pgroup-count";
     countEl.textContent = `${group.generations.length} gen${group.generations.length === 1 ? "" : "s"}`;
-    head.append(asinEl, countEl);
+    head.append(checkWrap, countEl);
     section.appendChild(head);
 
     group.generations.forEach((run, idx) => {
@@ -1487,6 +1546,7 @@ function renderComposer() {
 
   const activeDraft = postMode === "reel" ? rDraft : cDraft;
   $("caption").value = activeDraft?.caption ?? "";
+  activeMusic = cDraft?.music ? { ...defaultMusicState(), ...cDraft.music } : defaultMusicState();
 
   if (productFor !== run.id) {
     productFor = run.id;
@@ -1524,8 +1584,11 @@ function renderComposer() {
   } else {
     renderPostStrip(images);
     renderPostGrid(images);
+    renderMusicBox();
   }
 
+  updateBatchControls();
+  renderPublishQueue();
   renderPublishedHistory(run);
   updateCaptionCount();
   renderIg();
@@ -1603,7 +1666,8 @@ function renderPublishedHistory(run) {
 
     const info = document.createElement("span");
     info.className = "muted";
-    info.textContent = `@${entry.username} · ${fmtTime(entry.publishedAt)}`;
+    const musicNote = entry.musicTitle ? ` · 🎵 ${entry.musicTitle}` : "";
+    info.textContent = `@${entry.username} · ${fmtTime(entry.publishedAt)}${musicNote}`;
 
     row.append(badge, info);
     if (entry.permalink) {
@@ -2006,38 +2070,454 @@ $("aiCaption").addEventListener("click", async () => {
   }
 });
 
+function updateBatchControls() {
+  const selBtn = $("batchPublishSelBtn");
+  const readyBtn = $("batchPublishReadyBtn");
+  const selConc = $("pubConcurrencySel");
+  if (selConc && publishQueueState.publishConcurrency) {
+    selConc.value = String(publishQueueState.publishConcurrency);
+  }
+  if (selBtn) {
+    selBtn.textContent = `Publish Selected (${batchSelectedAsins.size})`;
+    selBtn.disabled = !ig.connected || batchSelectedAsins.size === 0;
+  }
+  if (readyBtn) {
+    readyBtn.disabled = !ig.connected || historyGroups().length === 0;
+  }
+}
+
+function renderPublishQueue() {
+  const panel = $("pubQueuePanel");
+  const list = $("pubQueueList");
+  if (!panel || !list) return;
+  const jobs = [...(publishQueueState.jobs ?? [])].reverse();
+  panel.hidden = jobs.length === 0;
+  if (jobs.length === 0) return;
+
+  const activeCount = jobs.filter((j) => j.phase === "running" || j.phase === "queued").length;
+  $("pubQueueTitle").textContent = activeCount > 0 ? `⚡ Publishing (${activeCount} active / queued)` : "Recent Parallel Publishes";
+  $("pubQueueMeta").textContent = `${publishQueueState.publishConcurrency || 3} parallel workers`;
+
+  list.textContent = "";
+  for (const job of jobs.slice(0, 8)) {
+    const row = document.createElement("div");
+    row.className = "pub-qrow";
+    const chip = document.createElement("span");
+    chip.className = `chip ${job.phase === "done" ? "ok" : job.phase === "error" ? "warn" : ""}`;
+    chip.textContent = job.phase === "running" ? "Live" : job.phase === "queued" ? "Queued" : job.phase === "done" ? "Posted ✓" : "Error";
+
+    const title = document.createElement("strong");
+    const mTag = job.musicTitle ? ` 🎵 ${job.musicTitle}` : "";
+    title.textContent = `${job.asin} · ${job.effectiveMode === "reel" ? "Reel" : "Carousel"}${mTag}`;
+
+    const stage = document.createElement("span");
+    stage.className = "muted";
+    stage.textContent = job.stage || job.error || "";
+
+    row.append(chip, title, stage);
+    if (job.permalink) {
+      const a = document.createElement("a");
+      a.href = job.permalink;
+      a.target = "_blank";
+      a.rel = "noreferrer";
+      a.className = "btn link small";
+      a.style.marginLeft = "auto";
+      a.textContent = "Open post ↗";
+      row.appendChild(a);
+    }
+    list.appendChild(row);
+  }
+}
+
+async function refreshPublishJobs() {
+  try {
+    publishQueueState = await api("/api/instagram/publish/jobs");
+    renderPublishQueue();
+    updateBatchControls();
+    updatePublishButton();
+  } catch {}
+}
+
+function previewMusicUrl(url) {
+  const player = $("musicPreviewAudio");
+  if (!player) return;
+  if (!url) {
+    player.pause();
+    player.removeAttribute("src");
+    player.hidden = true;
+    return;
+  }
+  player.src = url;
+  player.hidden = false;
+  player.play().catch(() => {});
+}
+
+async function loadAudioPresets() {
+  try {
+    const res = await api("/api/audio/presets");
+    musicData.ffmpegAvailable = res.ffmpegAvailable !== false;
+    musicData.presets = Array.isArray(res.presets) ? res.presets : [];
+    musicData.uploads = Array.isArray(res.uploads) ? res.uploads : [];
+    if (view === "posts" && postMode === "carousel") renderMusicBox();
+  } catch {}
+}
+
+async function searchIgMusic(query = "instrumental") {
+  const list = $("musicIgList");
+  if (list) {
+    list.textContent = "Searching Instagram music catalog…";
+  }
+  try {
+    const res = await api(`/api/audio/search?q=${encodeURIComponent(query)}`);
+    musicData.igTracks = Array.isArray(res.tracks) ? res.tracks : [];
+    musicData.igLoaded = true;
+    musicData.igNote = res.note || "";
+    renderMusicBox();
+  } catch (err) {
+    musicData.igNote = err.message;
+    renderMusicBox();
+  }
+}
+
+let activeMusicTab = "none";
+
+function renderTrackList(container, items, isSelectedFn, onSelect) {
+  if (!container) return;
+  container.textContent = "";
+  if (items.length === 0) return;
+  for (const item of items) {
+    const row = document.createElement("div");
+    row.className = `mtrack${isSelectedFn(item) ? " on" : ""}`;
+    row.addEventListener("click", () => onSelect(item));
+
+    const meta = document.createElement("div");
+    meta.className = "mtrack-meta";
+    const t = document.createElement("span");
+    t.className = "mtrack-title";
+    t.textContent = item.title;
+    const sub = document.createElement("span");
+    sub.className = "mtrack-sub";
+    sub.textContent = item.sub || "";
+    meta.append(t, sub);
+    row.appendChild(meta);
+
+    if (item.previewUrl) {
+      const pBtn = document.createElement("button");
+      pBtn.type = "button";
+      pBtn.className = "btn ghost small";
+      pBtn.textContent = "▶ Preview";
+      pBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        previewMusicUrl(item.previewUrl);
+      });
+      row.appendChild(pBtn);
+    }
+    container.appendChild(row);
+  }
+}
+
+function renderMusicBox() {
+  if (!$("musicBox")) return;
+  const label = $("musicSelectedLabel");
+  if (activeMusic.source === "none") {
+    label.textContent = "None (silent photos)";
+    if (activeMusicTab === "none") activeMusicTab = "none";
+  } else {
+    const modeNote = activeMusic.delivery === "slideshow_reel" ? "Slideshow Reel" : "Slide 1 Video";
+    label.textContent = `${activeMusic.title || activeMusic.presetId || activeMusic.uploadName || "Track"} · ${modeNote}`;
+    if (activeMusicTab === "none") activeMusicTab = activeMusic.source;
+  }
+
+  for (const [id, key] of [
+    ["musicTabNone", "none"],
+    ["musicTabIg", "ig"],
+    ["musicTabPreset", "preset"],
+    ["musicTabUpload", "upload"],
+  ]) {
+    $(id)?.classList.toggle("on", activeMusicTab === key);
+  }
+
+  $("musicControls").hidden = activeMusicTab === "none";
+  $("musicIgPane").hidden = activeMusicTab !== "ig";
+  $("musicPresetPane").hidden = activeMusicTab !== "preset";
+  $("musicUploadPane").hidden = activeMusicTab !== "upload";
+
+  if ($("musicDeliverySel")) {
+    $("musicDeliverySel").value = activeMusic.delivery || "carousel_slide1";
+  }
+  if ($("musicApiHint") && !musicData.ffmpegAvailable) {
+    $("musicApiHint").textContent = "FFmpeg was not detected on PATH — install ffmpeg to render instrumental audio onto slides.";
+  }
+
+  if (activeMusicTab === "ig") {
+    if (!musicData.igLoaded && ig.connected) {
+      void searchIgMusic($("musicSearchInput")?.value.trim() || "instrumental");
+    } else if (musicData.igTracks.length === 0) {
+      $("musicIgList").textContent = musicData.igNote || "No Instagram music tracks found — try searching 'piano', 'lofi', or switch to Built-in Instrumentals.";
+    } else {
+      renderTrackList(
+        $("musicIgList"),
+        musicData.igTracks.map((t) => ({
+          id: t.audioId,
+          title: t.title,
+          sub: `${t.artist || "Instagram Audio"}${t.durationMs ? ` · ${Math.round(t.durationMs / 1000)}s` : ""}`,
+          previewUrl: t.downloadUrl,
+          raw: t,
+        })),
+        (item) => activeMusic.source === "ig" && activeMusic.audioId === item.id,
+        (item) => {
+          activeMusic = {
+            ...activeMusic,
+            source: "ig",
+            audioId: item.raw.audioId,
+            presetId: null,
+            uploadName: null,
+            downloadUrl: item.raw.downloadUrl,
+            title: item.raw.title,
+            artist: item.raw.artist,
+          };
+          savePostDraft();
+          renderMusicBox();
+          updatePublishButton();
+        },
+      );
+    }
+  }
+
+  if (activeMusicTab === "preset") {
+    renderTrackList(
+      $("musicPresetPane"),
+      musicData.presets.map((p) => ({
+        id: p.id,
+        title: p.title,
+        sub: `${p.mood} · ${p.durationSec}s`,
+        previewUrl: p.url,
+        raw: p,
+      })),
+      (item) => activeMusic.source === "preset" && activeMusic.presetId === item.id,
+      (item) => {
+        activeMusic = {
+          ...activeMusic,
+          source: "preset",
+          presetId: item.raw.id,
+          audioId: null,
+          uploadName: null,
+          downloadUrl: null,
+          title: item.raw.title,
+          artist: item.raw.artist,
+        };
+        savePostDraft();
+        renderMusicBox();
+        updatePublishButton();
+      },
+    );
+  }
+
+  if (activeMusicTab === "upload") {
+    renderTrackList(
+      $("musicUploadList"),
+      musicData.uploads.map((u) => ({
+        id: u.name,
+        title: u.name,
+        sub: `${(u.bytes / 1024).toFixed(0)} KB · Uploaded instrumental`,
+        previewUrl: u.url,
+        raw: u,
+      })),
+      (item) => activeMusic.source === "upload" && activeMusic.uploadName === item.id,
+      (item) => {
+        activeMusic = {
+          ...activeMusic,
+          source: "upload",
+          uploadName: item.raw.name,
+          presetId: null,
+          audioId: null,
+          downloadUrl: null,
+          title: item.raw.name,
+          artist: "Custom",
+        };
+        savePostDraft();
+        renderMusicBox();
+        updatePublishButton();
+      },
+    );
+  }
+}
+
+$("musicTabNone")?.addEventListener("click", () => {
+  activeMusicTab = "none";
+  activeMusic = defaultMusicState();
+  previewMusicUrl(null);
+  savePostDraft();
+  renderMusicBox();
+  updatePublishButton();
+});
+$("musicTabIg")?.addEventListener("click", () => {
+  activeMusicTab = "ig";
+  renderMusicBox();
+});
+$("musicTabPreset")?.addEventListener("click", () => {
+  activeMusicTab = "preset";
+  if (activeMusic.source === "none" && musicData.presets[0]) {
+    activeMusic = { ...activeMusic, source: "preset", presetId: musicData.presets[0].id, title: musicData.presets[0].title, artist: musicData.presets[0].artist };
+    savePostDraft();
+    updatePublishButton();
+  }
+  renderMusicBox();
+});
+$("musicTabUpload")?.addEventListener("click", () => {
+  activeMusicTab = "upload";
+  renderMusicBox();
+});
+$("musicDeliverySel")?.addEventListener("change", () => {
+  activeMusic.delivery = $("musicDeliverySel").value === "slideshow_reel" ? "slideshow_reel" : "carousel_slide1";
+  savePostDraft();
+  renderMusicBox();
+  updatePublishButton();
+});
+$("musicSearchBtn")?.addEventListener("click", () => {
+  void searchIgMusic($("musicSearchInput")?.value.trim() || "instrumental");
+});
+$("musicUploadInput")?.addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  $("musicUploadStatus").textContent = `Uploading ${file.name}…`;
+  try {
+    const buf = await file.arrayBuffer();
+    const res = await api("/api/audio/upload", {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream", "x-filename": file.name },
+      body: buf,
+    });
+    await loadAudioPresets();
+    activeMusic = { ...activeMusic, source: "upload", uploadName: res.name, presetId: null, audioId: null, downloadUrl: null, title: res.name, artist: "Custom" };
+    $("musicUploadStatus").textContent = `Ready: ${res.name}`;
+    savePostDraft();
+    renderMusicBox();
+    updatePublishButton();
+  } catch (err) {
+    $("musicUploadStatus").textContent = err.message;
+  }
+});
+
+$("pubConcurrencySel")?.addEventListener("change", async () => {
+  try {
+    const res = await api("/api/instagram/publish/concurrency", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ concurrency: Number($("pubConcurrencySel").value) || 3 }),
+    });
+    publishQueueState.publishConcurrency = res.publishConcurrency;
+    renderPublishQueue();
+  } catch (err) {
+    $("batchStatusNote").textContent = err.message;
+  }
+});
+
+async function triggerBatchPublish(asinsTarget) {
+  const modeVal = $("batchModeSel")?.value || "both";
+  const modes = modeVal === "both" ? ["carousel", "reel"] : [modeVal];
+  const groups = historyGroups();
+  const chosenGroups =
+    asinsTarget && asinsTarget.length > 0
+      ? groups.filter((g) => asinsTarget.includes(g.item))
+      : groups.filter((g) => {
+          const pub = g.latest.published ?? [];
+          return modes.some((m) => !pub.some((p) => p.mode === m));
+        });
+  const items = [];
+  for (const g of chosenGroups) {
+    const imgs = carouselFilesOf(g.latest).slice(0, 10).map((f) => f.name);
+    const vids = reelFilesOf(g.latest);
+    if (modes.includes("carousel") && imgs.length > 0) {
+      items.push({
+        runId: g.latest.id,
+        asin: g.item,
+        mode: "carousel",
+        files: imgs,
+        ...(activeMusic.source !== "none" ? { music: activeMusic } : {}),
+      });
+    }
+    if (modes.includes("reel") && vids.length > 0) {
+      items.push({
+        runId: g.latest.id,
+        asin: g.item,
+        mode: "reel",
+        files: [vids[0].name],
+      });
+    }
+  }
+  if (items.length === 0) {
+    $("batchStatusNote").textContent = "No eligible ASIN posts to queue for selected modes.";
+    return;
+  }
+  $("batchStatusNote").textContent = `Drafting AI captions & queueing ${items.length} job(s)…`;
+  try {
+    const res = await api("/api/instagram/publish/batch", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        items,
+        concurrency: Number($("pubConcurrencySel")?.value) || 3,
+      }),
+    });
+    publishQueueState.jobs = res.allJobs ?? publishQueueState.jobs;
+    renderPublishQueue();
+    $("batchStatusNote").textContent = `Queued ${res.queuedCount} parallel post(s)${res.skipped?.length ? ` (${res.skipped.length} skipped)` : ""}.`;
+  } catch (err) {
+    $("batchStatusNote").textContent = err.message;
+  }
+}
+
+$("batchPublishSelBtn")?.addEventListener("click", () => {
+  void triggerBatchPublish([...batchSelectedAsins]);
+});
+$("batchPublishReadyBtn")?.addEventListener("click", () => {
+  void triggerBatchPublish(null);
+});
+
 $("publish").addEventListener("click", async () => {
   const run = runs.find((item) => item.id === postRunId);
   const files = postMode === "reel" ? (postReel ? [postReel] : []) : postOrder;
-  if (!run || publishing || files.length === 0) return;
+  const key = currentPublishKey(run?.id, postMode);
+  if (!run || !key || isJobPublishing(run.id, postMode) || files.length === 0) return;
 
-  publishing = true;
+  publishingKeys.add(key);
   updatePublishButton();
-  $("pubNote").textContent = "Starting…";
+  $("pubNote").textContent = "Queued in parallel pool…";
+  const musicPayload = postMode === "carousel" && activeMusic.source !== "none" ? activeMusic : null;
   try {
     const result = await api("/api/instagram/publish", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ runId: run.id, mode: postMode, files, caption: $("caption").value, asin: run.item }),
+      body: JSON.stringify({
+        runId: run.id,
+        mode: postMode,
+        files,
+        caption: $("caption").value,
+        asin: run.item,
+        ...(musicPayload ? { music: musicPayload } : {}),
+      }),
     });
-    const note = $("pubNote");
-    note.textContent = `Posted ${result.mode === "reel" ? "Reel" : "Carousel"} to @${result.username} ✓ `;
-    if (result.permalink) {
-      const link = document.createElement("a");
-      link.href = result.permalink;
-      link.target = "_blank";
-      link.rel = "noreferrer";
-      link.textContent = "Open the post";
-      note.appendChild(link);
+    if (postRunId === run.id) {
+      const note = $("pubNote");
+      note.textContent = `Posted ${result.mode === "reel" ? "Reel" : "Carousel"} to @${result.username} ✓ `;
+      if (result.permalink) {
+        const link = document.createElement("a");
+        link.href = result.permalink;
+        link.target = "_blank";
+        link.rel = "noreferrer";
+        link.textContent = "Open the post";
+        note.appendChild(link);
+      }
     }
     await loadResults();
   } catch (err) {
-    $("pubNote").textContent = err.message;
+    if (postRunId === run.id) $("pubNote").textContent = err.message;
     if (/token|expired|session|oauth|\b190\b/i.test(err.message)) {
       await loadIg(true);
     }
   } finally {
-    publishing = false;
+    publishingKeys.delete(key);
     updatePublishButton();
   }
 });
@@ -3359,7 +3839,15 @@ events.addEventListener("progress", (event) => {
 events.addEventListener("results", () => loadResults(true));
 events.addEventListener("publish", (event) => {
   const data = JSON.parse(event.data);
-  if (data?.text) $("pubNote").textContent = data.text;
+  if (data?.text && (!data.asin || runs.find((r) => r.id === postRunId)?.item === data.asin || data.asin === postRunId)) {
+    $("pubNote").textContent = data.text;
+  }
+});
+events.addEventListener("publishJobs", (event) => {
+  publishQueueState = JSON.parse(event.data);
+  renderPublishQueue();
+  updateBatchControls();
+  updatePublishButton();
 });
 events.addEventListener("scrapes", loadScrapes);
 events.addEventListener("scrape", (event) => {

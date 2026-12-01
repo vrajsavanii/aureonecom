@@ -14,12 +14,47 @@ import { setTimeout as sleep } from "node:timers/promises";
 export type IgAccount = { igUserId: string; username: string; followers?: number };
 export type PublishMedia = { url: string; kind: "image" | "video" };
 
+export type IgAudioTrack = {
+  audioId: string;
+  title: string;
+  artist: string;
+  durationMs: number;
+  coverUrl: string | null;
+  downloadUrl: string | null;
+  audioType: string;
+};
+
+/** Runs async work over items with bounded concurrency while preserving exact input index order. */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const cap = Math.max(1, Math.min(limit, items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  await Promise.all(
+    Array.from({ length: cap }, async () => {
+      while (true) {
+        const idx = nextIndex++;
+        if (idx >= items.length) return;
+        results[idx] = await worker(items[idx], idx);
+      }
+    }),
+  );
+  return results;
+}
+
 type Json = Record<string, any>;
 
 const VERSION = (process.env.META_GRAPH_VERSION ?? "v23.0").trim() || "v23.0";
 
 /** Instagram-login tokens start with "IG" and live on a different host. */
 function hostFor(token: string) {
+  const override = (process.env.META_GRAPH_ORIGIN ?? "").trim().replace(/\/+$/, "");
+  if (override) return override;
   return token.startsWith("IG") ? "https://graph.instagram.com" : "https://graph.facebook.com";
 }
 
@@ -154,7 +189,7 @@ async function createContainer(
   token: string,
   igUserId: string,
   media: PublishMedia,
-  options: { carousel?: boolean; caption?: string } = {},
+  options: { carousel?: boolean; caption?: string; audioId?: string | null; audioVolume?: number; videoVolume?: number } = {},
 ): Promise<string> {
   const params: Record<string, string | undefined> = {};
   if (media.kind === "video") {
@@ -162,6 +197,13 @@ async function createContainer(
     params.media_type = options.carousel ? "VIDEO" : "REELS";
     params.video_url = media.url;
     if (!options.carousel) params.share_to_feed = "true";
+    if (!options.carousel && options.audioId) {
+      params.audio_configuration = JSON.stringify({
+        audio_id: options.audioId,
+        audio_volume: options.audioVolume ?? 100,
+        video_volume: options.videoVolume ?? 0,
+      });
+    }
   } else {
     params.image_url = media.url;
   }
@@ -210,11 +252,52 @@ async function publishContainerWithRetry(token: string, igUserId: string, creati
   throw new Error("Instagram media publish timed out");
 }
 
+/** Searches Instagram's licensed Music Library (`/ig_audio`) when connected via Facebook Login. */
+export async function searchIgAudio(
+  token: string,
+  igUserId: string,
+  query = "instrumental",
+  limit = 15,
+): Promise<{ tracks: IgAudioTrack[]; supported: boolean; note: string }> {
+  const clean = token.trim();
+  if (!clean) return { tracks: [], supported: false, note: "Connect an Instagram account first." };
+  if (clean.startsWith("IG")) {
+    return {
+      tracks: [],
+      supported: false,
+      note: "Instagram catalog audio search requires Facebook Login (EAA token) — use Built-in Instrumentals or upload an MP3 instead.",
+    };
+  }
+  const q = query.trim() || "instrumental";
+  const res = await graph(clean, "ig_audio", {
+    audio_type: "music",
+    user_id: igUserId,
+    search_query: q,
+    limit: String(Math.max(1, Math.min(30, limit))),
+  });
+  const list = Array.isArray(res.audio) ? (res.audio as Json[]) : [];
+  const tracks: IgAudioTrack[] = list
+    .map((a) => ({
+      audioId: String(a.audio_id ?? ""),
+      title: String(a.title ?? "Untitled track"),
+      artist: String(a.display_artist ?? ""),
+      durationMs: Number(a.duration_in_ms) || 0,
+      coverUrl: typeof a.cover_artwork_thumbnail_uri === "string" ? a.cover_artwork_thumbnail_uri : null,
+      downloadUrl: typeof a.download_url === "string" ? a.download_url : null,
+      audioType: String(a.audio_type ?? "music"),
+    }))
+    .filter((t) => Boolean(t.audioId));
+  return { tracks, supported: true, note: `${tracks.length} track(s) found for "${q}".` };
+}
+
 export async function publishToInstagram(input: {
   token: string;
   igUserId: string;
   caption: string;
   media: PublishMedia[];
+  audioId?: string | null;
+  audioVolume?: number;
+  videoVolume?: number;
   onStage?: (text: string) => void;
 }): Promise<{ mediaId: string; permalink: string | null }> {
   const { token, igUserId, caption, media, onStage = () => {} } = input;
@@ -225,16 +308,23 @@ export async function publishToInstagram(input: {
 
   if (media.length === 1) {
     onStage(`Uploading the ${media[0].kind} to Instagram`);
-    creation = await createContainer(token, igUserId, media[0], { caption });
+    creation = await createContainer(token, igUserId, media[0], {
+      caption,
+      audioId: input.audioId,
+      audioVolume: input.audioVolume,
+      videoVolume: input.videoVolume,
+    });
     await waitReady(token, creation, 300_000);
   } else {
-    const children: string[] = [];
-    for (const [index, item] of media.entries()) {
-      onStage(`Uploading item ${index + 1}/${media.length} to Instagram`);
+    let completed = 0;
+    onStage(`Uploading ${media.length} carousel items to Instagram in parallel`);
+    const children = await mapWithConcurrency(media, 4, async (item, index) => {
       const child = await createContainer(token, igUserId, item, { carousel: true });
       await waitReady(token, child, 300_000);
-      children.push(child);
-    }
+      completed += 1;
+      onStage(`Uploaded ${completed}/${media.length} carousel items (slide ${index + 1} ready)`);
+      return child;
+    });
     onStage("Building the carousel");
     const parent = await graph(
       token,

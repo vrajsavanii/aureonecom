@@ -485,6 +485,42 @@
         border: 1px solid rgba(255, 193, 7, 0.28); background: rgba(255, 193, 7, 0.08); color: var(--warn);
       }
       .pub-blocker span { flex: 1 1 240px; overflow-wrap: anywhere; }
+      .pub-batch-bar {
+        display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+        padding: 10px 12px; margin-top: 12px; border-radius: 12px;
+        border: 1px solid var(--line); background: var(--surface); font-size: 12.5px;
+      }
+      .pub-batch-bar select {
+        background: var(--bg); border: 1px solid var(--line); color: var(--text);
+        border-radius: 8px; padding: 5px 8px; font: inherit; font-size: 12px;
+      }
+      .pub-queue {
+        display: grid; gap: 6px; margin-top: 12px; padding: 10px 12px; border-radius: 12px;
+        border: 1px solid var(--line); background: rgba(18, 18, 24, 0.72);
+      }
+      .pub-queue-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--muted); }
+      .pub-qrow {
+        display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px;
+        padding: 6px 9px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line-soft);
+      }
+      .music-box {
+        display: grid; gap: 10px; padding: 12px 14px; margin-top: 12px; border-radius: 12px;
+        border: 1px solid var(--line); background: var(--surface);
+      }
+      .music-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+      .music-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+      .music-tracks { display: grid; gap: 6px; max-height: 210px; overflow-y: auto; }
+      .mtrack {
+        display: flex; align-items: center; gap: 9px; padding: 7px 10px; border-radius: 9px;
+        border: 1px solid var(--line-soft); background: var(--bg); cursor: pointer; text-align: left;
+        font: inherit; font-size: 12.5px; color: var(--text); width: 100%;
+      }
+      .mtrack:hover { border-color: #3a3a48; }
+      .mtrack.on { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+      .mtrack-meta { display: grid; gap: 1px; min-width: 0; flex: 1; }
+      .mtrack-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .mtrack-sub { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .pcheck { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; flex: none; }
       @media (max-width: 900px) {
         .app { grid-template-columns: minmax(0, 1fr); }
         .rail {
@@ -851,7 +887,34 @@
             <h2>Posts</h2>
             <span class="muted" id="postMeta"></span>
           </div>
-          <span class="muted" id="postHint" style="margin-left: auto">Carousel &amp; Reels · Instagram</span>
+          <span class="muted" id="postHint" style="margin-left: auto">Parallel Publishing · Carousel Music · Instagram</span>
+        </div>
+        <div class="pub-batch-bar" id="pubBatchBar">
+          <strong>⚡ Parallel Publish</strong>
+          <label class="muted small">Workers:
+            <select id="pubConcurrencySel" title="How many Instagram posts upload & publish concurrently">
+              <option value="1">1 at once</option>
+              <option value="2">2 at once</option>
+              <option value="3" selected>3 at once</option>
+              <option value="4">4 at once</option>
+              <option value="5">5 at once (max)</option>
+            </select>
+          </label>
+          <select id="batchModeSel" title="Formats to queue for each ASIN">
+            <option value="carousel">Carousels only</option>
+            <option value="reel">Reels only</option>
+            <option value="both" selected>Carousel + Reel</option>
+          </select>
+          <button class="btn small primary" id="batchPublishSelBtn" type="button">Publish Selected (0)</button>
+          <button class="btn small" id="batchPublishReadyBtn" type="button">Publish All Unposted</button>
+          <span class="muted small" id="batchStatusNote" style="margin-left: auto"></span>
+        </div>
+        <div class="pub-queue" id="pubQueuePanel" hidden>
+          <div class="pub-queue-head">
+            <strong id="pubQueueTitle">Publish Queue</strong>
+            <span id="pubQueueMeta"></span>
+          </div>
+          <div id="pubQueueList" style="display: grid; gap: 6px;"></div>
         </div>
         <div class="posts">
           <div class="plist" id="postList"></div>
@@ -906,6 +969,47 @@
               </div>
               <div class="strip" id="postStrip"></div>
               <div class="grid" id="postGrid"></div>
+              <div class="music-box" id="musicBox">
+                <div class="music-head">
+                  <div>
+                    <strong style="font-size: 13px;">🎵 Instrumental Music (Carousel)</strong>
+                    <span class="muted small" id="musicSelectedLabel" style="margin-left: 8px;">None (silent photos)</span>
+                  </div>
+                  <div class="music-pills">
+                    <button class="btn ghost small on" id="musicTabNone" type="button">No music</button>
+                    <button class="btn ghost small" id="musicTabIg" type="button">Instagram Library</button>
+                    <button class="btn ghost small" id="musicTabPreset" type="button">Built-in Instrumentals</button>
+                    <button class="btn ghost small" id="musicTabUpload" type="button">Upload Audio</button>
+                  </div>
+                </div>
+                <div id="musicControls" hidden style="display: grid; gap: 10px;">
+                  <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+                    <label class="muted small" style="display: flex; align-items: center; gap: 6px;">Format:
+                      <select id="musicDeliverySel" style="background: var(--bg); border: 1px solid var(--line); color: var(--text); border-radius: 7px; padding: 4px 8px; font: inherit; font-size: 12px;">
+                        <option value="carousel_slide1">Swipeable Carousel (Music on Slide 1 + photo slides)</option>
+                        <option value="slideshow_reel">Musical Slideshow Reel (Continuous song all slides + Auto-DM)</option>
+                      </select>
+                    </label>
+                    <span class="muted small" id="musicApiHint">Meta Graph API has no global photo-carousel audio bar, so Slide 1 clip or Slideshow Reel delivers the track cleanly.</span>
+                  </div>
+                  <div id="musicIgPane" hidden style="display: grid; gap: 8px;">
+                    <div style="display: flex; gap: 6px;">
+                      <input type="text" id="musicSearchInput" placeholder="Search Instagram music (e.g. piano instrumental, lofi, acoustic)" style="flex: 1; padding: 6px 10px; font-size: 12.5px;" />
+                      <button class="btn small" id="musicSearchBtn" type="button">Search IG Music</button>
+                    </div>
+                    <div class="music-tracks" id="musicIgList"></div>
+                  </div>
+                  <div id="musicPresetPane" hidden class="music-tracks"></div>
+                  <div id="musicUploadPane" hidden style="display: grid; gap: 8px;">
+                    <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                      <input type="file" id="musicUploadInput" accept=".mp3,.m4a,.wav,.aac,.ogg,audio/*" style="font-size: 12px;" />
+                      <span class="muted small" id="musicUploadStatus"></span>
+                    </div>
+                    <div class="music-tracks" id="musicUploadList"></div>
+                  </div>
+                  <audio id="musicPreviewAudio" controls hidden style="width: 100%; height: 34px;"></audio>
+                </div>
+              </div>
             </div>
 
             <div id="reelPane" hidden>

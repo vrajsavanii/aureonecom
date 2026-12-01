@@ -1396,3 +1396,197 @@ describe("verifyRunCompleteness + repairRunFromMetaUrls + dedupe preservation", 
     expect(existsSync(worseNewerDir)).toBe(false);
   });
 });
+
+describe("src/audio.ts + parallel Instagram publish + agent batch publish", () => {
+  let sandbox = "";
+  const realFetch = globalThis.fetch;
+  let prevGemini: string | undefined;
+  let prevGroq: string | undefined;
+
+  beforeEach(async () => {
+    sandbox = await makeSandbox();
+    prevGemini = process.env.GEMINI_API_KEY;
+    prevGroq = process.env.GROQ_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GROQ_API_KEY;
+  });
+
+  afterEach(async () => {
+    globalThis.fetch = realFetch;
+    if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+    else delete process.env.GEMINI_API_KEY;
+    if (prevGroq !== undefined) process.env.GROQ_API_KEY = prevGroq;
+    else delete process.env.GROQ_API_KEY;
+    if (sandbox) await rm(sandbox, { recursive: true, force: true });
+  });
+
+  test("synthesizes instrumental presets, validates uploads, and renders musical Slide 1 & slideshow videos", async () => {
+    const audio = await import(`../src/audio.ts?t=${Date.now()}`);
+    const outRoot = path.join(sandbox, "out");
+    const ff = await audio.findFfmpeg();
+    expect(ff).toBeTruthy();
+
+    const presetFile = await audio.ensurePresetAudioFile(outRoot, "lofi-chill");
+    expect(existsSync(presetFile)).toBe(true);
+    expect((await stat(presetFile)).size).toBeGreaterThan(10_000);
+
+    await expect(audio.saveUploadedAudio(outRoot, "bad.exe", Buffer.from("nope"))).rejects.toThrow("Supported audio");
+    const saved = await audio.saveUploadedAudio(outRoot, "chill-beat.mp3", Buffer.from("ID3-mock-mp3-data"));
+    expect(saved.name).toContain("chill-beat-");
+    expect((await audio.listUploadedAudio(outRoot)).length).toBe(1);
+
+    // Create 2 small valid PNGs using minimal Playwright canvas or 1x1 valid PNG -> upscale cleanly in ffmpeg
+    // 1x1 red PNG bytes scaled cleanly by ffmpeg scale=1080:1350
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAEAAAABQCAIAAAAm3eQSAAAACXBIWXMAAAABAAAAAQBPJcTWAAAAmElEQVR4nNXOQQ0AIBDAsJFMJVIQTxBxD7Iq6Dr7UiZxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEidxEufvwNQDgBUDEKrKFroAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const img1 = path.join(outRoot, "s1.png");
+    const img2 = path.join(outRoot, "s2.png");
+    await writeFile(img1, tinyPng);
+    await writeFile(img2, tinyPng);
+
+    const coverMp4 = await audio.renderCoverSlideWithAudio({
+      outRoot,
+      imagePath: img1,
+      audioPath: presetFile,
+      durationSec: 4,
+    });
+    expect(existsSync(coverMp4)).toBe(true);
+    expect((await stat(coverMp4)).size).toBeGreaterThan(10_000);
+
+    const reelMp4 = await audio.renderCarouselSlideshowVideo({
+      outRoot,
+      imagePaths: [img1, img2],
+      audioPath: presetFile,
+      slideSec: 2,
+    });
+    expect(existsSync(reelMp4)).toBe(true);
+    expect((await stat(reelMp4)).size).toBeGreaterThan(10_000);
+  }, 45_000);
+
+  test("searchIgAudio queries catalog, publishToInstagram parallelizes child containers while keeping order, and Reel attaches audio_configuration", async () => {
+    const ig = await import(`../src/instagram.ts?t=${Date.now()}`);
+    const order: string[] = [];
+    let activeChildren = 0;
+    let maxChildren = 0;
+    let capturedAudioConfig = "";
+    let seq = 0;
+
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      const body = init?.body ? String(init.body) : "";
+      if (url.includes("/ig_audio?")) {
+        return new Response(
+          JSON.stringify({
+            audio: [
+              { audio_id: "aud_1", title: "Peaceful Piano", display_artist: "Dr. Pheel", duration_in_ms: 176000, audio_type: "music", download_url: "https://cdn.example.com/p.m4a" },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/1/media")) {
+        if (body.includes("is_carousel_item=true")) {
+          activeChildren += 1;
+          maxChildren = Math.max(maxChildren, activeChildren);
+          await new Promise((r) => setTimeout(r, 25));
+          activeChildren -= 1;
+          seq += 1;
+          const idxMatch = /slide-(\d+)\./.exec(body);
+          if (idxMatch) order.push(`${seq}:${idxMatch[1]}`);
+          return new Response(JSON.stringify({ id: `child_${idxMatch?.[1] ?? seq}` }), { status: 200 });
+        }
+        const params = new URLSearchParams(body);
+        if (params.get("audio_configuration")) capturedAudioConfig = params.get("audio_configuration") || "";
+        return new Response(JSON.stringify({ id: body.includes("CAROUSEL") ? `parent_${params.get("children")}` : "reel_c1" }), { status: 200 });
+      }
+      if (url.includes("fields=status_code")) {
+        return new Response(JSON.stringify({ status_code: "FINISHED" }), { status: 200 });
+      }
+      if (url.endsWith("/1/media_publish")) {
+        const cid = new URLSearchParams(body).get("creation_id") || "pub";
+        return new Response(JSON.stringify({ id: `pub_${cid}` }), { status: 200 });
+      }
+      if (url.includes("fields=permalink")) {
+        return new Response(JSON.stringify({ permalink: "https://instagram.com/p/parallel" }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+
+    const igOnly = await ig.searchIgAudio("IG_tok", "1", "piano");
+    expect(igOnly.supported).toBe(false);
+
+    const search = await ig.searchIgAudio("EAA_tok", "1", "piano");
+    expect(search.supported).toBe(true);
+    expect(search.tracks[0].audioId).toBe("aud_1");
+
+    const pubCar = await ig.publishToInstagram({
+      token: "EAA_tok",
+      igUserId: "1",
+      caption: "Parallel carousel",
+      media: [
+        { url: "https://cdn.example.com/slide-1.mp4", kind: "video" },
+        { url: "https://cdn.example.com/slide-2.jpg", kind: "image" },
+        { url: "https://cdn.example.com/slide-3.jpg", kind: "image" },
+        { url: "https://cdn.example.com/slide-4.jpg", kind: "image" },
+      ],
+    });
+    expect(maxChildren).toBeGreaterThanOrEqual(2);
+    expect(pubCar.mediaId).toBe("pub_parent_child_1,child_2,child_3,child_4");
+
+    await ig.publishToInstagram({
+      token: "EAA_tok",
+      igUserId: "1",
+      caption: "Musical reel",
+      media: [{ url: "https://cdn.example.com/slideshow.mp4", kind: "video" }],
+      audioId: "aud_1",
+      audioVolume: 100,
+      videoVolume: 0,
+    });
+    expect(JSON.parse(capturedAudioConfig)).toEqual({ audio_id: "aud_1", audio_volume: 100, video_volume: 0 });
+  });
+
+  test("agent deterministic router supports multi-ASIN parallel publishing with instrumental music", async () => {
+    const agent = await import(`../src/agent.ts?t=${Date.now()}`);
+    let capturedBatch: any = null;
+    const mockDeps: import("../src/agent").AgentDeps = {
+      getSnapshot: async () => ({
+        country: "IN",
+        running: false,
+        progress: { phase: "idle", item: null, note: "", runId: null },
+        accounts: { total: 0, readyCount: 0, usedCount: 0, disabledCount: 0, exhaustedCount: 0, needsLoginCount: 0, activeAccountId: null, nextAccountId: null, rotateAfterNewGeneration: true, accounts: [] },
+        instagram: { connected: true, username: "aurnecom", igUserId: "1", brand: "aurnecom", error: null },
+        library: [],
+        scrapes: [],
+      }),
+      addAccounts: async () => ({ added: 0, skipped: 0, accounts: [], nextAccountId: null } as any),
+      manageAccount: async () => ({ message: "ok", pool: {} as any }),
+      scrapeAsin: async () => ({} as any),
+      startGeneration: async () => ({ queued: true, asin: "B0", accountLabel: null, accountEmail: null }),
+      publishAsin: async () => ({ runId: "r", asin: "B0", published: [], captions: [] }),
+      runPipeline: async () => ({ stage: "published_existing", runId: "r", asin: "B0", published: [] }),
+      publishBatch: async (input) => {
+        capturedBatch = input;
+        return {
+          queuedCount: 4,
+          skipped: [],
+          jobs: [
+            { id: "p1", asin: "B0AAA11111", mode: "carousel", phase: "queued" },
+            { id: "p2", asin: "B0BBB22222", mode: "carousel", phase: "queued" },
+          ],
+        };
+      },
+    };
+
+    const res = await agent.runChatTurn(
+      [{ id: "1", role: "user", text: "Publish B0AAA11111 and B0BBB22222 carousel and reel in parallel with instrumental music", createdAt: new Date().toISOString() }],
+      mockDeps,
+    );
+    expect(res.provider).toBe("router");
+    expect(capturedBatch.asins).toEqual(["B0AAA11111", "B0BBB22222"]);
+    expect(capturedBatch.modes).toEqual(["carousel", "reel"]);
+    expect(capturedBatch.music).toEqual({ source: "preset", presetId: "lofi-chill", delivery: "carousel_slide1" });
+    expect(res.text).toContain("Queued 4 parallel Instagram publish job(s)");
+  });
+});
