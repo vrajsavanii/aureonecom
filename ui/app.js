@@ -3021,17 +3021,22 @@ function renderAutoDm() {
       linkInput.type = "url";
       linkInput.className = "dm-link-input";
       linkInput.style.flex = "1";
-      linkInput.placeholder = reel.suggestedLink ? `Product link (e.g. ${reel.suggestedLink})` : "https://www.amazon.in/dp/...";
-      linkInput.value = rule?.link ?? "";
+      linkInput.placeholder = reel.suggestedLink ? `Default: ${reel.suggestedLink}` : "https://www.amazon.in/dp/...";
+      linkInput.value = rule?.link || reel.suggestedLink || "";
       linkRow.appendChild(linkInput);
 
-      if (reel.suggestedLink && !linkInput.value) {
+      if (reel.suggestedLink) {
         const fillBtn = document.createElement("button");
         fillBtn.type = "button";
         fillBtn.className = "btn ghost small";
-        fillBtn.textContent = `Use ${reel.asin} link`;
+        fillBtn.textContent = `Use ${reel.asin || "ASIN"} link`;
+        fillBtn.hidden = linkInput.value.trim() === reel.suggestedLink;
+        linkInput.addEventListener("input", () => {
+          fillBtn.hidden = linkInput.value.trim() === reel.suggestedLink;
+        });
         fillBtn.addEventListener("click", () => {
           linkInput.value = reel.suggestedLink;
+          fillBtn.hidden = true;
           linkInput.focus();
         });
         linkRow.appendChild(fillBtn);

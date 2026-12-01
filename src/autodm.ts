@@ -7,6 +7,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { amazonDomain } from "./amazon";
 import type { IgComment } from "./instagram";
 
 export type ReelAutoDmRule = {
@@ -48,6 +49,7 @@ export type AutoDmState = {
   pollingEnabled: boolean;
   pollIntervalSec: number;
   rules: Record<string, ReelAutoDmRule>;
+  deletedRuleIds?: string[];
   repliedCommentIds: Record<string, string>;
   logs: AutoDmLogEntry[];
   lastRunAt: string | null;
@@ -115,6 +117,7 @@ export function loadAutoDmState(outRoot: string): AutoDmState {
     pollingEnabled: false,
     pollIntervalSec: 30,
     rules: {},
+    deletedRuleIds: [],
     repliedCommentIds: {},
     logs: [],
     lastRunAt: null,
@@ -142,6 +145,7 @@ export function loadAutoDmState(outRoot: string): AutoDmState {
       pollingEnabled: raw.pollingEnabled === true,
       pollIntervalSec: typeof raw.pollIntervalSec === "number" && raw.pollIntervalSec >= 10 ? Math.min(3600, raw.pollIntervalSec) : 30,
       rules,
+      deletedRuleIds: Array.isArray(raw.deletedRuleIds) ? raw.deletedRuleIds.map((id) => String(id)).filter(Boolean).slice(-300) : [],
       repliedCommentIds: raw.repliedCommentIds && typeof raw.repliedCommentIds === "object" ? raw.repliedCommentIds : {},
       logs: Array.isArray(raw.logs) ? raw.logs.slice(-100) : [],
       lastRunAt: typeof raw.lastRunAt === "string" ? raw.lastRunAt : null,
@@ -188,6 +192,8 @@ export function upsertAutoDmRule(
     permalink?: string | null;
     asin?: string | null;
     link?: string;
+    defaultLink?: string | null;
+    country?: string;
     message?: string;
     variations?: string[];
     commentReplyEnabled?: boolean;
@@ -201,7 +207,16 @@ export function upsertAutoDmRule(
 
   const state = loadAutoDmState(outRoot);
   const existing = state.rules[mediaId];
-  const link = input.link !== undefined ? validateHttpUrl(input.link) : existing?.link ?? "";
+  const rawAsin = (input.asin !== undefined ? input.asin : existing?.asin ?? null)?.trim().toUpperCase() || null;
+  const host = normalizeAmazonHost(input.country || "IN");
+  const fallbackAsinUrl =
+    (input.defaultLink ? validateHttpUrl(input.defaultLink) : "") ||
+    (rawAsin ? `https://${host}/dp/${rawAsin}` : "");
+
+  const explicitLink = input.link !== undefined ? validateHttpUrl(input.link) : existing?.link ?? "";
+  // Fall back to the ASIN link automatically whenever no custom URL was configured.
+  const link = explicitLink || fallbackAsinUrl;
+
   const variations =
     input.variations !== undefined || input.message !== undefined
       ? normalizeVariations(input.variations, input.message, existing?.variations ?? DEFAULT_VARIATIONS)
@@ -223,7 +238,7 @@ export function upsertAutoDmRule(
   const rule: ReelAutoDmRule = {
     mediaId,
     permalink: input.permalink !== undefined ? input.permalink : existing?.permalink ?? null,
-    asin: input.asin !== undefined ? input.asin : existing?.asin ?? null,
+    asin: rawAsin,
     link,
     message,
     variations,
@@ -238,6 +253,7 @@ export function upsertAutoDmRule(
   };
 
   state.rules[mediaId] = rule;
+  state.deletedRuleIds = (state.deletedRuleIds ?? []).filter((id) => id !== mediaId);
   saveAutoDmState(outRoot, state);
   return { state, rule };
 }
@@ -245,6 +261,9 @@ export function upsertAutoDmRule(
 export function deleteAutoDmRule(outRoot: string, mediaId: string): AutoDmState {
   const state = loadAutoDmState(outRoot);
   delete state.rules[mediaId];
+  const deleted = new Set(state.deletedRuleIds ?? []);
+  deleted.add(mediaId);
+  state.deletedRuleIds = [...deleted].slice(-300);
   saveAutoDmState(outRoot, state);
   return state;
 }
@@ -294,16 +313,35 @@ function replacePlaceholders(
     .trim();
 }
 
-export function renderDmText(
-  rule: Pick<ReelAutoDmRule, "link" | "message" | "variations" | "sentCount">,
-  comment: { name?: string | null; username?: string | null },
-  options: { brand?: string | null; variationIndex?: number } = {},
+function normalizeAmazonHost(marketOrDomain = "amazon.in"): string {
+  const clean = marketOrDomain.trim().toLowerCase();
+  if (!clean) return "www.amazon.in";
+  const domain = clean.includes(".") ? clean : amazonDomain(clean);
+  return domain.startsWith("www.") ? domain : `www.${domain}`;
+}
+
+export function resolveProductLink(
+  rule: Pick<ReelAutoDmRule, "link" | "asin">,
+  domain = "www.amazon.in",
 ): string {
+  const explicit = (rule.link ?? "").trim();
+  if (explicit) return explicit;
+  const asin = (rule.asin ?? "").trim().toUpperCase();
+  if (asin) return `https://${normalizeAmazonHost(domain)}/dp/${asin}`;
+  return "";
+}
+
+export function renderDmText(
+  rule: Pick<ReelAutoDmRule, "link" | "asin" | "message" | "variations" | "sentCount">,
+  comment: { name?: string | null; username?: string | null },
+  options: { brand?: string | null; variationIndex?: number; domain?: string } = {},
+): string {
+  const link = resolveProductLink(rule, options.domain);
   const template = selectDmTemplate(rule, options.variationIndex).trim() || DEFAULT_VARIATIONS[0];
   const hadLinkPlaceholder = /\{link\}/i.test(template);
-  let out = replacePlaceholders(template, comment, { brand: options.brand, link: rule.link });
-  if (!hadLinkPlaceholder && rule.link) {
-    out = out ? `${out} ${rule.link}` : rule.link;
+  let out = replacePlaceholders(template, comment, { brand: options.brand, link });
+  if (!hadLinkPlaceholder && link) {
+    out = out ? `${out} ${link}` : link;
   }
   return out.slice(0, 1000);
 }
@@ -346,7 +384,7 @@ export async function processAutoDmRules(
 
   const targetRules = Object.values(snapshot.rules).filter((rule) => {
     if (options.onlyMediaId) return rule.mediaId === options.onlyMediaId;
-    return rule.enabled && (Boolean(rule.link) || Boolean(rule.message));
+    return rule.enabled && (Boolean(resolveProductLink(rule)) || Boolean(rule.message));
   });
 
   const report: AutoDmRunReport = {
@@ -388,6 +426,9 @@ export async function processAutoDmRules(
       const resolvedName =
         comment.name || !deps.resolveUserName ? comment.name ?? null : await deps.resolveUserName(comment).catch(() => null);
       const varIdx = dryRun ? rule.sentCount + dryIndexOffset : rule.sentCount;
+      const resolvedLink = resolveProductLink(rule);
+      const selectedTpl = selectDmTemplate(rule, varIdx);
+      if (/\{link\}/i.test(selectedTpl) && !resolvedLink) continue;
       const replyText = renderDmText(
         rule,
         { name: resolvedName, username: comment.username },

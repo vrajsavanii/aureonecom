@@ -1282,6 +1282,17 @@ describe("src/autodm.ts", () => {
 
     dm.deleteAutoDmRule(outRoot, "r1");
     expect(dm.loadAutoDmState(outRoot).rules.r1).toBeUndefined();
+    expect(dm.loadAutoDmState(outRoot).deletedRuleIds).toContain("r1");
+
+    // Defaults to Amazon ASIN link whenever no explicit link is configured
+    const defOut = dm.upsertAutoDmRule(outRoot, {
+      mediaId: "r_def",
+      asin: "B0HMDCLDBB",
+      country: "IN",
+      enabled: true,
+    });
+    expect(defOut.rule.link).toBe("https://www.amazon.in/dp/B0HMDCLDBB");
+    expect(dm.resolveProductLink({ link: "", asin: "B0HMDCLDBB" })).toBe("https://www.amazon.in/dp/B0HMDCLDBB");
   });
 });
 

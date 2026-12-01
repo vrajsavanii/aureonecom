@@ -12,6 +12,16 @@ export type IgComment = {
   timestamp: string | null;
 };
 
+export type PublishedMediaItem = {
+  mediaId: string;
+  permalink: string | null;
+  caption: string;
+  mediaProductType: string | null;
+  mediaType: string | null;
+  timestamp: string | null;
+  comments: IgComment[];
+};
+
 type Json = Record<string, any>;
 
 function hostFor(token: string): string {
@@ -102,6 +112,17 @@ export async function resolvePageMessagingAuth(
   return { pageId, pageToken };
 }
 
+function mapRawComment(c: Json): IgComment {
+  return {
+    id: String(c.id ?? ""),
+    text: typeof c.text === "string" ? c.text : "",
+    username: typeof c.username === "string" ? c.username : (typeof c.from?.username === "string" ? c.from.username : ""),
+    fromId: typeof c.from?.id === "string" ? c.from.id : null,
+    name: typeof c.from?.name === "string" ? c.from.name : null,
+    timestamp: typeof c.timestamp === "string" ? c.timestamp : null,
+  };
+}
+
 export async function fetchReelComments(
   token: string,
   mediaId: string,
@@ -113,16 +134,56 @@ export async function fetchReelComments(
     limit: String(limit),
   });
   const items = Array.isArray(res.data) ? (res.data as Json[]) : [];
+  return items.map(mapRawComment).filter((c) => Boolean(c.id));
+}
+
+/** Fetches the latest IG media + bundled comments in 1 Graph API call (reduces latency & API usage). */
+export async function fetchRecentMediaWithComments(
+  token: string,
+  igUserId: string,
+  version: string,
+  limit = 25,
+): Promise<PublishedMediaItem[]> {
+  const res = await graph(token, version, `${encodeURIComponent(igUserId)}/media`, {
+    fields: "id,caption,media_type,media_product_type,permalink,timestamp,comments.limit(30){id,text,username,from,timestamp}",
+    limit: String(limit),
+  });
+  const items = Array.isArray(res.data) ? (res.data as Json[]) : [];
   return items
-    .map((c) => ({
-      id: String(c.id ?? ""),
-      text: typeof c.text === "string" ? c.text : "",
-      username: typeof c.username === "string" ? c.username : (typeof c.from?.username === "string" ? c.from.username : ""),
-      fromId: typeof c.from?.id === "string" ? c.from.id : null,
-      name: typeof c.from?.name === "string" ? c.from.name : null,
-      timestamp: typeof c.timestamp === "string" ? c.timestamp : null,
-    }))
-    .filter((c) => Boolean(c.id));
+    .map((m) => {
+      const rawComments = Array.isArray(m.comments?.data) ? (m.comments.data as Json[]) : [];
+      return {
+        mediaId: String(m.id ?? ""),
+        permalink: typeof m.permalink === "string" ? m.permalink : null,
+        caption: typeof m.caption === "string" ? m.caption : "",
+        mediaProductType: typeof m.media_product_type === "string" ? m.media_product_type : null,
+        mediaType: typeof m.media_type === "string" ? m.media_type : null,
+        timestamp: typeof m.timestamp === "string" ? m.timestamp : null,
+        comments: rawComments.map(mapRawComment).filter((c) => Boolean(c.id)),
+      };
+    })
+    .filter((m) => Boolean(m.mediaId));
+}
+
+/** Fetches metadata for one IG media object (used on real-time webhook auto-discovery for unconfigured Reels). */
+export async function fetchMediaDetails(
+  token: string,
+  mediaId: string,
+  version: string,
+): Promise<PublishedMediaItem | null> {
+  const m = await graph(token, version, encodeURIComponent(mediaId), {
+    fields: "id,caption,media_type,media_product_type,permalink,timestamp",
+  }).catch(() => null);
+  if (!m || !m.id) return null;
+  return {
+    mediaId: String(m.id),
+    permalink: typeof m.permalink === "string" ? m.permalink : null,
+    caption: typeof m.caption === "string" ? m.caption : "",
+    mediaProductType: typeof m.media_product_type === "string" ? m.media_product_type : null,
+    mediaType: typeof m.media_type === "string" ? m.media_type : null,
+    timestamp: typeof m.timestamp === "string" ? m.timestamp : null,
+    comments: [],
+  };
 }
 
 export async function fetchCommenterName(

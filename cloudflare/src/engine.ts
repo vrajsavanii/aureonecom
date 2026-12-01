@@ -7,12 +7,22 @@
  */
 import {
   fetchCommenterName,
+  fetchMediaDetails,
+  fetchRecentMediaWithComments,
   fetchReelComments,
   replyToComment,
   resolvePageMessagingAuth,
   sendCommentPrivateReply,
   type IgComment,
+  type PublishedMediaItem,
 } from "./meta";
+
+export type AsinHint = {
+  asin: string;
+  link: string;
+  title?: string;
+  tokens: string[];
+};
 
 export type ReelAutoDmRule = {
   mediaId: string;
@@ -25,6 +35,7 @@ export type ReelAutoDmRule = {
   commentReplies: string[];
   keywords: string[];
   enabled: boolean;
+  autoDiscovered?: boolean;
   updatedAt: string;
   sentCount: number;
   lastSentAt: string | null;
@@ -51,7 +62,11 @@ export type WorkerAutoDmState = {
   pollingEnabled: boolean;
   brand: string;
   igUserId: string;
+  amazonDomain: string;
+  defaultLink: string | null;
   rules: Record<string, ReelAutoDmRule>;
+  deletedRuleIds: string[];
+  asinHints: AsinHint[];
   /** Rolling tail of recently handled commentIds to avoid extra KV reads on idle polls. */
   recentRepliedIds: string[];
   lastPollAt: string | null;
@@ -117,18 +132,60 @@ function replacePlaceholders(
     .trim();
 }
 
-export function renderDmText(
-  rule: Pick<ReelAutoDmRule, "link" | "message" | "variations" | "sentCount">,
-  comment: { name?: string | null; username?: string | null },
-  options: { brand?: string | null; variationIndex?: number } = {},
+const HINT_STOPWORDS = new Set([
+  "the", "and", "for", "with", "your", "from", "this", "that", "here", "just", "now", "pack",
+  "pcs", "set", "new", "gift", "home", "tool", "tools", "item", "product", "amazon", "india",
+  "aureon", "aurnecom", "seconds", "minutes", "perfect", "easy", "best", "all", "into", "out",
+  "off", "use", "using", "white", "black", "multicolor", "portable", "design", "style", "pro",
+]);
+
+function normalizeAmazonHost(domain = "www.amazon.in"): string {
+  const clean = domain.trim().toLowerCase();
+  if (!clean) return "www.amazon.in";
+  return clean.startsWith("www.") ? clean : `www.${clean}`;
+}
+
+export function extractAsinFromText(text: string): string | null {
+  const m = /\b(B0[A-Z0-9]{8})\b/i.exec(text);
+  return m ? m[1].toUpperCase() : null;
+}
+
+export function extractHintTokens(text: string): string[] {
+  const words = text.toLowerCase().match(/[a-z0-9]{3,}/g) ?? [];
+  const unique: string[] = [];
+  for (const w of words) {
+    if (HINT_STOPWORDS.has(w) || /^\d+$/.test(w)) continue;
+    if (!unique.includes(w)) unique.push(w);
+    if (unique.length >= 24) break;
+  }
+  return unique;
+}
+
+/** Resolves the product link: uses rule.link if set, otherwise builds an Amazon URL from rule.asin. */
+export function resolveProductLink(
+  rule: Pick<ReelAutoDmRule, "link" | "asin">,
+  amazonDomain = "www.amazon.in",
 ): string {
+  const explicit = (rule.link ?? "").trim();
+  if (explicit) return explicit;
+  const asin = (rule.asin ?? "").trim().toUpperCase();
+  if (asin) return `https://${normalizeAmazonHost(amazonDomain)}/dp/${asin}`;
+  return "";
+}
+
+export function renderDmText(
+  rule: Pick<ReelAutoDmRule, "link" | "asin" | "message" | "variations" | "sentCount">,
+  comment: { name?: string | null; username?: string | null },
+  options: { brand?: string | null; variationIndex?: number; amazonDomain?: string } = {},
+): string {
+  const link = resolveProductLink(rule, options.amazonDomain);
   const list = rule.variations?.length ? rule.variations : [rule.message || DEFAULT_VARIATIONS[0]];
   const idx = typeof options.variationIndex === "number" ? options.variationIndex : rule.sentCount ?? 0;
   const template = selectTemplate(list, idx, DEFAULT_VARIATIONS[0]).trim() || DEFAULT_VARIATIONS[0];
   const hadLinkPlaceholder = /\{link\}/i.test(template);
-  let out = replacePlaceholders(template, comment, { brand: options.brand, link: rule.link });
-  if (!hadLinkPlaceholder && rule.link) {
-    out = out ? `${out} ${rule.link}` : rule.link;
+  let out = replacePlaceholders(template, comment, { brand: options.brand, link });
+  if (!hadLinkPlaceholder && link) {
+    out = out ? `${out} ${link}` : link;
   }
   return out.slice(0, 1000);
 }
@@ -188,11 +245,93 @@ export async function loadWorkerState(
     pollingEnabled: raw?.pollingEnabled !== false,
     brand: (raw?.brand || defaults.brand || "aurnecom").replace(/^@+/, ""),
     igUserId: raw?.igUserId || defaults.igUserId || "",
+    amazonDomain: normalizeAmazonHost(typeof raw?.amazonDomain === "string" ? raw.amazonDomain : "www.amazon.in"),
+    defaultLink: typeof raw?.defaultLink === "string" && raw.defaultLink.trim() ? raw.defaultLink.trim() : null,
     rules,
+    deletedRuleIds: Array.isArray(raw?.deletedRuleIds) ? raw.deletedRuleIds.map((id) => String(id)).filter(Boolean).slice(-300) : [],
+    asinHints: Array.isArray(raw?.asinHints)
+      ? raw.asinHints.filter((h): h is AsinHint => Boolean(h && h.asin && h.link && Array.isArray(h.tokens)))
+      : [],
     recentRepliedIds: Array.isArray(raw?.recentRepliedIds) ? raw.recentRepliedIds.slice(-MAX_RECENT_IDS) : [],
     lastPollAt: typeof raw?.lastPollAt === "string" ? raw.lastPollAt : null,
     lastError: typeof raw?.lastError === "string" ? raw.lastError : null,
   };
+}
+
+function findMatchingAsinHint(caption: string, hints: AsinHint[]): AsinHint | null {
+  const clean = caption.trim();
+  if (!clean || hints.length === 0) return null;
+  const captionWords = new Set(clean.toLowerCase().match(/[a-z0-9]{3,}/g) ?? []);
+  if (captionWords.size === 0) return null;
+
+  let best: { hint: AsinHint; score: number } | null = null;
+  let secondScore = 0;
+
+  for (const hint of hints) {
+    let score = 0;
+    for (const t of hint.tokens) {
+      if (captionWords.has(t)) score += 1;
+    }
+    if (!best || score > best.score) {
+      secondScore = best?.score ?? 0;
+      best = { hint, score };
+    } else if (score > secondScore) {
+      secondScore = score;
+    }
+  }
+
+  if (!best || best.score < 2) return null;
+  if (best.score === secondScore) return null;
+  return best.hint;
+}
+
+/** Auto-provisions an enabled ASIN-linked rule for any newly discovered Reel that is not yet configured. */
+export function ensureRuleForDiscoveredReel(
+  state: WorkerAutoDmState,
+  media: Pick<PublishedMediaItem, "mediaId" | "permalink" | "caption" | "mediaProductType" | "mediaType">,
+): { rule: ReelAutoDmRule | null; created: boolean } {
+  const existing = state.rules[media.mediaId];
+  if (existing) return { rule: existing, created: false };
+  if (state.deletedRuleIds.includes(media.mediaId)) return { rule: null, created: false };
+
+  const isReel =
+    media.mediaProductType === "REELS" ||
+    (!media.mediaProductType && media.mediaType === "VIDEO");
+  if (!isReel) return { rule: null, created: false };
+
+  const captionAsin = extractAsinFromText(media.caption || "");
+  const matchedHint = captionAsin
+    ? state.asinHints.find((h) => h.asin.toUpperCase() === captionAsin) ?? {
+        asin: captionAsin,
+        link: `https://${normalizeAmazonHost(state.amazonDomain)}/dp/${captionAsin}`,
+        tokens: [],
+      }
+    : findMatchingAsinHint(media.caption || "", state.asinHints);
+
+  const asin = matchedHint?.asin ?? null;
+  const link = matchedHint?.link || state.defaultLink || "";
+  if (!link) return { rule: null, created: false };
+
+  const variations = [...DEFAULT_VARIATIONS];
+  const createdRule: ReelAutoDmRule = {
+    mediaId: media.mediaId,
+    permalink: media.permalink ?? null,
+    asin,
+    link,
+    message: variations[0],
+    variations,
+    commentReplyEnabled: true,
+    commentReplies: [...DEFAULT_COMMENT_REPLIES],
+    keywords: [],
+    enabled: true,
+    autoDiscovered: true,
+    updatedAt: new Date().toISOString(),
+    sentCount: 0,
+    lastSentAt: null,
+    lastError: null,
+  };
+  state.rules[media.mediaId] = createdRule;
+  return { rule: createdRule, created: true };
 }
 
 export async function loadWorkerLogs(kv: KVNamespace): Promise<AutoDmLogEntry[]> {
@@ -225,7 +364,7 @@ async function processSingleComment(params: {
   version: string;
   brand: string;
   igUserId: string;
-  pageAuth: { pageId: string; pageToken: string } | null;
+  getPageAuth: () => Promise<{ pageId: string; pageToken: string } | null>;
   state: WorkerAutoDmState;
   rule: ReelAutoDmRule;
   comment: IgComment;
@@ -233,7 +372,7 @@ async function processSingleComment(params: {
   dryRun: boolean;
   dryOffset?: number;
 }): Promise<{ matched: boolean; sent: boolean; commentReplied: boolean; failed: boolean; stateDirty: boolean; entry: AutoDmLogEntry | null }> {
-  const { kv, token, version, brand, igUserId, pageAuth, state, rule, comment, source, dryRun, dryOffset = 0 } = params;
+  const { kv, token, version, brand, igUserId, getPageAuth, state, rule, comment, source, dryRun, dryOffset = 0 } = params;
   const ownUser = brand.trim().replace(/^@+/, "").toLowerCase();
 
   if (!comment.id) return { matched: false, sent: false, commentReplied: false, failed: false, stateDirty: false, entry: null };
@@ -250,9 +389,21 @@ async function processSingleComment(params: {
     return { matched: false, sent: false, commentReplied: false, failed: false, stateDirty: false, entry: null };
   }
 
-  const resolvedName = comment.name || (comment.fromId ? await fetchCommenterName(token, comment.fromId, pageAuth, version) : null);
   const varIdx = dryRun ? rule.sentCount + dryOffset : rule.sentCount;
-  const replyText = renderDmText(rule, { name: resolvedName, username: comment.username }, { brand, variationIndex: varIdx });
+  const resolvedLink = resolveProductLink(rule, state.amazonDomain);
+  const selectedList = rule.variations?.length ? rule.variations : [rule.message || DEFAULT_VARIATIONS[0]];
+  const selectedTemplate = selectTemplate(selectedList, varIdx, DEFAULT_VARIATIONS[0]);
+  if (/\{link\}/i.test(selectedTemplate) && !resolvedLink) {
+    return { matched: false, sent: false, commentReplied: false, failed: false, stateDirty: false, entry: null };
+  }
+
+  const pageAuth = await getPageAuth();
+  const resolvedName = comment.name || (comment.fromId ? await fetchCommenterName(token, comment.fromId, pageAuth, version) : null);
+  const replyText = renderDmText(
+    rule,
+    { name: resolvedName, username: comment.username },
+    { brand, variationIndex: varIdx, amazonDomain: state.amazonDomain },
+  );
   if (!replyText) {
     return { matched: false, sent: false, commentReplied: false, failed: false, stateDirty: false, entry: null };
   }
@@ -316,6 +467,67 @@ async function processSingleComment(params: {
   }
 }
 
+function createPageAuthGetter(token: string, igUserId: string, version: string): () => Promise<{ pageId: string; pageToken: string } | null> {
+  let promise: Promise<{ pageId: string; pageToken: string } | null> | null = null;
+  return () => {
+    if (token.startsWith("IG")) return Promise.resolve(null);
+    if (!promise) {
+      promise = resolvePageMessagingAuth(token, igUserId || undefined, version).catch(() => null);
+    }
+    return promise;
+  };
+}
+
+async function processRuleComments(params: {
+  kv: KVNamespace;
+  token: string;
+  version: string;
+  igUserId: string;
+  getPageAuth: () => Promise<{ pageId: string; pageToken: string } | null>;
+  state: WorkerAutoDmState;
+  rule: ReelAutoDmRule;
+  comments: IgComment[];
+  source: "cron" | "webhook" | "manual";
+  dryRun: boolean;
+  report: WorkerRunReport;
+}): Promise<{ stateDirty: boolean; lastError: string | null }> {
+  let stateDirty = false;
+  let lastError: string | null = null;
+  let dryOffset = 0;
+
+  for (const comment of params.comments) {
+    params.report.checkedComments += 1;
+    const out = await processSingleComment({
+      kv: params.kv,
+      token: params.token,
+      version: params.version,
+      brand: params.state.brand,
+      igUserId: params.state.igUserId || params.igUserId,
+      getPageAuth: params.getPageAuth,
+      state: params.state,
+      rule: params.rule,
+      comment,
+      source: params.source,
+      dryRun: params.dryRun,
+      dryOffset,
+    });
+    if (out.matched) {
+      params.report.matched += 1;
+      if (params.dryRun) dryOffset += 1;
+    }
+    if (out.sent) params.report.sent += 1;
+    if (out.commentReplied) params.report.commentReplied += 1;
+    if (out.failed) {
+      params.report.failed += 1;
+      lastError = out.entry?.error ?? lastError;
+    }
+    if (out.stateDirty) stateDirty = true;
+    if (out.entry) params.report.entries.push(out.entry);
+  }
+
+  return { stateDirty, lastError };
+}
+
 export async function runWorkerPollCycle(params: {
   kv: KVNamespace;
   token: string;
@@ -328,7 +540,7 @@ export async function runWorkerPollCycle(params: {
 }): Promise<WorkerRunReport> {
   const { kv, token, version, defaults, source, dryRun = false, allRules = false } = params;
   const state = await loadWorkerState(kv, defaults);
-  const enabledRules = Object.values(state.rules).filter((r) => r.enabled && (Boolean(r.link) || Boolean(r.message)));
+  const igUserId = state.igUserId || defaults.igUserId;
 
   const report: WorkerRunReport = {
     checkedRules: 0,
@@ -341,79 +553,101 @@ export async function runWorkerPollCycle(params: {
     entries: [],
   };
 
-  if (enabledRules.length === 0) return report;
-
-  // Bounded round-robin selection on 1-minute Cron ticks keeps Meta Graph API calls well under hourly rate caps.
-  let targetRules = enabledRules;
-  if (!allRules && enabledRules.length > RULES_PER_CRON_TICK) {
-    const minute = typeof params.tickMinute === "number" ? params.tickMinute : Math.floor(Date.now() / 60_000);
-    const start = (minute * RULES_PER_CRON_TICK) % enabledRules.length;
-    targetRules = [];
-    for (let i = 0; i < RULES_PER_CRON_TICK; i++) {
-      targetRules.push(enabledRules[(start + i) % enabledRules.length]);
-    }
-  }
-  report.checkedRules = targetRules.length;
-
-  let pageAuth: { pageId: string; pageToken: string } | null = null;
-  if (!token.startsWith("IG")) {
-    pageAuth = await resolvePageMessagingAuth(token, state.igUserId || undefined, version).catch(() => null);
-  }
-
+  const getPageAuth = createPageAuthGetter(token, igUserId, version);
   let stateDirty = false;
   let lastError: string | null = null;
+  const handledRuleIds = new Set<string>();
 
-  for (const rule of targetRules) {
-    let comments: IgComment[];
-    try {
-      comments = await fetchReelComments(token, rule.mediaId, version);
+  // 1) Fast path: 1 bundled Graph API read checks all recent Reels + comments and auto-discovers new Reels.
+  const recentMedia = igUserId
+    ? await fetchRecentMediaWithComments(token, igUserId, version, 25).catch(() => null)
+    : null;
+
+  if (recentMedia && recentMedia.length > 0) {
+    for (const media of recentMedia) {
+      const { rule, created } = ensureRuleForDiscoveredReel(state, media);
+      if (created) stateDirty = true;
+      if (!rule || !rule.enabled) continue;
+      if (!resolveProductLink(rule, state.amazonDomain) && !rule.message) continue;
+
+      handledRuleIds.add(rule.mediaId);
+      report.checkedRules += 1;
       if (rule.lastError !== null) {
         rule.lastError = null;
         stateDirty = true;
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      lastError = msg;
-      if (rule.lastError !== msg) {
-        rule.lastError = msg;
-        stateDirty = true;
-      }
-      continue;
-    }
 
-    let dryOffset = 0;
-    for (const comment of comments) {
-      report.checkedComments += 1;
-      const out = await processSingleComment({
+      const res = await processRuleComments({
         kv,
         token,
         version,
-        brand: state.brand,
-        igUserId: state.igUserId,
-        pageAuth,
+        igUserId,
+        getPageAuth,
         state,
         rule,
-        comment,
+        comments: media.comments,
         source,
         dryRun,
-        dryOffset,
+        report,
       });
-      if (out.matched) {
-        report.matched += 1;
-        if (dryRun) dryOffset += 1;
-      }
-      if (out.sent) report.sent += 1;
-      if (out.commentReplied) report.commentReplied += 1;
-      if (out.failed) {
-        report.failed += 1;
-        lastError = out.entry?.error ?? lastError;
-      }
-      if (out.stateDirty) stateDirty = true;
-      if (out.entry) report.entries.push(out.entry);
+      if (res.stateDirty) stateDirty = true;
+      if (res.lastError) lastError = res.lastError;
     }
   }
 
-  // Write to KV ONLY when actual replies/failures/error-clears occurred (preserves free-tier 1,000 writes/day limit).
+  // 2) Fallback / older rules not covered in the bundled recent-25 response.
+  const remainingRules = Object.values(state.rules).filter(
+    (r) => !handledRuleIds.has(r.mediaId) && r.enabled && (Boolean(resolveProductLink(r, state.amazonDomain)) || Boolean(r.message)),
+  );
+  if (remainingRules.length > 0) {
+    let targetRules = remainingRules;
+    if (!allRules && remainingRules.length > RULES_PER_CRON_TICK) {
+      const minute = typeof params.tickMinute === "number" ? params.tickMinute : Math.floor(Date.now() / 60_000);
+      const start = (minute * RULES_PER_CRON_TICK) % remainingRules.length;
+      targetRules = [];
+      for (let i = 0; i < RULES_PER_CRON_TICK; i++) {
+        targetRules.push(remainingRules[(start + i) % remainingRules.length]);
+      }
+    }
+    report.checkedRules += targetRules.length;
+
+    for (const rule of targetRules) {
+      let comments: IgComment[];
+      try {
+        comments = await fetchReelComments(token, rule.mediaId, version);
+        if (rule.lastError !== null) {
+          rule.lastError = null;
+          stateDirty = true;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        lastError = msg;
+        if (rule.lastError !== msg) {
+          rule.lastError = msg;
+          stateDirty = true;
+        }
+        continue;
+      }
+
+      const res = await processRuleComments({
+        kv,
+        token,
+        version,
+        igUserId,
+        getPageAuth,
+        state,
+        rule,
+        comments,
+        source,
+        dryRun,
+        report,
+      });
+      if (res.stateDirty) stateDirty = true;
+      if (res.lastError) lastError = res.lastError;
+    }
+  }
+
+  // Write to KV ONLY when actual replies/failures/new rules/error-clears occurred (preserves free-tier write limit).
   if (!dryRun && (stateDirty || report.entries.length > 0)) {
     state.lastPollAt = new Date().toISOString();
     state.lastError = lastError;
@@ -437,20 +671,35 @@ export async function handleWebhookComment(params: {
 }): Promise<AutoDmLogEntry | null> {
   const { kv, token, version, defaults, mediaId, comment } = params;
   const state = await loadWorkerState(kv, defaults);
-  const rule = state.rules[mediaId];
-  if (!rule || !rule.enabled) return null;
+  let rule = state.rules[mediaId];
+  let createdRule = false;
 
-  const pageAuth = token.startsWith("IG")
-    ? null
-    : await resolvePageMessagingAuth(token, state.igUserId || undefined, version).catch(() => null);
+  // Auto-discover newly published Reels in real-time when a webhook comment arrives before local sync runs.
+  if (!rule && !state.deletedRuleIds.includes(mediaId)) {
+    const media = await fetchMediaDetails(token, mediaId, version);
+    if (media) {
+      const discovered = ensureRuleForDiscoveredReel(state, media);
+      if (discovered.rule) {
+        rule = discovered.rule;
+        createdRule = discovered.created;
+      }
+    }
+  }
+
+  if (!rule || !rule.enabled) {
+    return null;
+  }
+
+  const igUserId = state.igUserId || defaults.igUserId;
+  const getPageAuth = createPageAuthGetter(token, igUserId, version);
 
   const out = await processSingleComment({
     kv,
     token,
     version,
     brand: state.brand,
-    igUserId: state.igUserId,
-    pageAuth,
+    igUserId,
+    getPageAuth,
     state,
     rule,
     comment,
@@ -458,7 +707,7 @@ export async function handleWebhookComment(params: {
     dryRun: false,
   });
 
-  if (out.stateDirty || out.entry) {
+  if (createdRule || out.stateDirty || out.entry) {
     state.lastPollAt = new Date().toISOString();
     if (out.entry && !out.entry.ok) state.lastError = out.entry.error ?? null;
     await kv.put(STATE_KEY, JSON.stringify(state));
@@ -478,16 +727,26 @@ export async function syncStateFromLocal(
     pollingEnabled?: boolean;
     brand?: string;
     igUserId?: string;
+    amazonDomain?: string;
+    defaultLink?: string | null;
+    deletedRuleIds?: string[];
+    asinHints?: AsinHint[];
     rules?: Record<string, Partial<ReelAutoDmRule>>;
     repliedCommentIds?: Record<string, string>;
   },
 ): Promise<{ syncedRules: number; seededRepliedIds: number; state: WorkerAutoDmState }> {
   const current = await loadWorkerState(kv, defaults);
-  const nextRules: Record<string, ReelAutoDmRule> = {};
+  const amazonHost = normalizeAmazonHost(payload.amazonDomain || current.amazonDomain || "www.amazon.in");
+  const deletedSet = new Set<string>([
+    ...current.deletedRuleIds,
+    ...(Array.isArray(payload.deletedRuleIds) ? payload.deletedRuleIds.map((id) => String(id).trim()).filter(Boolean) : []),
+  ]);
 
+  const nextRules: Record<string, ReelAutoDmRule> = {};
   const incomingRules = payload.rules ?? {};
   for (const [mediaId, incoming] of Object.entries(incomingRules)) {
     if (!incoming || typeof incoming !== "object") continue;
+    deletedSet.delete(mediaId);
     const prev = current.rules[mediaId];
     const variations = Array.isArray(incoming.variations) && incoming.variations.length > 0
       ? incoming.variations.slice(0, 2)
@@ -497,18 +756,22 @@ export async function syncStateFromLocal(
     const commentReplies = Array.isArray(incoming.commentReplies) && incoming.commentReplies.length > 0
       ? incoming.commentReplies.slice(0, 4)
       : prev?.commentReplies ?? [...DEFAULT_COMMENT_REPLIES];
+    const asin = (incoming.asin ?? prev?.asin ?? null)?.trim().toUpperCase() || null;
+    const rawLink = String(incoming.link ?? prev?.link ?? "").trim();
+    const resolvedLink = rawLink || (asin ? `https://${amazonHost}/dp/${asin}` : "");
 
     nextRules[mediaId] = {
       mediaId,
       permalink: incoming.permalink ?? prev?.permalink ?? null,
-      asin: incoming.asin ?? prev?.asin ?? null,
-      link: String(incoming.link ?? prev?.link ?? ""),
+      asin,
+      link: resolvedLink,
       message: variations[0],
       variations,
       commentReplyEnabled: incoming.commentReplyEnabled !== undefined ? Boolean(incoming.commentReplyEnabled) : prev?.commentReplyEnabled ?? true,
       commentReplies,
       keywords: Array.isArray(incoming.keywords) ? incoming.keywords : prev?.keywords ?? [],
       enabled: incoming.enabled !== undefined ? Boolean(incoming.enabled) : prev?.enabled ?? true,
+      autoDiscovered: incoming.autoDiscovered ?? false,
       updatedAt: incoming.updatedAt || new Date().toISOString(),
       sentCount: Math.max(prev?.sentCount ?? 0, Number(incoming.sentCount ?? 0) || 0),
       lastSentAt: prev?.lastSentAt && (!incoming.lastSentAt || prev.lastSentAt > incoming.lastSentAt)
@@ -516,6 +779,13 @@ export async function syncStateFromLocal(
         : incoming.lastSentAt ?? prev?.lastSentAt ?? null,
       lastError: null,
     };
+  }
+
+  // Keep Worker auto-discovered rules that local Content Studio hasn't synced yet (unless deleted).
+  for (const [mediaId, prev] of Object.entries(current.rules)) {
+    if (!nextRules[mediaId] && prev.autoDiscovered && !deletedSet.has(mediaId)) {
+      nextRules[mediaId] = prev;
+    }
   }
 
   let seededRepliedIds = 0;
@@ -529,11 +799,21 @@ export async function syncStateFromLocal(
     }
   }
 
+  const nextHints = Array.isArray(payload.asinHints)
+    ? payload.asinHints.filter((h): h is AsinHint => Boolean(h && h.asin && h.link && Array.isArray(h.tokens)))
+    : current.asinHints;
+
   const merged: WorkerAutoDmState = {
     pollingEnabled: payload.pollingEnabled !== undefined ? Boolean(payload.pollingEnabled) : current.pollingEnabled,
     brand: (payload.brand || current.brand || defaults.brand || "aurnecom").replace(/^@+/, ""),
     igUserId: payload.igUserId || current.igUserId || defaults.igUserId || "",
+    amazonDomain: amazonHost,
+    defaultLink: payload.defaultLink !== undefined
+      ? (typeof payload.defaultLink === "string" && payload.defaultLink.trim() ? payload.defaultLink.trim() : null)
+      : current.defaultLink,
     rules: nextRules,
+    deletedRuleIds: [...deletedSet].slice(-300),
+    asinHints: nextHints,
     recentRepliedIds: current.recentRepliedIds,
     lastPollAt: current.lastPollAt,
     lastError: null,

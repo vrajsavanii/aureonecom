@@ -66,6 +66,7 @@ import {
   extractAsinFromText,
   loadAutoDmState,
   processAutoDmRules,
+  resolveProductLink,
   setAutoDmPolling,
   upsertAutoDmRule,
 } from "./autodm";
@@ -717,6 +718,41 @@ function resolveSafeSubpath(baseDir: string, rel: string, minSegments = 1, maxSe
   return resolved;
 }
 
+const HINT_STOPWORDS = new Set([
+  "the", "and", "for", "with", "your", "from", "this", "that", "here", "just", "now", "pack",
+  "pcs", "set", "new", "gift", "home", "tool", "tools", "item", "product", "amazon", "india",
+  "aureon", "aurnecom", "seconds", "minutes", "perfect", "easy", "best", "all", "into", "out",
+  "off", "use", "using", "white", "black", "multicolor", "portable", "design", "style", "pro",
+]);
+
+function extractHintTokens(text: string): string[] {
+  const words = text.toLowerCase().match(/[a-z0-9]{3,}/g) ?? [];
+  const unique: string[] = [];
+  for (const w of words) {
+    if (HINT_STOPWORDS.has(w) || /^\d+$/.test(w)) continue;
+    if (!unique.includes(w)) unique.push(w);
+    if (unique.length >= 24) break;
+  }
+  return unique;
+}
+
+async function resolveReelContext(runDir: string, runId: string, caption = "") {
+  let metaAsin = "";
+  let metaCountry = "";
+  try {
+    const raw = await readFile(path.join(runDir, "meta.json"), "utf8");
+    const parsed = JSON.parse(raw) as { asin?: string; country?: string };
+    metaAsin = String(parsed.asin ?? "").trim().toUpperCase();
+    metaCountry = String(parsed.country ?? "").trim().toUpperCase();
+  } catch {}
+  const asin = metaAsin || extractAsinFromText(runId) || extractAsinFromText(caption) || null;
+  const market = metaCountry || loadConfig().country || "IN";
+  const scraped = asin ? await loadScrape(asin).catch(() => null) : null;
+  const domain = amazonDomain(market);
+  const link = scraped?.summary?.url || (asin ? resolveProductLink({ link: "", asin }, domain) : "");
+  return { asin, market, scraped, link };
+}
+
 /** Prepare media, host it publicly, then hand it to Instagram. */
 async function publishPost(body: Record<string, unknown>) {
   if (publishing) throw new HttpError(409, "A publish is already running");
@@ -801,7 +837,54 @@ async function publishPost(body: Record<string, unknown>) {
     broadcast("results");
     if (mode === "reel") {
       reelsCache = null;
+      // Auto-create & enable an ASIN-linked Auto-DM rule for every newly published Reel,
+      // then enhance with AI variations and push to the 24/7 Cloudflare Worker immediately.
+      if (body.autoDmEnabled !== false) {
+        const ctx = await resolveReelContext(runDir, runId, caption);
+        if (ctx.asin && ctx.link) {
+          try {
+            const existing = loadAutoDmState(OUT_ROOT).rules[result.mediaId];
+            if (!existing) {
+              upsertAutoDmRule(OUT_ROOT, {
+                mediaId: result.mediaId,
+                permalink: result.permalink ?? null,
+                asin: ctx.asin,
+                link: ctx.link,
+                defaultLink: ctx.link,
+                country: ctx.market,
+                enabled: true,
+              });
+              const draft = await writeDmReplies({
+                asin: ctx.asin,
+                product: ctx.scraped?.summary?.title ?? undefined,
+                reelCaption: caption,
+                brand: account.username || brandName(),
+                marketplace: ctx.market,
+                scrape: ctx.scraped,
+                count: 2,
+              }).catch(() => null);
+              if (draft) {
+                upsertAutoDmRule(OUT_ROOT, {
+                  mediaId: result.mediaId,
+                  permalink: result.permalink ?? null,
+                  asin: ctx.asin,
+                  link: ctx.link,
+                  defaultLink: ctx.link,
+                  country: ctx.market,
+                  variations: draft.variations,
+                  commentReplies: draft.commentReplies,
+                  enabled: true,
+                });
+              }
+              log("info", `Auto-DM enabled for new Reel ${result.mediaId} (${ctx.asin} → ${ctx.link})`);
+            }
+          } catch (dmErr) {
+            log("warn", `Auto-DM rule creation failed: ${(dmErr as Error).message}`);
+          }
+        }
+      }
       void autoDmPayload().then((payload) => broadcast("autodm", payload)).catch(() => {});
+      await syncAutoDmToCloud().catch(() => {});
     }
     log("ok", `Posted ${mode} to @${account.username}${result.permalink ? ` → ${result.permalink}` : ""}`);
     return { ...result, mode, username: account.username };
@@ -1871,6 +1954,8 @@ function buildAgentDeps(): AgentDeps {
           permalink: target?.permalink ?? null,
           asin: target?.asin ?? input.asin ?? null,
           link: input.link,
+          defaultLink: target?.suggestedLink ?? undefined,
+          country: loadConfig().country,
           message: input.message,
           ...(autoDraft ? { variations: autoDraft.variations, commentReplies: autoDraft.commentReplies } : {}),
           ...(input.commentReplies ? { commentReplies: input.commentReplies } : {}),
@@ -1908,13 +1993,39 @@ function buildAgentDeps(): AgentDeps {
 
 // ---------------------------------------------------------------- auto-DM per published reel
 
+function matchAsinFromScrapes(
+  caption: string,
+  scrapes: Awaited<ReturnType<typeof listScrapes>>,
+): string | null {
+  const words = new Set(caption.toLowerCase().match(/[a-z0-9]{3,}/g) ?? []);
+  if (words.size === 0 || scrapes.length === 0) return null;
+  let best: { asin: string; score: number } | null = null;
+  let secondScore = 0;
+  for (const s of scrapes) {
+    const tokens = extractHintTokens(s.summary.title || "");
+    let score = 0;
+    for (const t of tokens) {
+      if (words.has(t)) score += 1;
+    }
+    if (!best || score > best.score) {
+      secondScore = best?.score ?? 0;
+      best = { asin: s.asin, score };
+    } else if (score > secondScore) {
+      secondScore = score;
+    }
+  }
+  if (!best || best.score < 2 || best.score === secondScore) return null;
+  return best.asin;
+}
+
 async function publishedReelsCatalog(refresh = false) {
   const runs = await listRuns();
   const library = buildLibrary(runs);
   const scrapes = await listScrapes();
   const scrapeUrlByAsin = new Map(scrapes.map((s) => [s.asin, s.summary.url]));
   const country = loadConfig().country;
-  const dmState = loadAutoDmState(OUT_ROOT);
+  const domain = amazonDomain(country);
+  let dmState = loadAutoDmState(OUT_ROOT);
 
   const localByMedia = new Map<string, { asin: string; permalink: string | null; caption: string; publishedAt: string; thumbUrl: string | null; runId: string }>();
   for (const item of library) {
@@ -1966,8 +2077,10 @@ async function publishedReelsCatalog(refresh = false) {
   for (const reel of liveReels) {
     seen.add(reel.mediaId);
     const local = localByMedia.get(reel.mediaId);
-    const asin = local?.asin ?? extractAsinFromText(reel.caption);
-    const suggestedLink = asin ? scrapeUrlByAsin.get(asin) || `https://${amazonDomain(country)}/dp/${asin}` : null;
+    const asin = local?.asin ?? extractAsinFromText(reel.caption) ?? matchAsinFromScrapes(reel.caption, scrapes);
+    const suggestedLink = asin
+      ? resolveProductLink({ link: scrapeUrlByAsin.get(asin) ?? "", asin }, domain)
+      : null;
     out.push({
       mediaId: reel.mediaId,
       permalink: reel.permalink ?? local?.permalink ?? null,
@@ -1984,7 +2097,7 @@ async function publishedReelsCatalog(refresh = false) {
   for (const [mediaId, local] of localByMedia.entries()) {
     if (seen.has(mediaId)) continue;
     seen.add(mediaId);
-    const suggestedLink = scrapeUrlByAsin.get(local.asin) || `https://${amazonDomain(country)}/dp/${local.asin}`;
+    const suggestedLink = resolveProductLink({ link: scrapeUrlByAsin.get(local.asin) ?? "", asin: local.asin }, domain);
     out.push({
       mediaId,
       permalink: local.permalink,
@@ -1996,6 +2109,31 @@ async function publishedReelsCatalog(refresh = false) {
       source: "local",
       rule: dmState.rules[mediaId] ?? null,
     });
+  }
+
+  // Auto-enable ASIN-linked Auto-DM defaults for every discovered Reel unless explicitly deleted.
+  const deleted = new Set(dmState.deletedRuleIds ?? []);
+  let autoCreated = 0;
+  for (const entry of out) {
+    if (!entry.rule && !deleted.has(entry.mediaId) && entry.asin && entry.suggestedLink) {
+      try {
+        const res = upsertAutoDmRule(OUT_ROOT, {
+          mediaId: entry.mediaId,
+          permalink: entry.permalink,
+          asin: entry.asin,
+          link: entry.suggestedLink,
+          defaultLink: entry.suggestedLink,
+          country,
+          enabled: true,
+        });
+        entry.rule = res.rule;
+        autoCreated += 1;
+      } catch {}
+    }
+  }
+  if (autoCreated > 0) {
+    log("info", `Auto-DM enabled with ASIN link default for ${autoCreated} published Reel(s)`);
+    void syncAutoDmToCloud().catch(() => {});
   }
 
   return out;
@@ -2068,6 +2206,41 @@ async function runAutoDmCycle(options: { dryRun?: boolean; onlyMediaId?: string 
   }
 }
 
+async function buildAsinHintsForCloud(amazonHost: string) {
+  const hintMap = new Map<string, { asin: string; link: string; title: string; tokens: Set<string> }>();
+  const scrapes = await listScrapes().catch(() => []);
+  for (const s of scrapes) {
+    const asin = s.asin.trim().toUpperCase();
+    if (!asin) continue;
+    const title = String(s.summary?.title ?? "").trim();
+    const link = s.summary?.url || `https://${amazonHost}/dp/${asin}`;
+    hintMap.set(asin, { asin, link, title, tokens: new Set(extractHintTokens(title)) });
+  }
+  const runs = await listRuns().catch(() => []);
+  for (const r of runs) {
+    const asin = r.asin.trim().toUpperCase();
+    if (!asin) continue;
+    const hint = hintMap.get(asin) ?? {
+      asin,
+      link: `https://${amazonHost}/dp/${asin}`,
+      title: "",
+      tokens: new Set<string>(),
+    };
+    for (const p of r.published) {
+      if (p.caption) {
+        for (const t of extractHintTokens(p.caption)) hint.tokens.add(t);
+      }
+    }
+    hintMap.set(asin, hint);
+  }
+  return [...hintMap.values()].map((h) => ({
+    asin: h.asin,
+    link: h.link,
+    title: h.title,
+    tokens: [...h.tokens].slice(0, 24),
+  }));
+}
+
 /** Best-effort background sync of Auto-DM rules to the deployed 24/7 Cloudflare Worker when configured. */
 async function syncAutoDmToCloud(options: { syncPolling?: boolean } = {}): Promise<void> {
   const workerUrl = (process.env.CLOUDFLARE_WORKER_URL ?? "").trim().replace(/\/+$/, "");
@@ -2077,6 +2250,9 @@ async function syncAutoDmToCloud(options: { syncPolling?: boolean } = {}): Promi
   const dm = loadAutoDmState(OUT_ROOT);
   const igUserId = (process.env.META_IG_USER_ID ?? "").trim();
   const brand = (process.env.IG_BRAND || brandName()).replace(/^@+/, "");
+  const domain = amazonDomain(loadConfig().country);
+  const host = domain.startsWith("www.") ? domain : `www.${domain}`;
+  const asinHints = await buildAsinHintsForCloud(host);
 
   try {
     const res = await fetch(`${workerUrl}/api/sync`, {
@@ -2088,10 +2264,14 @@ async function syncAutoDmToCloud(options: { syncPolling?: boolean } = {}): Promi
       body: JSON.stringify({
         brand,
         igUserId,
+        amazonDomain: host,
+        deletedRuleIds: dm.deletedRuleIds ?? [],
+        asinHints,
         rules: dm.rules,
         repliedCommentIds: dm.repliedCommentIds,
         ...(options.syncPolling ? { pollingEnabled: dm.pollingEnabled } : {}),
       }),
+      signal: AbortSignal.timeout(8_000),
     });
     if (!res.ok) {
       log("warn", `Cloudflare Auto-DM sync returned HTTP ${res.status}`);
@@ -2473,6 +2653,8 @@ const server = http.createServer(async (req, res) => {
         permalink: publishedReel.permalink,
         asin: typeof body.asin === "string" ? body.asin.trim() || publishedReel.asin : publishedReel.asin,
         link: typeof body.link === "string" ? body.link : undefined,
+        defaultLink: publishedReel.suggestedLink ?? undefined,
+        country: loadConfig().country,
         message: typeof body.message === "string" ? body.message : undefined,
         ...(variations ? { variations } : {}),
         ...(commentReplies !== undefined ? { commentReplies } : {}),
@@ -2588,6 +2770,11 @@ server.listen(PORT, HOST, () => {
   console.log(`\nContent Studio running at http://${HOST}:${actualPort}`);
   console.log(`Results folder: ${OUT_ROOT}`);
   console.log("Press Ctrl+C to stop.\n");
+  if ((process.env.META_ACCESS_TOKEN ?? "").trim() && (process.env.CLOUDFLARE_WORKER_URL ?? "").trim()) {
+    setTimeout(() => {
+      void autoDmPayload(true).then(() => syncAutoDmToCloud()).catch(() => {});
+    }, 2500).unref();
+  }
 });
 
 server.on("error", (err: NodeJS.ErrnoException) => {

@@ -7,7 +7,7 @@
  *   npm run sync -- --prepare-secrets
  *   npm run sync -- https://aureon-autodm.<subdomain>.workers.dev
  */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,8 +15,51 @@ import { fileURLToPath } from "node:url";
 const CF_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = path.resolve(CF_ROOT, "..");
 const ROOT_ENV_FILE = path.join(REPO_ROOT, ".env");
-const AUTO_DM_FILE = path.join(REPO_ROOT, "out", ".auto-dm.json");
+const CONFIG_LOCAL_FILE = path.join(REPO_ROOT, "config.local.json");
+const OUT_ROOT = path.join(REPO_ROOT, "out");
+const SCRAPE_DIR = path.join(OUT_ROOT, "scrape");
+const AUTO_DM_FILE = path.join(OUT_ROOT, ".auto-dm.json");
 const SECRETS_FILE = path.join(CF_ROOT, ".secrets.json");
+
+const MARKET_HOSTS: Record<string, string> = {
+  IN: "www.amazon.in",
+  US: "www.amazon.com",
+  UK: "www.amazon.co.uk",
+  GB: "www.amazon.co.uk",
+  CA: "www.amazon.ca",
+  AU: "www.amazon.com.au",
+  AE: "www.amazon.ae",
+  SA: "www.amazon.sa",
+  SG: "www.amazon.sg",
+  JP: "www.amazon.co.jp",
+  DE: "www.amazon.de",
+  FR: "www.amazon.fr",
+  IT: "www.amazon.it",
+  ES: "www.amazon.es",
+};
+
+const HINT_STOPWORDS = new Set([
+  "the", "and", "for", "with", "your", "from", "this", "that", "here", "just", "now", "pack",
+  "pcs", "set", "new", "gift", "home", "tool", "tools", "item", "product", "amazon", "india",
+  "aureon", "aurnecom", "seconds", "minutes", "perfect", "easy", "best", "all", "into", "out",
+  "off", "use", "using", "white", "black", "multicolor", "portable", "design", "style", "pro",
+]);
+
+function amazonHostForMarket(country?: string): string {
+  const code = (country ?? "IN").trim().toUpperCase();
+  return MARKET_HOSTS[code] ?? `www.amazon.${code.toLowerCase()}`;
+}
+
+function extractTokens(text: string): string[] {
+  const words = text.toLowerCase().match(/[a-z0-9]{3,}/g) ?? [];
+  const out: string[] = [];
+  for (const w of words) {
+    if (HINT_STOPWORDS.has(w) || /^\d+$/.test(w)) continue;
+    if (!out.includes(w)) out.push(w);
+    if (out.length >= 24) break;
+  }
+  return out;
+}
 
 function parseDotEnv(filePath: string): Record<string, string> {
   if (!existsSync(filePath)) return {};
@@ -130,16 +173,151 @@ if (!adminKey) {
   process.exit(1);
 }
 
-if (!existsSync(AUTO_DM_FILE)) {
-  console.error(`Missing ${AUTO_DM_FILE}`);
-  process.exit(1);
+const localState = existsSync(AUTO_DM_FILE)
+  ? (JSON.parse(readFileSync(AUTO_DM_FILE, "utf8")) as {
+      pollingEnabled?: boolean;
+      rules?: Record<string, Record<string, any>>;
+      deletedRuleIds?: string[];
+      repliedCommentIds?: Record<string, string>;
+    })
+  : {};
+
+let marketCountry = "IN";
+if (existsSync(CONFIG_LOCAL_FILE)) {
+  try {
+    const cfg = JSON.parse(readFileSync(CONFIG_LOCAL_FILE, "utf8")) as { country?: string };
+    if (cfg.country) marketCountry = cfg.country;
+  } catch {}
+}
+const amazonHost = amazonHostForMarket(marketCountry);
+
+// Build ASIN hints from out/scrape/*.json and local published Reels so 24/7 Worker can map new Reels automatically.
+const hintMap = new Map<string, { asin: string; link: string; title: string; tokens: Set<string> }>();
+if (existsSync(SCRAPE_DIR)) {
+  for (const f of readdirSync(SCRAPE_DIR)) {
+    if (!f.endsWith(".json")) continue;
+    try {
+      const s = JSON.parse(readFileSync(path.join(SCRAPE_DIR, f), "utf8")) as {
+        asin?: string;
+        url?: string;
+        summary?: { title?: string; url?: string };
+      };
+      const asin = (s.asin || f.replace(/\.json$/i, "")).trim().toUpperCase();
+      if (!asin) continue;
+      const title = String(s.summary?.title ?? "").trim();
+      const link = String(s.summary?.url || s.url || `https://${amazonHost}/dp/${asin}`).trim();
+      hintMap.set(asin, { asin, link, title, tokens: new Set(extractTokens(title)) });
+    } catch {}
+  }
 }
 
-const localState = JSON.parse(readFileSync(AUTO_DM_FILE, "utf8")) as {
-  pollingEnabled?: boolean;
-  rules?: Record<string, unknown>;
-  repliedCommentIds?: Record<string, string>;
-};
+const deletedSet = new Set(Array.isArray(localState.deletedRuleIds) ? localState.deletedRuleIds : []);
+const rules: Record<string, Record<string, any>> = { ...(localState.rules ?? {}) };
+let autoFilledRules = 0;
+
+if (existsSync(OUT_ROOT)) {
+  const walkPublished = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === "scrape" || entry.name.startsWith(".")) continue;
+      const full = path.join(dir, entry.name);
+      const pubFile = path.join(full, "published.json");
+      const metaFile = path.join(full, "meta.json");
+      if (existsSync(pubFile)) {
+        let metaAsin = "";
+        let metaHost = amazonHost;
+        if (existsSync(metaFile)) {
+          try {
+            const m = JSON.parse(readFileSync(metaFile, "utf8")) as { asin?: string; country?: string };
+            metaAsin = String(m.asin ?? "").trim().toUpperCase();
+            if (m.country) metaHost = amazonHostForMarket(m.country);
+          } catch {}
+        }
+        try {
+          const items = JSON.parse(readFileSync(pubFile, "utf8")) as Array<{
+            mediaId?: string;
+            mode?: string;
+            permalink?: string | null;
+            caption?: string;
+          }>;
+          for (const p of Array.isArray(items) ? items : []) {
+            if (p.mode !== "reel" || !p.mediaId) continue;
+            const asinFromCap = /\b(B0[A-Z0-9]{8})\b/i.exec(String(p.caption ?? ""))?.[1]?.toUpperCase() || "";
+            const asin = metaAsin || asinFromCap;
+            if (asin && p.caption) {
+              const hint = hintMap.get(asin) ?? {
+                asin,
+                link: `https://${metaHost}/dp/${asin}`,
+                title: "",
+                tokens: new Set<string>(),
+              };
+              for (const t of extractTokens(p.caption)) hint.tokens.add(t);
+              hintMap.set(asin, hint);
+            }
+            if (!rules[p.mediaId] && !deletedSet.has(p.mediaId) && asin) {
+              const link = hintMap.get(asin)?.link || `https://${metaHost}/dp/${asin}`;
+              const defVars = [
+                "Hi {name}, thanks for commenting! Grab yours directly here: {link}\n\nRegards,\n@{brand}",
+                "Hey {name}! Here's your direct product link to check details & price: {link}\n\nBest regards,\n@{brand}",
+              ];
+              rules[p.mediaId] = {
+                mediaId: p.mediaId,
+                permalink: p.permalink ?? null,
+                asin,
+                link,
+                message: defVars[0],
+                variations: defVars,
+                commentReplyEnabled: true,
+                commentReplies: [
+                  "Hi {name}, check your DM — just sent the link!",
+                  "Sent to your DMs, {name}! Check Message Requests if you don't see it.",
+                  "Link dropped in your DM, {name}! Please check your inbox.",
+                ],
+                keywords: [],
+                enabled: true,
+                updatedAt: new Date().toISOString(),
+                sentCount: 0,
+                lastSentAt: null,
+                lastError: null,
+              };
+              autoFilledRules += 1;
+            }
+          }
+        } catch {}
+      }
+      walkPublished(full);
+    }
+  };
+  walkPublished(OUT_ROOT);
+}
+
+const asinHints = [...hintMap.values()].map((h) => ({
+  asin: h.asin,
+  link: h.link,
+  title: h.title,
+  tokens: [...h.tokens].slice(0, 24),
+}));
+
+if (autoFilledRules > 0) {
+  writeFileSync(
+    AUTO_DM_FILE,
+    `${JSON.stringify(
+      {
+        pollingEnabled: localState.pollingEnabled === true,
+        pollIntervalSec: 30,
+        deletedRuleIds: [...deletedSet],
+        repliedCommentIds: localState.repliedCommentIds ?? {},
+        logs: [],
+        lastRunAt: null,
+        lastError: null,
+        ...localState,
+        rules,
+      },
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
+}
 
 const igUserId = (process.env.META_IG_USER_ID || envMap.META_IG_USER_ID || "17841422567308341").trim();
 const brand = (process.env.IG_BRAND || envMap.IG_BRAND || "aurnecom").trim().replace(/^@+/, "");
@@ -154,7 +332,10 @@ const res = await fetch(`${workerUrl}/api/sync`, {
     pollingEnabled: true,
     brand,
     igUserId,
-    rules: localState.rules ?? {},
+    amazonDomain: amazonHost,
+    deletedRuleIds: [...deletedSet],
+    asinHints,
+    rules,
     repliedCommentIds: localState.repliedCommentIds ?? {},
   }),
 });
@@ -166,4 +347,13 @@ if (!res.ok) {
 }
 
 upsertEnvKeys(ROOT_ENV_FILE, { CLOUDFLARE_WORKER_URL: workerUrl });
-console.log(JSON.stringify({ ok: true, workerUrl, syncedRules: (out as any).syncedRules, seededRepliedIds: (out as any).seededRepliedIds }));
+console.log(
+  JSON.stringify({
+    ok: true,
+    workerUrl,
+    syncedRules: (out as any).syncedRules,
+    autoFilledRules,
+    asinHints: asinHints.length,
+    seededRepliedIds: (out as any).seededRepliedIds,
+  }),
+);

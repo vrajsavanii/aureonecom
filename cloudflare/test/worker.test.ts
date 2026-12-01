@@ -276,4 +276,152 @@ describe("Cloudflare 24/7 Auto-DM Worker", () => {
     expect(dmsSent.length).toBe(2);
     expect(kv.puts).toBe(putsBeforeDedupe);
   });
+
+  test("auto-discovers unconfigured new Reels via bundled feed and webhook, defaulting to ASIN links", async () => {
+    const kv = new MemoryKv();
+    const env = makeEnv(kv);
+
+    await worker.fetch(
+      new Request("https://example.workers.dev/api/sync", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer admin_secret_123" },
+        body: JSON.stringify({
+          amazonDomain: "amazon.in",
+          asinHints: [
+            {
+              asin: "B0HRX27M59",
+              link: "https://www.amazon.in/dp/B0HRX27M59",
+              title: "AUREON Garlic Peeler Tool",
+              tokens: ["garlic", "peeler", "clove", "remover"],
+            },
+          ],
+          deletedRuleIds: ["reel_deleted"],
+          rules: {
+            reel_no_link: {
+              mediaId: "reel_no_link",
+              asin: "B0HSJPVDPQ",
+              enabled: true,
+            },
+          },
+        }),
+      }),
+      env,
+      makeCtx(),
+    );
+
+    const stateRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/state", { headers: { authorization: "Bearer admin_secret_123" } }),
+      env,
+      makeCtx(),
+    );
+    const stateJson = (await stateRes.json()) as { state: any };
+    expect(stateJson.state.rules.reel_no_link.link).toBe("https://www.amazon.in/dp/B0HSJPVDPQ");
+
+    const dmsSent: Array<{ commentId: string; text: string }> = [];
+    const repliesSent: string[] = [];
+    const nowIso = new Date().toISOString();
+
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      if (url.includes("me/accounts")) {
+        return new Response(
+          JSON.stringify({ data: [{ id: "pg_1", access_token: "PAGE_TOK", instagram_business_account: { id: "17841422567308341" } }] }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/17841422567308341/media")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "reel_brand_new_1",
+                media_product_type: "REELS",
+                permalink: "https://www.instagram.com/reel/new1/",
+                caption: "Peel garlic in seconds with our manual garlic peeler remover!",
+                comments: {
+                  data: [{ id: "cm_new_1", text: "link", username: "buyer1", timestamp: nowIso }],
+                },
+              },
+              {
+                id: "reel_deleted",
+                media_product_type: "REELS",
+                caption: "Manual garlic peeler remover",
+                comments: {
+                  data: [{ id: "cm_del_1", text: "link", username: "buyer2", timestamp: nowIso }],
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/reel_no_link/comments")) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }
+      if (url.includes("/reel_webhook_new?")) {
+        return new Response(
+          JSON.stringify({
+            id: "reel_webhook_new",
+            media_product_type: "REELS",
+            permalink: "https://www.instagram.com/reel/hooknew/",
+            caption: "Grab ASIN B0HMDCLDBB on Amazon!",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/pg_1/messages")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}"));
+        dmsSent.push({ commentId: parsed.recipient.comment_id, text: parsed.message.text });
+        return new Response(JSON.stringify({ recipient_id: "r1", message_id: `m_${dmsSent.length}` }), { status: 200 });
+      }
+      if (url.includes("/replies")) {
+        repliesSent.push(url);
+        return new Response(JSON.stringify({ id: `cr_${repliesSent.length}` }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+
+    // 1. Cron bundled media fetch auto-discovers reel_brand_new_1 via asinHints and replies, while skipping deleted reel_deleted
+    const cronCtx = makeCtx() as ExecutionContext & { flush: () => Promise<void> };
+    await worker.scheduled({} as ScheduledController, env, cronCtx);
+    await cronCtx.flush();
+
+    expect(dmsSent.length).toBe(1);
+    expect(dmsSent[0].commentId).toBe("cm_new_1");
+    expect(dmsSent[0].text).toContain("https://www.amazon.in/dp/B0HRX27M59");
+    expect(repliesSent.length).toBe(1);
+
+    // 2. Real-time webhook for an unseen Reel discovers ASIN B0HMDCLDBB from caption and replies immediately
+    const hookPayload = JSON.stringify({
+      object: "instagram",
+      entry: [
+        {
+          changes: [
+            {
+              field: "comments",
+              value: { id: "cm_hook_1", text: "want", from: { id: "u_1", username: "shopper" }, media: { id: "reel_webhook_new" } },
+            },
+          ],
+        },
+      ],
+    });
+    const sig = await signMetaBody(hookPayload, "app_secret_123");
+    const hookCtx = makeCtx() as ExecutionContext & { flush: () => Promise<void> };
+    const hookRes = await worker.fetch(
+      new Request("https://example.workers.dev/webhook", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-hub-signature-256": sig },
+        body: hookPayload,
+      }),
+      env,
+      hookCtx,
+    );
+    expect(hookRes.status).toBe(200);
+    await hookCtx.flush();
+
+    expect(dmsSent.length).toBe(2);
+    expect(dmsSent[1].commentId).toBe("cm_hook_1");
+    expect(dmsSent[1].text).toContain("https://www.amazon.in/dp/B0HMDCLDBB");
+    expect(repliesSent.length).toBe(2);
+  });
 });

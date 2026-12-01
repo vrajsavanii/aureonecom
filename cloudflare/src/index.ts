@@ -13,6 +13,7 @@ import {
   loadWorkerState,
   runWorkerPollCycle,
   syncStateFromLocal,
+  type AsinHint,
   type ReelAutoDmRule,
 } from "./engine";
 
@@ -88,6 +89,8 @@ export default {
           brand: state.brand,
           activeRules: enabledRules,
           totalRules: Object.keys(state.rules).length,
+          amazonDomain: state.amazonDomain,
+          asinHints: state.asinHints.length,
           lastPollAt: state.lastPollAt,
           lastError: state.lastError,
           hasMetaToken: Boolean(env.META_ACCESS_TOKEN),
@@ -176,7 +179,7 @@ export default {
                   const mediaId = String(val?.media?.id ?? "").trim();
                   const commentId = String(val?.id ?? "").trim();
                   if (!mediaId || !commentId) continue;
-                  await handleWebhookComment({
+                  const entry = await handleWebhookComment({
                     kv: env.AUTODM_KV,
                     token,
                     version,
@@ -191,6 +194,17 @@ export default {
                       timestamp: new Date().toISOString(),
                     },
                   });
+                  console.log(
+                    JSON.stringify({
+                      event: "webhook_comment_handled",
+                      mediaId,
+                      commentId,
+                      handled: Boolean(entry),
+                      ok: entry?.ok ?? null,
+                      commentReplyOk: entry?.commentReplyOk ?? null,
+                      error: entry?.error ?? null,
+                    }),
+                  );
                 }
               }
             })().catch((err) => {
@@ -220,11 +234,22 @@ export default {
             pollingEnabled?: boolean;
             brand?: string;
             igUserId?: string;
+            amazonDomain?: string;
+            defaultLink?: string | null;
+            deletedRuleIds?: string[];
+            asinHints?: AsinHint[];
             rules?: Record<string, Partial<ReelAutoDmRule>>;
             repliedCommentIds?: Record<string, string>;
           };
           const res = await syncStateFromLocal(env.AUTODM_KV, { brand, igUserId }, payload);
-          console.log(JSON.stringify({ event: "synced_rules", syncedRules: res.syncedRules, seededRepliedIds: res.seededRepliedIds }));
+          console.log(
+            JSON.stringify({
+              event: "synced_rules",
+              syncedRules: res.syncedRules,
+              seededRepliedIds: res.seededRepliedIds,
+              asinHints: res.state.asinHints.length,
+            }),
+          );
           return Response.json(res);
         }
 
