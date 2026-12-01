@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { chromium, type BrowserContext, type Locator, type Page } from "playwright";
 import type { PixiiAccount } from "./accounts";
-import type { SiteConfig } from "./config";
+import { DEFAULT_VIDEO_PROMPT, type SiteConfig } from "./config";
 
 /** Persistent profile: log in once, every later run reuses the session. */
 export const PROFILE_DIR = path.resolve(".browser-profile");
@@ -563,14 +563,16 @@ async function runVideoStage(page: Page, cfg: SiteConfig, prompt: string, onEven
     onEvent({ kind: "step", step: `video-${already + i + 1}`, detail: `Generating ${format}…` });
     await chooseVideoFormat(page, cfg, format);
 
-    const videoPrompt = (typeof cfg.videoPrompt === "string" ? cfg.videoPrompt : "Generate Product Video in Hindi").trim() || prompt.trim();
+    const videoPrompt = (typeof cfg.videoPrompt === "string" ? cfg.videoPrompt : DEFAULT_VIDEO_PROMPT).trim() || prompt.trim();
     if (videoPrompt && cfg.selectors.videoIdeaBox.trim()) {
-      const box = await pickVisibleOptional(page, cfg.selectors.videoIdeaBox, 5_000);
+      const box = await pickVisibleOptional(page, cfg.selectors.videoIdeaBox, 12_000);
       if (box) {
         await box.scrollIntoViewIfNeeded().catch(() => {});
         await box.click().catch(() => {});
         await box.fill(videoPrompt);
         console.log(`  · video prompt: ${videoPrompt}`);
+      } else {
+        console.warn(`  ! video prompt box not found (${cfg.selectors.videoIdeaBox}) — generating without prompt`);
       }
     }
 

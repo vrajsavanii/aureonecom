@@ -61,6 +61,8 @@ function extractAsin(raw) {
   return exact ? exact[1].toUpperCase() : "";
 }
 
+const DEFAULT_VIDEO_PROMPT =
+  'Generate Product Video in Hindi. End the 8s video by clearly saying in Hindi: "प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें" ("comment anything to get the product link").';
 const runAsinKey = (run) =>
   extractAsin(run?.asin) ||
   extractAsin(run?.item) ||
@@ -155,7 +157,7 @@ function renderState() {
 
   if (!settingsDirty) {
     $("fVideoFormats").value = (state.videoFormats ?? []).join(", ");
-    if ($("fVideoPrompt")) $("fVideoPrompt").value = state.videoPrompt ?? "Generate Product Video in Hindi";
+    if ($("fVideoPrompt")) $("fVideoPrompt").value = state.videoPrompt ?? DEFAULT_VIDEO_PROMPT;
     renderFields();
   }
 
@@ -533,6 +535,7 @@ function renderHistory() {
   $("hMeta").textContent = groups.length
     ? `${groups.length} ASIN${groups.length === 1 ? "" : "s"} · ${totalGens} generation${totalGens === 1 ? "" : "s"}`
     : "";
+  if ($("clearAllMediaBtn")) $("clearAllMediaBtn").hidden = groups.length === 0;
 
   const box = $("asinCards");
   box.textContent = "";
@@ -572,7 +575,13 @@ function renderHistory() {
     rerunBtn.style.marginLeft = "auto";
     rerunBtn.textContent = group.latest?.verification?.complete === false ? "⚡ Complete missing" : "↻ Rerun";
     rerunBtn.addEventListener("click", () => rerunAsin(group.item, rerunBtn));
-    head.append(h3, vChip, metaRight, rerunBtn);
+
+    const delAsinBtn = document.createElement("button");
+    delAsinBtn.type = "button";
+    delAsinBtn.className = "btn ghost small danger asin-del-btn";
+    delAsinBtn.textContent = "🗑 Delete";
+    delAsinBtn.addEventListener("click", () => deleteRunOrAsin({ asin: group.item, btn: delAsinBtn }));
+    head.append(h3, vChip, metaRight, rerunBtn, delAsinBtn);
 
     const grid = document.createElement("div");
     grid.className = "asins";
@@ -649,6 +658,10 @@ function renderTypes() {
   if (rerunBtn) {
     rerunBtn.textContent = run.verification?.complete === false ? "⚡ Complete missing" : "↻ Rerun ASIN";
     rerunBtn.onclick = () => rerunAsin(runAsinKey(run), rerunBtn);
+  }
+  const typeDelBtn = $("typeDeleteBtn");
+  if (typeDelBtn) {
+    typeDelBtn.onclick = () => deleteRunOrAsin({ runId: run.id, btn: typeDelBtn, onDone: openHistory });
   }
   const images = carouselFilesOf(run).length;
   const reels = reelFilesOf(run).length;
@@ -876,10 +889,116 @@ function renderGrid(items) {
     });
     tile.appendChild(peek);
 
+    const del = document.createElement("span");
+    del.className = "del-tile";
+    del.textContent = "✕";
+    del.title = "Delete file";
+    del.addEventListener("click", (event) => {
+      event.stopPropagation();
+      deleteMediaFile(currentRunId, file.name);
+    });
+    tile.appendChild(del);
+
     tile.addEventListener("click", () => toggle(file.name));
     grid.appendChild(tile);
   }
 }
+
+async function deleteRunOrAsin({ all = false, asin = "", runId = "", btn = null, onDone = null } = {}) {
+  if (btn) btn.disabled = true;
+  try {
+    await api("/api/runs/delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(all ? { all: true } : runId ? { runId } : { asin }),
+    });
+    if (runId && postRunId === runId) postRunId = null;
+    if (runId && currentRunId === runId) currentRunId = null;
+    if (asin) batchSelectedAsins.delete(asin.toUpperCase());
+    await loadResults();
+    if (typeof onDone === "function") onDone();
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function deleteMediaFile(runId, fileName) {
+  if (!runId || !fileName) return;
+  try {
+    await api("/api/media/delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ runId, file: fileName }),
+    });
+    selection.order = selection.order.filter((x) => x !== fileName);
+    postOrder = postOrder.filter((x) => x !== fileName);
+    if (postReel === fileName) postReel = null;
+    saveSel();
+    savePostDraft();
+    await loadResults();
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+async function uploadMediaFiles(fileList, { runId = "", asin = "", target = "carousel", noteEl = null } = {}) {
+  const files = [...(fileList ?? [])];
+  if (files.length === 0) return;
+  for (const file of files) {
+    if (noteEl) noteEl.textContent = `Uploading ${file.name}…`;
+    const qs = new URLSearchParams();
+    if (runId) qs.set("runId", runId);
+    if (asin) qs.set("asin", asin);
+    if (target) qs.set("target", target);
+    qs.set("name", file.name);
+    await api(`/api/media/upload?${qs.toString()}`, {
+      method: "POST",
+      headers: { "x-filename": file.name },
+      body: file,
+    });
+  }
+  await loadResults();
+  if (noteEl) noteEl.textContent = `Added ${files.length} media file${files.length === 1 ? "" : "s"} ✓`;
+}
+
+function attachTwoStepConfirm(button, defaultLabel, confirmLabel, action) {
+  if (!button) return;
+  let timer = null;
+  button.addEventListener("click", async () => {
+    if (button.dataset.confirming !== "1") {
+      button.dataset.confirming = "1";
+      button.textContent = confirmLabel;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        button.dataset.confirming = "0";
+        button.textContent = defaultLabel;
+      }, 4000);
+      return;
+    }
+    clearTimeout(timer);
+    button.dataset.confirming = "0";
+    button.textContent = defaultLabel;
+    await action();
+  });
+}
+
+attachTwoStepConfirm($("clearAllMediaBtn"), "🗑 Clear all media", "Confirm delete all?", () =>
+  deleteRunOrAsin({ all: true, btn: $("clearAllMediaBtn") }),
+);
+
+$("contentUploadBtn")?.addEventListener("click", () => $("contentUploadInput")?.click());
+$("contentUploadInput")?.addEventListener("change", async (event) => {
+  const target = currentType === "reels" ? "reel" : "carousel";
+  try {
+    await uploadMediaFiles(event.target.files, { runId: currentRunId || "", target });
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    event.target.value = "";
+  }
+});
 
 function toggle(name) {
   const at = selection.order.indexOf(name);
@@ -1124,7 +1243,7 @@ function openDrawer() {
   $("drawer").hidden = false;
   $("scrim").hidden = false;
   $("fVideoFormats").value = (state?.videoFormats ?? []).join(", ");
-  if ($("fVideoPrompt")) $("fVideoPrompt").value = state?.videoPrompt ?? "Generate Product Video in Hindi";
+  if ($("fVideoPrompt")) $("fVideoPrompt").value = state?.videoPrompt ?? DEFAULT_VIDEO_PROMPT;
   fillFields();
 }
 
@@ -1178,7 +1297,7 @@ $("saveCfg").addEventListener("click", async () => {
         url,
         country,
         videoFormats: $("fVideoFormats").value,
-        videoPrompt: $("fVideoPrompt")?.value ?? "Generate Product Video in Hindi",
+        videoPrompt: $("fVideoPrompt")?.value ?? DEFAULT_VIDEO_PROMPT,
         selectors,
       }),
     });
@@ -1609,6 +1728,10 @@ function renderComposer() {
     compRerun.textContent = run.verification?.complete === false ? "⚡ Complete missing" : "↻ Rerun ASIN";
     compRerun.onclick = () => rerunAsin(runAsinKey(run), compRerun);
   }
+  const compDel = $("composerDeleteBtn");
+  if (compDel) {
+    compDel.onclick = () => deleteRunOrAsin({ runId: run.id, btn: compDel });
+  }
   $("composerMeta").textContent =
     postMode === "reel"
       ? `${videos.length} reel${videos.length === 1 ? "" : "s"} mapped from generated videos`
@@ -1933,6 +2056,16 @@ function renderPostGrid(items) {
     });
     tile.appendChild(peek);
 
+    const del = document.createElement("span");
+    del.className = "del-tile";
+    del.textContent = "✕";
+    del.title = "Delete image";
+    del.addEventListener("click", (event) => {
+      event.stopPropagation();
+      deleteMediaFile(postRunId, file.name);
+    });
+    tile.appendChild(del);
+
     tile.addEventListener("dragstart", (event) => {
       dragPayload = { source: "grid", name: file.name };
       event.dataTransfer?.setData("text/plain", file.name);
@@ -1976,6 +2109,24 @@ $("btnClearCarousel").addEventListener("click", () => {
   postOrder = [];
   savePostDraft();
   renderComposer();
+});
+
+$("postUploadBtn")?.addEventListener("click", () => $("postUploadInput")?.click());
+$("postUploadInput")?.addEventListener("change", async (event) => {
+  const run = runs.find((item) => item.id === postRunId);
+  if (!run) return;
+  try {
+    await uploadMediaFiles(event.target.files, {
+      runId: run.id,
+      asin: runAsinKey(run),
+      target: postMode,
+      noteEl: $("pubNote"),
+    });
+  } catch (err) {
+    $("pubNote").textContent = err.message;
+  } finally {
+    event.target.value = "";
+  }
 });
 
 function togglePost(name) {
@@ -2234,7 +2385,7 @@ async function searchIgMusic(query = "instrumental") {
 
 let activeMusicTab = "none";
 
-function renderTrackList(container, items, isSelectedFn, onSelect) {
+function renderTrackList(container, items, isSelectedFn, onSelect, onDelete = null) {
   if (!container) return;
   container.textContent = "";
   if (items.length === 0) return;
@@ -2264,6 +2415,18 @@ function renderTrackList(container, items, isSelectedFn, onSelect) {
         previewMusicUrl(item.previewUrl);
       });
       row.appendChild(pBtn);
+    }
+    if (typeof onDelete === "function") {
+      const dBtn = document.createElement("button");
+      dBtn.type = "button";
+      dBtn.className = "btn ghost small danger";
+      dBtn.textContent = "✕";
+      dBtn.title = "Delete uploaded track";
+      dBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        onDelete(item);
+      });
+      row.appendChild(dBtn);
     }
     container.appendChild(row);
   }
@@ -2391,6 +2554,24 @@ function renderMusicBox() {
         savePostDraft();
         renderMusicBox();
         updatePublishButton();
+      },
+      async (item) => {
+        try {
+          const res = await api("/api/audio/delete", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ name: item.raw.name }),
+          });
+          musicData.uploads = Array.isArray(res.uploads) ? res.uploads : [];
+          if (activeMusic.source === "upload" && activeMusic.uploadName === item.raw.name) {
+            activeMusic = defaultMusicState();
+            savePostDraft();
+            updatePublishButton();
+          }
+          renderMusicBox();
+        } catch (err) {
+          $("pubNote").textContent = err.message;
+        }
       },
     );
   }
@@ -2825,9 +3006,14 @@ function renderAccounts() {
     });
     actions.appendChild(toggleBtn);
 
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "btn ghost small acc-edit-btn";
+    editBtn.textContent = "✎ Edit";
+
     const delBtn = document.createElement("button");
     delBtn.type = "button";
-    delBtn.className = "btn ghost small";
+    delBtn.className = "btn ghost small danger";
     delBtn.textContent = "Remove";
     delBtn.addEventListener("click", async () => {
       setAccError("");
@@ -2844,9 +3030,68 @@ function renderAccounts() {
         setAccError(err.message);
       }
     });
-    actions.appendChild(delBtn);
+    actions.append(editBtn, delBtn);
 
-    card.append(info, actions);
+    const editForm = document.createElement("form");
+    editForm.className = "crud-form acc-edit-form";
+    editForm.hidden = true;
+    const rowInputs = document.createElement("div");
+    rowInputs.className = "crud-row";
+    const lblIn = document.createElement("input");
+    lblIn.type = "text";
+    lblIn.placeholder = "Label";
+    lblIn.value = acc.label || "";
+    const emailIn = document.createElement("input");
+    emailIn.type = "text";
+    emailIn.placeholder = "Email";
+    emailIn.value = acc.email || "";
+    const passIn = document.createElement("input");
+    passIn.type = "password";
+    passIn.placeholder = "New password (leave blank to keep)";
+    rowInputs.append(lblIn, emailIn, passIn);
+
+    const editBtns = document.createElement("div");
+    editBtns.className = "dm-row";
+    const saveAccBtn = document.createElement("button");
+    saveAccBtn.type = "submit";
+    saveAccBtn.className = "btn primary small";
+    saveAccBtn.textContent = "Save account";
+    const cancelAccBtn = document.createElement("button");
+    cancelAccBtn.type = "button";
+    cancelAccBtn.className = "btn ghost small";
+    cancelAccBtn.textContent = "Cancel";
+    cancelAccBtn.addEventListener("click", () => {
+      editForm.hidden = true;
+    });
+    editBtns.append(saveAccBtn, cancelAccBtn);
+    editForm.append(rowInputs, editBtns);
+
+    editBtn.addEventListener("click", () => {
+      editForm.hidden = !editForm.hidden;
+    });
+    editForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      setAccError("");
+      try {
+        pool = await api("/api/accounts/update", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            id: acc.id,
+            label: lblIn.value.trim(),
+            email: emailIn.value.trim(),
+            ...(passIn.value.trim() ? { password: passIn.value.trim() } : {}),
+          }),
+        });
+        if (state) state.accounts = pool;
+        renderAccounts();
+        renderStart();
+      } catch (err) {
+        setAccError(err.message);
+      }
+    });
+
+    card.append(info, actions, editForm);
     box.appendChild(card);
   }
 }
@@ -2981,6 +3226,7 @@ function openScrape() {
 
 function renderScrapes() {
   $("scrapeMeta").textContent = scrapes.length ? `${scrapes.length} product${scrapes.length === 1 ? "" : "s"}` : "";
+  if ($("scrapeClearAllBtn")) $("scrapeClearAllBtn").hidden = scrapes.length === 0;
 
   const list = $("scrapeList");
   list.textContent = "";
@@ -3159,7 +3405,32 @@ function renderScrapeDetail(record) {
   open.rel = "noreferrer";
   open.textContent = "Open on Amazon";
 
-  actions.append(use, again, open);
+  const editBtn = document.createElement("button");
+  editBtn.type = "button";
+  editBtn.className = "btn sd-edit-btn";
+  editBtn.textContent = "✎ Edit";
+  editBtn.addEventListener("click", () => renderScrapeEditor(record));
+
+  const delBtn = document.createElement("button");
+  delBtn.type = "button";
+  delBtn.className = "btn ghost danger sd-del-btn";
+  delBtn.textContent = "🗑 Delete";
+  delBtn.addEventListener("click", async () => {
+    try {
+      await api("/api/scrape/delete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ asin: record.asin }),
+      });
+      await loadScrapes();
+      renderScrapes();
+    } catch (err) {
+      $("scrapeError").hidden = false;
+      $("scrapeError").textContent = err.message;
+    }
+  });
+
+  actions.append(use, again, open, editBtn, delBtn);
   box.appendChild(actions);
 
   const features = Array.isArray(item.features) ? item.features.filter((line) => typeof line === "string") : [];
@@ -3251,6 +3522,106 @@ $("scrapeForm").addEventListener("submit", (event) => {
     return;
   }
   runScrape(asin, false);
+});
+
+function renderScrapeEditor(record = null) {
+  const box = $("scrapeDetail");
+  if (!box) return;
+  box.textContent = "";
+  const form = document.createElement("form");
+  form.className = "crud-form sd-edit-form";
+
+  const heading = document.createElement("h3");
+  heading.textContent = record ? `Edit ${record.asin}` : "Add or edit Amazon product info";
+
+  const row1 = document.createElement("div");
+  row1.className = "crud-row";
+  const asinIn = document.createElement("input");
+  asinIn.type = "text";
+  asinIn.placeholder = "ASIN (e.g. B0HS9XKTQT)";
+  asinIn.value = record?.asin ?? extractAsin($("scrapeAsin").value) ?? "";
+  if (record) asinIn.readOnly = true;
+
+  const brandIn = document.createElement("input");
+  brandIn.type = "text";
+  brandIn.placeholder = "Brand";
+  brandIn.value = record?.summary?.brand ?? "";
+
+  const priceIn = document.createElement("input");
+  priceIn.type = "text";
+  priceIn.placeholder = "Price (e.g. 299)";
+  priceIn.value = record?.summary?.price != null ? String(record.summary.price) : "";
+  row1.append(asinIn, brandIn, priceIn);
+
+  const titleIn = document.createElement("input");
+  titleIn.type = "text";
+  titleIn.placeholder = "Product title";
+  titleIn.value = record?.summary?.title ?? "";
+
+  const urlIn = document.createElement("input");
+  urlIn.type = "text";
+  urlIn.placeholder = "Amazon URL (optional)";
+  urlIn.value = record?.summary?.url ?? record?.url ?? "";
+
+  const featuresIn = document.createElement("textarea");
+  featuresIn.placeholder = "Bullet points (one per line)";
+  featuresIn.value = Array.isArray(record?.item?.features) ? record.item.features.join("\n") : "";
+
+  const descIn = document.createElement("textarea");
+  descIn.placeholder = "Product description";
+  descIn.value = typeof record?.item?.description === "string" ? record.item.description : "";
+
+  const rowBtns = document.createElement("div");
+  rowBtns.className = "dm-row";
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "submit";
+  saveBtn.className = "btn primary small sd-save-btn";
+  saveBtn.textContent = "Save product";
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "btn ghost small";
+  cancelBtn.textContent = "Cancel";
+  cancelBtn.addEventListener("click", () => renderScrapes());
+  rowBtns.append(saveBtn, cancelBtn);
+
+  form.append(heading, row1, titleIn, urlIn, featuresIn, descIn, rowBtns);
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("scrapeError").hidden = true;
+    try {
+      const saved = await api("/api/scrape/update", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          asin: asinIn.value.trim(),
+          title: titleIn.value.trim(),
+          brand: brandIn.value.trim() || null,
+          price: priceIn.value.trim() === "" ? null : Number(priceIn.value.trim()),
+          url: urlIn.value.trim() || undefined,
+          features: featuresIn.value,
+          description: descIn.value.trim(),
+        }),
+      });
+      scrapeAsinOpen = saved.asin;
+      await loadScrapes();
+      renderScrapes();
+    } catch (err) {
+      $("scrapeError").hidden = false;
+      $("scrapeError").textContent = err.message;
+    }
+  });
+  box.appendChild(form);
+}
+
+$("scrapeManualBtn")?.addEventListener("click", () => renderScrapeEditor(null));
+attachTwoStepConfirm($("scrapeClearAllBtn"), "Clear all", "Confirm clear all?", async () => {
+  await api("/api/scrape/delete", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ all: true }),
+  });
+  await loadScrapes();
+  renderScrapes();
 });
 
 // ------------------------------------------------------------------ chatbot assistant
@@ -3827,6 +4198,16 @@ function renderAutoDm() {
 }
 
 $("dmRefreshBtn")?.addEventListener("click", () => loadAutoDm(true));
+$("dmClearLogsBtn")?.addEventListener("click", async (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  try {
+    autoDmData = await api("/api/autodm/logs/clear", { method: "POST" });
+    renderAutoDm();
+  } catch (err) {
+    setDmStatus(err.message, "");
+  }
+});
 
 $("dmPollToggle")?.addEventListener("change", async () => {
   setDmStatus("", "");

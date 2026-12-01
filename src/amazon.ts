@@ -8,7 +8,7 @@
  */
 import path from "node:path";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -238,4 +238,83 @@ export async function listScrapes(): Promise<ScrapeRecord[]> {
     }
   }
   return records.sort((a, b) => b.scrapedAt.localeCompare(a.scrapedAt));
+}
+
+export type ScrapeManualPatch = {
+  asin: string;
+  title?: string;
+  brand?: string | null;
+  price?: number | null;
+  currency?: string | null;
+  url?: string;
+  features?: string[];
+  description?: string;
+};
+
+/** Creates or updates a product record in out/scrape/<ASIN>.json cleanly. */
+export async function saveManualScrape(patch: ScrapeManualPatch, marketplace = DEFAULT_MARKET): Promise<ScrapeRecord> {
+  const id = extractAsin(patch.asin) ?? patch.asin.trim().toUpperCase();
+  if (!/^[A-Z0-9]{10}$/.test(id)) throw new Error("Enter a 10-character Amazon ASIN");
+
+  const existing = await loadScrape(id);
+  const now = new Date().toISOString();
+  const domain = amazonDomain(marketplace);
+  const url =
+    typeof patch.url === "string" && /^https?:\/\//i.test(patch.url.trim())
+      ? patch.url.trim()
+      : existing?.url || `https://www.${domain}/dp/${id}`;
+
+  const item: Record<string, any> = { ...(existing?.item ?? {}), asin: id, url };
+  if (typeof patch.title === "string") item.title = patch.title.trim();
+  if (patch.brand !== undefined) item.brand = typeof patch.brand === "string" ? patch.brand.trim() : null;
+  if (patch.price !== undefined) {
+    if (patch.price === null || !Number.isFinite(Number(patch.price))) {
+      item.price = null;
+    } else {
+      item.price = {
+        value: Number(patch.price),
+        currency:
+          typeof patch.currency === "string" && patch.currency.trim()
+            ? patch.currency.trim()
+            : existing?.summary?.currency || "₹",
+      };
+    }
+  } else if (typeof patch.currency === "string" && item.price && typeof item.price === "object") {
+    item.price = { ...item.price, currency: patch.currency.trim() };
+  }
+  if (Array.isArray(patch.features)) {
+    item.features = patch.features.map((f) => String(f ?? "").trim()).filter(Boolean);
+  }
+  if (typeof patch.description === "string") item.description = patch.description.trim();
+
+  const record: ScrapeRecord = {
+    asin: id,
+    url,
+    scrapedAt: now,
+    summary: summarize(item, id, url, now),
+    item,
+  };
+  await mkdir(SCRAPE_DIR, { recursive: true });
+  await writeFile(path.join(SCRAPE_DIR, `${id}.json`), JSON.stringify(record, null, 2), "utf8");
+  return record;
+}
+
+/** Deletes a single cached ASIN scrape (or every cached scrape when `all` is true). */
+export async function deleteScrape(asin?: string, all = false): Promise<number> {
+  if (!existsSync(SCRAPE_DIR)) return 0;
+  if (all) {
+    let removed = 0;
+    for (const name of await readdir(SCRAPE_DIR)) {
+      if (!name.toLowerCase().endsWith(".json")) continue;
+      await rm(path.join(SCRAPE_DIR, name), { force: true }).catch(() => {});
+      removed += 1;
+    }
+    return removed;
+  }
+  const id = extractAsin(asin) ?? String(asin ?? "").trim().toUpperCase();
+  if (!/^[A-Z0-9]{10}$/.test(id)) return 0;
+  const file = path.join(SCRAPE_DIR, `${id}.json`);
+  if (!existsSync(file)) return 0;
+  await rm(file, { force: true });
+  return 1;
 }

@@ -304,8 +304,16 @@ describe("E2E: src/run.ts Playwright automation + account login + cookie persist
       expect(events).toContain("finish:video-2");
       expect(events).toContain("finish:save");
       expect(pixii.stats().videoPrompts).toEqual([
-        { format: "Talking UGC", prompt: "Generate Product Video in Hindi" },
-        { format: "Listing Video", prompt: "Generate Product Video in Hindi" },
+        {
+          format: "Talking UGC",
+          prompt:
+            'Generate Product Video in Hindi. End the 8s video by clearly saying in Hindi: "प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें" ("comment anything to get the product link").',
+        },
+        {
+          format: "Listing Video",
+          prompt:
+            'Generate Product Video in Hindi. End the 8s video by clearly saying in Hindi: "प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें" ("comment anything to get the product link").',
+        },
       ]);
     } finally {
       await ctx.close();
@@ -724,7 +732,8 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
       // 5. Settings drawer: Save button is directly visible WITHOUT opening Advanced
       await page.click("#openSettings");
       await page.waitForSelector("#drawer:not([hidden])");
-      expect(await page.inputValue("#fVideoPrompt")).toBe("Generate Product Video in Hindi");
+      expect(await page.inputValue("#fVideoPrompt")).toContain("Generate Product Video in Hindi");
+      expect(await page.inputValue("#fVideoPrompt")).toContain("प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें");
       await page.fill("#fVideoFormats", "Listing Video");
       expect(await page.isVisible("#saveCfg")).toBe(true);
       await page.click("#saveCfg");
@@ -1566,6 +1575,160 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
       await proc.exited.catch(() => {});
       await new Promise<void>((resolve) => mockApify.close(() => resolve()));
       await rm(capBox, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("UI & API CRUD operations work across Accounts, Scrapes, Media files, Audio uploads, History, and Auto-DM logs", async () => {
+    const crudBox = await createIsolatedProject();
+    await mkdir(path.join(crudBox, "out", "B0CRUDUI01", "20261201-120000", "carousels"), { recursive: true });
+    await mkdir(path.join(crudBox, "out", "B0CRUDUI01", "20261201-120000", "reels"), { recursive: true });
+    await writeFile(path.join(crudBox, "out", "B0CRUDUI01", "20261201-120000", "carousels", "01.jpg"), assets.jpg);
+    await writeFile(path.join(crudBox, "out", "B0CRUDUI01", "20261201-120000", "carousels", "02.png"), assets.png);
+    await writeFile(
+      path.join(crudBox, "out", "B0CRUDUI01", "20261201-120000", "meta.json"),
+      JSON.stringify({ asin: "B0CRUDUI01", generationId: "20261201-120000", savedAt: "2026-12-01T12:00:00.000Z" }),
+    );
+    await writeFile(
+      path.join(crudBox, "out", ".auto-dm.json"),
+      JSON.stringify({
+        pollingEnabled: false,
+        pollIntervalSec: 30,
+        lastPollAt: null,
+        rules: {},
+        logs: [{ id: "l1", at: "2026-12-01T12:00:00.000Z", mediaId: "m1", commentId: "c1", username: "buyer", commentText: "link", replyText: "sent", ok: true }],
+      }),
+    );
+
+    const crudPort = await new Promise<number>((resolve) => {
+      const s = http.createServer();
+      s.listen(0, "127.0.0.1", () => {
+        const p = (s.address() as { port: number }).port;
+        s.close(() => resolve(p));
+      });
+    });
+
+    const proc = Bun.spawn([BUN_BIN, "run", "src/server.ts"], {
+      cwd: crudBox,
+      env: {
+        ...process.env,
+        PORT: String(crudPort),
+        APIFY_TOKEN: "",
+        GEMINI_API_KEY: "",
+        GROQ_API_KEY: "",
+        META_ACCESS_TOKEN: "",
+        META_IG_USER_ID: "",
+        CLOUDFLARE_WORKER_URL: "",
+        CLOUDFLARE_WORKER_ADMIN_KEY: "",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const base = `http://127.0.0.1:${crudPort}`;
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        if (await fetch(`${base}/api/state`).then((r) => r.ok).catch(() => false)) break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+      await page.goto(base, { waitUntil: "networkidle" });
+
+      // 1. Accounts CRUD: Add -> inline Edit -> save -> verify updated
+      await page.click('button[data-goto="accounts"]');
+      await page.waitForSelector("#viewAccounts:not([hidden])");
+      await page.fill("#accLabel", "First Label");
+      await page.fill("#accEmail", "crud@example.com");
+      await page.click('#accAddForm button[type="submit"]');
+      await page.waitForSelector(".acc-card");
+      await page.click(".acc-card .acc-edit-btn");
+      await page.fill('.acc-edit-form input[placeholder="Label"]', "Edited Label");
+      await page.click('.acc-edit-form button[type="submit"]');
+      await page.waitForFunction(() => document.querySelector(".acc-card")?.textContent?.includes("Edited Label"));
+
+      // 2. Scrapes CRUD: Add manual -> Edit -> Delete
+      await page.click('button[data-goto="scrape"]');
+      await page.waitForSelector("#viewScrape:not([hidden])");
+      await page.click("#scrapeManualBtn");
+      await page.waitForSelector(".sd-edit-form");
+      await page.fill('.sd-edit-form input[placeholder*="ASIN"]', "B0CRUDUI01");
+      await page.fill('.sd-edit-form input[placeholder="Product title"]', "Initial Manual Product");
+      await page.fill('.sd-edit-form input[placeholder*="Price"]', "299");
+      await page.click(".sd-save-btn");
+      await page.waitForFunction(() => document.querySelector("#scrapeDetail")?.textContent?.includes("Initial Manual Product"));
+
+      await page.click(".sd-edit-btn");
+      await page.fill('.sd-edit-form input[placeholder="Product title"]', "Edited Manual Product");
+      await page.click(".sd-save-btn");
+      await page.waitForFunction(() => document.querySelector("#scrapeDetail")?.textContent?.includes("Edited Manual Product"));
+
+      await page.click(".sd-del-btn");
+      await page.waitForFunction(() => document.querySelector("#scrapeList")?.textContent?.includes("Nothing scraped yet."));
+
+      // Re-create scrape so we verify Clear all media preserves out/scrape
+      const reScrape = await fetch(`${base}/api/scrape`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ asin: "B0CRUDUI01", title: "Preserved Product" }),
+      });
+      expect(reScrape.status).toBe(200);
+
+      // 3. Media CRUD: Delete 1 file via API/Content, Upload custom image, then Clear all media in History
+      await page.click('button[data-goto="history"]');
+      await page.waitForSelector("#viewHistory:not([hidden])");
+      await page.locator("#asinCards .acard", { hasText: "B0CRUDUI01" }).click();
+      await page.locator("#typeCards .tcard", { hasText: "Images" }).click();
+      await page.waitForSelector("#viewContent:not([hidden])");
+      expect(await page.locator("#grid .tile").count()).toBe(2);
+
+      // Delete first image via tile delete control
+      await page.locator("#grid .tile .del-tile").first().click();
+      await page.waitForFunction(() => document.querySelectorAll("#grid .tile").length === 1);
+
+      // Upload a new custom image via API
+      const upRes = await fetch(`${base}/api/media/upload?runId=B0CRUDUI01/20261201-120000&name=custom.png`, {
+        method: "POST",
+        headers: { "x-filename": "custom.png" },
+        body: assets.png,
+      });
+      expect(upRes.status).toBe(200);
+      await page.waitForFunction(() => document.querySelectorAll("#grid .tile").length === 2);
+
+      // History two-step Clear all media keeps out/scrape
+      await page.click('button[data-goto="history"]');
+      await page.waitForSelector("#clearAllMediaBtn:not([hidden])");
+      await page.click("#clearAllMediaBtn");
+      await page.waitForFunction(() => document.getElementById("clearAllMediaBtn")?.textContent?.includes("Confirm"));
+      await page.click("#clearAllMediaBtn");
+      await page.waitForFunction(() => document.getElementById("asinCards")?.textContent?.includes("Nothing generated yet"));
+      expect((await (await fetch(`${base}/api/scrapes`)).json()).length).toBe(1);
+
+      // 4. Audio upload & delete + Auto-DM clear logs
+      const auRes = await fetch(`${base}/api/audio/upload?name=crud-song.mp3`, {
+        method: "POST",
+        headers: { "x-filename": "crud-song.mp3" },
+        body: Buffer.from("ID3-crud-audio"),
+      });
+      const auJson = await auRes.json();
+      expect(auRes.status).toBe(200);
+      const delAu = await fetch(`${base}/api/audio/delete`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: auJson.name }),
+      });
+      expect((await delAu.json()).uploads.length).toBe(0);
+
+      await page.click('button[data-goto="autodm"]');
+      await page.waitForSelector("#dmClearLogsBtn");
+      await page.click("#dmClearLogsBtn");
+      await page.waitForFunction(() => document.getElementById("dmLogCount")?.textContent === "0");
+    } finally {
+      await browser.close();
+      proc.kill();
+      await proc.exited.catch(() => {});
+      await rm(crudBox, { recursive: true, force: true });
     }
   }, 60_000);
 });

@@ -268,6 +268,13 @@ export function deleteAutoDmRule(outRoot: string, mediaId: string): AutoDmState 
   return state;
 }
 
+export function clearAutoDmLogs(outRoot: string): AutoDmState {
+  const state = loadAutoDmState(outRoot);
+  state.logs = [];
+  saveAutoDmState(outRoot, state);
+  return state;
+}
+
 export function setAutoDmPolling(outRoot: string, enabled: boolean, intervalSec?: number): AutoDmState {
   const state = loadAutoDmState(outRoot);
   state.pollingEnabled = enabled;

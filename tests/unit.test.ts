@@ -39,7 +39,10 @@ describe("src/config.ts", () => {
     a.videoFormats.push("Extra");
     expect(b.selectors.listingsTile).not.toBe("");
     expect(b.videoFormats).toEqual(["Talking UGC", "Talking UGC", "Listing Video"]);
-    expect(b.videoPrompt).toBe("Generate Product Video in Hindi");
+    expect(b.videoPrompt).toBe(mod.DEFAULT_VIDEO_PROMPT);
+    expect(b.videoPrompt).toContain("Generate Product Video in Hindi");
+    expect(b.videoPrompt).toContain("प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें");
+    expect(b.videoPrompt).toContain("comment anything to get the product link");
     expect(mod.configProblems(b)).toEqual([]);
   });
 
@@ -78,7 +81,7 @@ describe("src/config.ts", () => {
     expect(loaded.output.minBytes).toBe(8_000);
 
     await writeFile(path.join(sandbox, "config.local.json"), JSON.stringify({ country: "IN" }), "utf8");
-    expect(mod.loadConfig().videoPrompt).toBe("Generate Product Video in Hindi");
+    expect(mod.loadConfig().videoPrompt).toBe(mod.DEFAULT_VIDEO_PROMPT);
 
     await writeFile(path.join(sandbox, "config.local.json"), "{not json", "utf8");
     expect(mod.loadConfig().country).toBe("IN");
@@ -1690,5 +1693,53 @@ describe("src/audio.ts + parallel Instagram publish + agent batch publish", () =
     expect(captionCalls).toBe(1);
     expect(reply.text).toContain("reused cached ASIN info");
     expect(reply.text).toContain("Cached reel copy for B0CACHED01");
+  });
+
+  test("CRUD helpers handle manual scrape create/edit/delete, uploaded audio delete, and Auto-DM log clear", async () => {
+    const box = await makeSandbox();
+    try {
+      const amazon = await import(`${pathToFileURL(path.join(box, "src", "amazon.ts")).href}?t=${Date.now()}`);
+      const created = await amazon.saveManualScrape({
+        asin: "b0crud0001",
+        title: "Manual Organizer",
+        brand: "AUREON",
+        price: 399,
+        currency: "₹",
+        features: ["Point one", "Point two"],
+        description: "Initial description",
+      });
+      expect(created.asin).toBe("B0CRUD0001");
+      expect(created.summary.price).toBe(399);
+
+      const updated = await amazon.saveManualScrape({
+        asin: "B0CRUD0001",
+        title: "Updated Organizer Pro",
+        price: 449,
+      });
+      expect(updated.summary.title).toBe("Updated Organizer Pro");
+      expect(updated.summary.brand).toBe("AUREON");
+      expect((updated.item.features ?? []).length).toBe(2);
+      expect(await amazon.deleteScrape("B0CRUD0001")).toBe(1);
+      expect(await amazon.loadScrape("B0CRUD0001")).toBeNull();
+
+      const audio = await import(`${pathToFileURL(path.join(box, "src", "audio.ts")).href}?t=${Date.now()}`);
+      const up = await audio.saveUploadedAudio(path.join(box, "out"), "demo.mp3", Buffer.from("ID3-test-audio"));
+      expect((await audio.listUploadedAudio(path.join(box, "out"))).some((x) => x.name === up.name)).toBe(true);
+      expect(await audio.deleteUploadedAudio(path.join(box, "out"), up.name)).toBe(true);
+      expect(await audio.listUploadedAudio(path.join(box, "out"))).toEqual([]);
+
+      const autodm = await import(`${pathToFileURL(path.join(box, "src", "autodm.ts")).href}?t=${Date.now()}`);
+      const outDir = path.join(box, "out");
+      autodm.saveAutoDmState(outDir, {
+        pollingEnabled: false,
+        pollIntervalSec: 30,
+        lastPollAt: null,
+        rules: {},
+        logs: [{ id: "1", at: new Date().toISOString(), mediaId: "m1", commentId: "c1", username: "u1", commentText: "hi", replyText: "hello", ok: true }],
+      });
+      expect(autodm.clearAutoDmLogs(outDir).logs).toEqual([]);
+    } finally {
+      await rm(box, { recursive: true, force: true });
+    }
   });
 });

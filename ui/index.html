@@ -162,6 +162,8 @@
       }
       .btn.primary:hover:not(:disabled) { background: #8a6dff; }
       .btn.ghost { background: transparent; }
+      .btn.danger { color: #ff8e99; border-color: rgba(255, 95, 109, 0.35); background: rgba(255, 95, 109, 0.08); }
+      .btn.danger:hover:not(:disabled) { border-color: rgba(255, 95, 109, 0.65); background: rgba(255, 95, 109, 0.16); color: #ffd0d5; }
       .btn.link { background: none; border: none; color: var(--accent); padding: 0; font-size: 13.5px; }
       .btn.link:hover { text-decoration: underline; }
 
@@ -331,7 +333,21 @@
         background: rgba(0, 0, 0, 0.6); border: 1px solid rgba(255, 255, 255, 0.12); color: #e6e6ee;
         font-size: 10px; display: grid; place-items: center; cursor: pointer; opacity: 0; transition: 0.15s;
       }
-      .tile:hover .peek { opacity: 1; }
+      .tile .del-tile {
+        position: absolute; right: 7px; bottom: 7px; width: 24px; height: 24px; border-radius: 7px;
+        background: rgba(120, 20, 32, 0.85); border: 1px solid rgba(255, 95, 109, 0.45); color: #ffd4d8;
+        font-size: 11px; display: grid; place-items: center; cursor: pointer; opacity: 0; transition: 0.15s;
+      }
+      .tile:hover .peek, .tile:hover .del-tile, .tile:focus-within .del-tile { opacity: 1; }
+      .crud-form {
+        display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line);
+        border-radius: 12px; background: var(--surface-2); margin-top: 8px; width: 100%;
+      }
+      .crud-form textarea {
+        width: 100%; min-height: 76px; resize: vertical; background: var(--bg);
+        border: 1px solid var(--line); color: var(--text); border-radius: 10px; padding: 8px 10px; font: inherit; font-size: 13px;
+      }
+      .crud-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
 
       .lightbox {
         position: fixed; inset: 0; z-index: 60; background: rgba(4, 4, 6, 0.94);
@@ -868,9 +884,11 @@
           </div>
           <span class="muted" style="margin-left: auto">Apify · 1–2 min per ASIN</span>
         </div>
-        <form class="gen" id="scrapeForm" style="margin-top: 20px; max-width: 560px">
-          <input type="text" id="scrapeAsin" autocomplete="off" spellcheck="false" placeholder="B0HS9XKTQT" aria-label="Amazon ASIN" />
+        <form class="gen" id="scrapeForm" style="margin-top: 20px; max-width: 720px; flex-wrap: wrap;">
+          <input type="text" id="scrapeAsin" autocomplete="off" spellcheck="false" placeholder="B0HS9XKTQT" aria-label="Amazon ASIN" style="flex: 1; min-width: 180px;" />
           <button class="btn primary" id="scrapeGo" type="submit">Scrape product</button>
+          <button class="btn" id="scrapeManualBtn" type="button">＋ Add product</button>
+          <button class="btn ghost danger" id="scrapeClearAllBtn" type="button" hidden>Clear all</button>
         </form>
         <div class="scrape-stage" id="scrapeStage" hidden><span class="spinner"></span><span id="scrapeStageText"></span></div>
         <div class="err-line" id="scrapeError" hidden></div>
@@ -928,6 +946,7 @@
               </div>
               <div style="margin-left: auto; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
                 <button class="btn ghost small" id="composerRerunBtn" type="button" title="Recover missing files or rerun Pixii automation for this ASIN">↻ Rerun ASIN</button>
+                <button class="btn ghost small danger" id="composerDeleteBtn" type="button" title="Delete this generation and its media">🗑 Delete</button>
                 <div class="mode-tabs" role="tablist" aria-label="Post format">
                   <button class="mtab on" id="tabCarousel" type="button" role="tab" aria-selected="true">▦ Carousel (Images)</button>
                   <button class="mtab" id="tabReel" type="button" role="tab" aria-selected="false">▶ Reel (Videos)</button>
@@ -964,6 +983,8 @@
               <div class="carousel-bar">
                 <span class="muted small" id="carouselCount">0 / 10 in carousel · drag cards or tiles to arrange</span>
                 <span class="spacer"></span>
+                <input type="file" id="postUploadInput" accept=".png,.jpg,.jpeg,.webp,.gif,.avif,.mp4,.mov,.webm" multiple hidden />
+                <button class="btn ghost small" id="postUploadBtn" type="button">＋ Upload media</button>
                 <button class="btn ghost small" id="btnAllImages" type="button">All images</button>
                 <button class="btn ghost small" id="btnClearCarousel" type="button">Clear</button>
               </div>
@@ -1048,7 +1069,10 @@
             <h2>History</h2>
             <span class="muted" id="hMeta"></span>
           </div>
-          <button class="btn small" id="verifyAllBtn" type="button" style="margin-left: auto">🔍 Verify &amp; complete missing</button>
+          <div style="margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap;">
+            <button class="btn small" id="verifyAllBtn" type="button">🔍 Verify &amp; complete missing</button>
+            <button class="btn ghost small danger" id="clearAllMediaBtn" type="button">🗑 Clear all media</button>
+          </div>
         </div>
         <div class="muted small" id="verifyStatusNote" hidden style="margin-top: 8px;"></div>
         <div class="asin-groups" id="asinCards"></div>
@@ -1063,20 +1087,25 @@
             <span class="chip" id="typeVerifyChip" hidden></span>
             <span class="muted" id="tMeta"></span>
           </div>
-          <button class="btn small" id="typeRerunBtn" type="button" style="margin-left: auto">↻ Rerun ASIN</button>
+          <div style="margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap;">
+            <button class="btn small" id="typeRerunBtn" type="button">↻ Rerun ASIN</button>
+            <button class="btn ghost small danger" id="typeDeleteBtn" type="button">🗑 Delete gen</button>
+          </div>
         </div>
         <div class="types" id="typeCards"></div>
       </section>
 
       <!-- ------------------------------------------------ content -->
       <section class="view wide" id="viewContent" hidden>
-        <div class="rhead">
+        <div class="rhead" style="flex-wrap: wrap; gap: 8px;">
           <button class="btn ghost" id="backToTypes">← Back</button>
           <div class="rtitle">
             <h2 id="cTitle">—</h2>
             <span class="muted" id="cMeta"></span>
           </div>
           <span class="muted" id="cHint" style="margin-left: auto"></span>
+          <input type="file" id="contentUploadInput" accept=".png,.jpg,.jpeg,.webp,.gif,.avif,.mp4,.mov,.webm" multiple hidden />
+          <button class="btn small" id="contentUploadBtn" type="button">＋ Add media</button>
           <button class="btn primary small" id="sendToPosts" type="button">Compose post →</button>
         </div>
         <div class="strip" id="strip"></div>
@@ -1141,7 +1170,10 @@
         <div class="dm-list" id="dmReelList"></div>
 
         <details class="bulk-box" style="margin-top: 20px;" open>
-          <summary>Recent Auto-DM comment activity (<span id="dmLogCount">0</span>)</summary>
+          <summary style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <span>Recent Auto-DM comment activity (<span id="dmLogCount">0</span>)</span>
+            <button class="btn ghost small" id="dmClearLogsBtn" type="button">Clear logs</button>
+          </summary>
           <div class="dm-logs" id="dmLogs"></div>
         </details>
       </section>
@@ -1173,7 +1205,7 @@
 
         <section>
           <h4>Video generation prompt</h4>
-          <input type="text" id="fVideoPrompt" placeholder="Generate Product Video in Hindi" />
+          <input type="text" id="fVideoPrompt" placeholder='Generate Product Video in Hindi. Include "प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें".' />
           <p class="muted small">Entered automatically in Pixii's video prompt box for every video generation.</p>
         </section>
 

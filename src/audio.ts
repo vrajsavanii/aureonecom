@@ -15,7 +15,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -231,6 +231,14 @@ export async function saveUploadedAudio(outRoot: string, filename: string, buf: 
   await mkdir(dir, { recursive: true });
   await writeFile(path.join(dir, safeName), buf);
   return { name: safeName, bytes: buf.byteLength, url: `/api/audio/file/uploads/${encodeURIComponent(safeName)}` };
+}
+
+/** Deletes a custom uploaded audio track cleanly from out/.cache/music/uploads/. */
+export async function deleteUploadedAudio(outRoot: string, filename: string): Promise<boolean> {
+  const target = resolveSafeAudioUploadPath(outRoot, filename);
+  if (!existsSync(target)) return false;
+  await unlink(target);
+  return true;
 }
 
 /** Resolves a local file path for any chosen CarouselMusicOption (downloads remote IG CDN track if needed). */

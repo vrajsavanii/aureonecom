@@ -8,7 +8,7 @@
  */
 import http from "node:http";
 import path from "node:path";
-import { readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { BrowserContext } from "playwright";
@@ -45,7 +45,7 @@ import {
   verifyRunCompleteness,
 } from "./run";
 import { writeCaption, writeDmReplies } from "./captions";
-import { amazonDomain, extractAsin, hasApifyToken, listScrapes, loadScrape, scrapeAsin, type ScrapeRecord } from "./amazon";
+import { amazonDomain, deleteScrape, extractAsin, hasApifyToken, listScrapes, loadScrape, saveManualScrape, scrapeAsin, type ScrapeRecord } from "./amazon";
 import {
   checkDmCapabilities,
   exchangeLongLivedToken,
@@ -63,6 +63,7 @@ import {
 } from "./instagram";
 import { publicUrl, toJpegs } from "./mediahost";
 import {
+  deleteUploadedAudio,
   findFfmpeg,
   INSTRUMENTAL_PRESETS,
   listUploadedAudio,
@@ -75,6 +76,7 @@ import {
 } from "./audio";
 import { runChatTurn, type AgentDeps, type ChatMessage, type PublishMode, type PublishResult } from "./agent";
 import {
+  clearAutoDmLogs,
   deleteAutoDmRule,
   extractAsinFromText,
   loadAutoDmState,
@@ -1350,6 +1352,202 @@ async function publishBatchQueue(params: {
     jobs: queuedJobs.map(toPublicPublishJob),
     allJobs: publishJobs.map(toPublicPublishJob),
   };
+}
+
+async function pruneHostedCache(shouldDeleteKey?: (key: string) => boolean) {
+  const hostedPath = path.join(OUT_ROOT, ".hosted.json");
+  if (!existsSync(hostedPath)) return;
+  if (!shouldDeleteKey) {
+    await rm(hostedPath, { force: true }).catch(() => {});
+    return;
+  }
+  try {
+    const raw = JSON.parse(await readFile(hostedPath, "utf8")) as Record<string, unknown>;
+    let changed = false;
+    for (const k of Object.keys(raw)) {
+      if (shouldDeleteKey(k)) {
+        delete raw[k];
+        changed = true;
+      }
+    }
+    if (changed) await writeFile(hostedPath, JSON.stringify(raw, null, 2), "utf8");
+  } catch {
+    // Ignore corrupt hosted cache.
+  }
+}
+
+async function deleteRunsOrMedia(opts: {
+  all?: boolean;
+  asin?: string;
+  runId?: string;
+  includeAutoDm?: boolean;
+  includeChat?: boolean;
+}) {
+  if (opts.all) {
+    if (isAnyRunning() || publishJobs.some((j) => j.phase === "running" || j.phase === "queued")) {
+      throw new HttpError(409, "Wait for active generation/publish jobs to finish before clearing all media");
+    }
+    if (existsSync(OUT_ROOT)) {
+      for (const entry of await readdir(OUT_ROOT, { withFileTypes: true })) {
+        if (entry.name === "scrape") continue;
+        if (entry.name === ".auto-dm.json" && !opts.includeAutoDm) continue;
+        if (entry.name === ".chat.json" && !opts.includeChat) continue;
+        await rm(path.join(OUT_ROOT, entry.name), { recursive: true, force: true });
+      }
+    }
+    await pruneHostedCache();
+    jobs.splice(0, jobs.length);
+    publishJobs.splice(0, publishJobs.length);
+    if (opts.includeChat) {
+      chatMessages = [];
+      broadcast("chat", { messages: chatMessages, busy: chatBusy, pipeline: activePipeline });
+    }
+    if (opts.includeAutoDm) {
+      void autoDmPayload().then((p) => broadcast("autodm", p)).catch(() => {});
+    }
+    log("info", "Cleared all generated media & run history (kept scraped ASINs)");
+    broadcast("results");
+    broadcast("publishJobs", {
+      publishConcurrency: maxPublishConcurrency,
+      activeCount: 0,
+      queuedCount: 0,
+      jobs: [],
+    });
+    broadcastState();
+    return { clearedAll: true };
+  }
+
+  if (opts.runId) {
+    const cleanId = opts.runId.trim();
+    const runDir = resolveSafeSubpath(OUT_ROOT, cleanId, 1, 2);
+    if (!runDir) throw new HttpError(400, "Invalid generation id");
+    if (jobs.some((j) => (j.phase === "running" || j.phase === "queued") && j.runId === cleanId)) {
+      throw new HttpError(409, "Wait for active job on this generation to finish");
+    }
+    await rm(runDir, { recursive: true, force: true });
+    const parent = path.dirname(runDir);
+    if (parent !== OUT_ROOT && existsSync(parent)) {
+      const rest = await readdir(parent).catch(() => []);
+      if (rest.length === 0) await rm(parent, { recursive: true, force: true }).catch(() => {});
+    }
+    await pruneHostedCache((k) => k.startsWith(`${cleanId}/`) || k === cleanId);
+    log("info", `Deleted generation ${cleanId}`);
+    broadcast("results");
+    return { deletedRunId: cleanId };
+  }
+
+  if (opts.asin) {
+    const cleanAsin = asinFolderName(extractAsin(opts.asin) ?? opts.asin);
+    if (!cleanAsin || cleanAsin === "SCRAPE") throw new HttpError(400, "Invalid ASIN");
+    if (jobs.some((j) => (j.phase === "running" || j.phase === "queued") && j.asin === cleanAsin)) {
+      throw new HttpError(409, `Wait for active job on ${cleanAsin} to finish`);
+    }
+    const existingRuns = (await listRuns()).filter((r) => r.asin === cleanAsin);
+    for (const r of existingRuns) {
+      const dir = resolveSafeSubpath(OUT_ROOT, r.id, 1, 2);
+      if (dir) await rm(dir, { recursive: true, force: true });
+      await pruneHostedCache((k) => k.startsWith(`${r.id}/`));
+    }
+    const asinDir = resolveSafeSubpath(OUT_ROOT, cleanAsin, 1, 1);
+    if (asinDir && existsSync(asinDir)) {
+      await rm(asinDir, { recursive: true, force: true });
+    }
+    await pruneHostedCache((k) => k.startsWith(`${cleanAsin}/`));
+    log("info", `Deleted ASIN ${cleanAsin} and all its generated media`);
+    broadcast("results");
+    return { deletedAsin: cleanAsin };
+  }
+
+  throw new HttpError(400, "Provide all=true, asin, or runId");
+}
+
+async function deleteSingleMediaFile(runId: string, relFile: string) {
+  const runDir = resolveSafeSubpath(OUT_ROOT, runId, 1, 2);
+  if (!runDir) throw new HttpError(400, "Invalid generation id");
+  const target = resolveSafeSubpath(runDir, relFile, 1, 2);
+  if (!target || !existsSync(target)) throw new HttpError(404, "Media file not found");
+
+  await unlink(target);
+  const igDerivative = target.replace(/\.[^.]+$/, "") + ".ig.jpg";
+  if (igDerivative !== target && existsSync(igDerivative)) {
+    await unlink(igDerivative).catch(() => {});
+  }
+  await pruneHostedCache((k) => k.startsWith(`${runId}/${relFile}`) || k.startsWith(`${runId}/${relFile.replace(/\.[^.]+$/, "")}`));
+
+  const metaPath = path.join(runDir, "meta.json");
+  if (existsSync(metaPath)) {
+    try {
+      const meta = JSON.parse(await readFile(metaPath, "utf8")) as Record<string, any>;
+      if (Array.isArray(meta.carousels)) meta.carousels = meta.carousels.filter((x: string) => x !== relFile);
+      if (Array.isArray(meta.reels)) meta.reels = meta.reels.filter((x: string) => x !== relFile);
+      if (Array.isArray(meta.files)) meta.files = meta.files.filter((x: string) => x !== relFile);
+      if (meta.savedByUrl && typeof meta.savedByUrl === "object") {
+        for (const [u, savedPath] of Object.entries(meta.savedByUrl)) {
+          if (savedPath === relFile) delete meta.savedByUrl[u];
+        }
+      }
+      await writeFile(metaPath, JSON.stringify(meta, null, 2), "utf8");
+    } catch {}
+  }
+  log("info", `Deleted ${runId}/${relFile}`);
+  broadcast("results");
+  return { deleted: relFile };
+}
+
+async function uploadMediaToRun(params: { runId?: string; asin?: string; filename: string; bytes: Buffer; target?: string }) {
+  if (params.bytes.byteLength === 0) throw new HttpError(400, "Uploaded media file is empty");
+  const ext = path.extname(params.filename.trim()).toLowerCase();
+  const isImage = IMAGE_EXT.has(ext);
+  const isVideo = VIDEO_EXT.has(ext);
+  if (!isImage && !isVideo) {
+    throw new HttpError(400, "Supported media: .jpg, .jpeg, .png, .webp, .mp4, .mov, .webm");
+  }
+
+  let runId = (params.runId ?? "").trim();
+  let runDir = runId ? resolveSafeSubpath(OUT_ROOT, runId, 1, 2) : null;
+  if (!runDir) {
+    const cleanAsin = asinFolderName(extractAsin(params.asin) ?? (params.asin || "CUSTOM"));
+    const now = new Date();
+    const p = (n: number) => String(n).padStart(2, "0");
+    const genId = `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}`;
+    runId = `${cleanAsin}/${genId}`;
+    runDir = path.join(OUT_ROOT, cleanAsin, genId);
+    await mkdir(path.join(runDir, "carousels"), { recursive: true });
+    await mkdir(path.join(runDir, "reels"), { recursive: true });
+    await writeFile(
+      path.join(runDir, "meta.json"),
+      JSON.stringify({ asin: cleanAsin, input: cleanAsin, generationId: genId, savedAt: now.toISOString(), carousels: [], reels: [], files: [] }, null, 2),
+      "utf8",
+    );
+  }
+
+  const subdir = isVideo ? "reels" : "carousels";
+  await mkdir(path.join(runDir, subdir), { recursive: true });
+  const stem = path.basename(params.filename.trim(), ext).replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 50) || (isVideo ? "reel" : "carousel");
+  let candidate = `${subdir}/${stem}${ext}`;
+  let idx = 2;
+  while (existsSync(path.join(runDir, candidate))) {
+    candidate = `${subdir}/${stem}-${idx++}${ext}`;
+  }
+  await writeFile(path.join(runDir, candidate), params.bytes);
+
+  const metaPath = path.join(runDir, "meta.json");
+  if (existsSync(metaPath)) {
+    try {
+      const meta = JSON.parse(await readFile(metaPath, "utf8")) as Record<string, any>;
+      if (subdir === "carousels") {
+        meta.carousels = Array.isArray(meta.carousels) ? [...meta.carousels, candidate] : [candidate];
+      } else {
+        meta.reels = Array.isArray(meta.reels) ? [...meta.reels, candidate] : [candidate];
+      }
+      meta.files = Array.isArray(meta.files) ? [...meta.files, candidate] : [candidate];
+      await writeFile(metaPath, JSON.stringify(meta, null, 2), "utf8");
+    } catch {}
+  }
+
+  log("ok", `Uploaded ${candidate} into ${runId}`);
+  broadcast("results");
+  return { runId, file: candidate };
 }
 
 // ---------------------------------------------------------------- amazon scrape
@@ -2924,6 +3122,77 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, await scrapeOne(body));
     }
 
+    if (route === "PUT /api/scrape" || route === "POST /api/scrape/update") {
+      const body = await readJson(req);
+      const features = Array.isArray(body.features)
+        ? body.features.map((f) => String(f ?? "").trim()).filter(Boolean)
+        : typeof body.features === "string"
+          ? body.features.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+          : undefined;
+      const priceVal =
+        body.price === null || body.price === ""
+          ? null
+          : body.price !== undefined && Number.isFinite(Number(body.price))
+            ? Number(body.price)
+            : undefined;
+      const saved = await saveManualScrape(
+        {
+          asin: String(body.asin ?? ""),
+          ...(typeof body.title === "string" ? { title: body.title } : {}),
+          ...(body.brand !== undefined ? { brand: body.brand === null ? null : String(body.brand) } : {}),
+          ...(priceVal !== undefined ? { price: priceVal } : {}),
+          ...(typeof body.currency === "string" ? { currency: body.currency } : {}),
+          ...(typeof body.url === "string" ? { url: body.url } : {}),
+          ...(features !== undefined ? { features } : {}),
+          ...(typeof body.description === "string" ? { description: body.description } : {}),
+        },
+        loadConfig().country,
+      );
+      broadcast("scrapes");
+      log("ok", `Saved product data for ${saved.asin}`);
+      return sendJson(res, 200, saved);
+    }
+
+    if (route === "DELETE /api/scrape" || route === "POST /api/scrape/delete") {
+      const body = req.method === "DELETE" ? {} : await readJson(req).catch(() => ({} as Record<string, unknown>));
+      const asin = String(body.asin ?? url.searchParams.get("asin") ?? "").trim();
+      const all = body.all === true || url.searchParams.get("all") === "1";
+      const deleted = await deleteScrape(asin, all);
+      broadcast("scrapes");
+      log("info", all ? `Cleared ${deleted} cached ASIN scrape(s)` : `Deleted cached scrape for ${asin.toUpperCase()}`);
+      return sendJson(res, 200, { deleted, scrapes: await listScrapes() });
+    }
+
+    if (route === "POST /api/runs/delete" || route === "DELETE /api/runs") {
+      const body = req.method === "DELETE" ? {} : await readJson(req).catch(() => ({} as Record<string, unknown>));
+      const out = await deleteRunsOrMedia({
+        all: body.all === true || url.searchParams.get("all") === "1",
+        asin: typeof body.asin === "string" ? body.asin : url.searchParams.get("asin") ?? undefined,
+        runId: typeof body.runId === "string" ? body.runId : url.searchParams.get("runId") ?? undefined,
+        includeAutoDm: body.includeAutoDm === true,
+        includeChat: body.includeChat === true,
+      });
+      return sendJson(res, 200, out);
+    }
+
+    if (route === "POST /api/media/delete") {
+      const body = await readJson(req);
+      const runId = String(body.runId ?? "").trim();
+      const file = String(body.file ?? "").trim();
+      if (!runId || !file) return sendJson(res, 400, { error: "Missing runId or file" });
+      return sendJson(res, 200, await deleteSingleMediaFile(runId, file));
+    }
+
+    if (route === "POST /api/media/upload") {
+      const runId = url.searchParams.get("runId") ?? undefined;
+      const asin = url.searchParams.get("asin") ?? undefined;
+      const target = url.searchParams.get("target") ?? undefined;
+      const filename = String(req.headers["x-filename"] ?? url.searchParams.get("name") ?? "upload.png");
+      const bytes = await readRawBytes(req, 64 * 1024 * 1024);
+      const saved = await uploadMediaToRun({ runId, asin, filename, bytes, target });
+      return sendJson(res, 200, saved);
+    }
+
     if (route === "GET /api/instagram") {
       return sendJson(res, 200, await igStatus(url.searchParams.get("refresh") === "1"));
     }
@@ -3054,6 +3323,16 @@ const server = http.createServer(async (req, res) => {
       const saved = await saveUploadedAudio(OUT_ROOT, filename, bytes);
       log("ok", `Uploaded instrumental audio track ${saved.name}`);
       return sendJson(res, 200, saved);
+    }
+
+    if (route === "POST /api/audio/delete") {
+      const body = await readJson(req);
+      const name = String(body.name ?? "").trim();
+      if (!name) return sendJson(res, 400, { error: "Missing upload file name" });
+      const deleted = await deleteUploadedAudio(OUT_ROOT, name);
+      if (!deleted) return sendJson(res, 404, { error: "Audio file not found" });
+      log("info", `Deleted uploaded audio track ${name}`);
+      return sendJson(res, 200, { deleted: name, uploads: await listUploadedAudio(OUT_ROOT) });
     }
 
     if (req.method === "GET" && url.pathname.startsWith("/api/audio/file/")) {
@@ -3364,6 +3643,14 @@ const server = http.createServer(async (req, res) => {
       broadcast("autodm", payload);
       void syncAutoDmToCloud({ syncPolling: true });
       log("info", `Auto-DM background polling ${payload.state.pollingEnabled ? "enabled" : "paused"}`);
+      return sendJson(res, 200, payload);
+    }
+
+    if (route === "POST /api/autodm/logs/clear") {
+      clearAutoDmLogs(OUT_ROOT);
+      const payload = await autoDmPayload();
+      broadcast("autodm", payload);
+      log("info", "Cleared Auto-DM activity log");
       return sendJson(res, 200, payload);
     }
 

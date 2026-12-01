@@ -92,6 +92,9 @@ export type SiteConfig = {
 
 const OVERRIDE_FILE = path.join(fileURLToPath(new URL("..", import.meta.url)), "config.local.json");
 
+export const DEFAULT_VIDEO_PROMPT =
+  'Generate Product Video in Hindi. End the 8s video by clearly saying in Hindi: "प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें" ("comment anything to get the product link").';
+
 const DEFAULTS: SiteConfig = {
   name: "Pixii — Listing Builder",
   url: "https://platform.pixii.ai/listing-builder",
@@ -117,7 +120,7 @@ const DEFAULTS: SiteConfig = {
     videoGenerateButton: 'role=button:Generate Video | text="Generate Video"',
   },
   videoFormats: ["Talking UGC", "Talking UGC", "Listing Video"],
-  videoPrompt: "Generate Product Video in Hindi",
+  videoPrompt: DEFAULT_VIDEO_PROMPT,
   timing: {
     resultTimeoutMs: 900_000,
     settleMs: 4_000,
