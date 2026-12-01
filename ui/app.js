@@ -2841,6 +2841,10 @@ function renderAccounts() {
     : "Using single .browser-profile";
   $("accAutoRotate").checked = data.rotateAfterNewGeneration !== false;
   $("accRotateBtn").disabled = unusedCount < 2;
+  if ($("accDeleteUsedBtn")) {
+    $("accDeleteUsedBtn").hidden = usedCount === 0;
+    $("accDeleteUsedBtn").textContent = `🗑 Remove used (${usedCount})`;
+  }
   $("accCloseBrowser").hidden = !state?.browser?.open;
 
   const box = $("accList");
@@ -3134,6 +3138,22 @@ $("accRotateBtn").addEventListener("click", async () => {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({}),
+    });
+    if (state) state.accounts = pool;
+    renderAccounts();
+    renderStart();
+  } catch (err) {
+    setAccError(err.message);
+  }
+});
+
+$("accDeleteUsedBtn")?.addEventListener("click", async () => {
+  setAccError("");
+  try {
+    pool = await api("/api/accounts/delete-used", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ deleteProfile: true }),
     });
     if (state) state.accounts = pool;
     renderAccounts();

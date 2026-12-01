@@ -1738,6 +1738,14 @@ describe("src/audio.ts + parallel Instagram publish + agent batch publish", () =
         logs: [{ id: "1", at: new Date().toISOString(), mediaId: "m1", commentId: "c1", username: "u1", commentText: "hi", replyText: "hello", ok: true }],
       });
       expect(autodm.clearAutoDmLogs(outDir).logs).toEqual([]);
+
+      const accMod = await import(`${pathToFileURL(path.join(box, "src", "accounts.ts")).href}?t=${Date.now()}`);
+      const a1 = accMod.addAccount({ email: "used@example.com", label: "UsedOne" }).account;
+      accMod.addAccount({ email: "fresh@example.com", label: "FreshOne" });
+      accMod.updateAccount(a1.id, { status: "used" });
+      const rem = accMod.removeUsedAccounts(true);
+      expect(rem.removedIds).toEqual([a1.id]);
+      expect(accMod.loadPool().accounts.map((a) => a.email)).toEqual(["fresh@example.com"]);
     } finally {
       await rm(box, { recursive: true, force: true });
     }

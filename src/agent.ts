@@ -72,7 +72,7 @@ export type AgentDeps = {
     alreadyExisted?: boolean;
   }>;
   manageAccount: (input: {
-    action: "list" | "rotate" | "mark_used" | "mark_unused" | "enable" | "disable" | "remove";
+    action: "list" | "rotate" | "mark_used" | "mark_unused" | "enable" | "disable" | "remove" | "remove_used";
     accountQuery?: string;
   }) => Promise<{ message: string; pool: PublicPoolSnapshot }>;
   scrapeAsin: (asin: string, refresh?: boolean) => Promise<ScrapeRecord & { cached?: boolean }>;
@@ -178,11 +178,11 @@ const AGENT_TOOLS: ToolSpec[] = [
   },
   {
     name: "manage_accounts_pool",
-    description: "Inspect, rotate/switch next, mark used/unused, enable/disable, or remove an account in the Pixii pool.",
+    description: "Inspect, rotate/switch next, mark used/unused, enable/disable, remove one account, or remove all used accounts in the Pixii pool.",
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["list", "rotate", "mark_used", "mark_unused", "enable", "disable", "remove"] },
+        action: { type: "string", enum: ["list", "rotate", "mark_used", "mark_unused", "enable", "disable", "remove", "remove_used"] },
         accountQuery: { type: "string", description: "Account email, label, or id substring when targeting a specific account" },
       },
       required: ["action"],
@@ -460,7 +460,8 @@ export async function executeAgentTool(
           | "mark_unused"
           | "enable"
           | "disable"
-          | "remove";
+          | "remove"
+          | "remove_used";
         const accountQuery = typeof args.accountQuery === "string" ? args.accountQuery : undefined;
         const res = await deps.manageAccount({ action, accountQuery });
         return { ok: true, summary: res.message, data: res };
@@ -822,6 +823,11 @@ async function runDeterministicFallback(
   }
 
   // 2. Pool management actions
+  if (/\b(remove|delete|clear|clean)\b/.test(lower) && /\bused\b/.test(lower) && /\b(account|mail|pool)\b/.test(lower)) {
+    const r = await executeAgentTool("manage_accounts_pool", { action: "remove_used" }, deps);
+    actions.push({ tool: "manage_accounts_pool", summary: r.summary, ok: r.ok });
+    return { text: r.summary, actions };
+  }
   if (/\b(rotate|switch(\s+to)?\s+next)\b/.test(lower) && /\b(account|mail|pool)\b/.test(lower)) {
     const r = await executeAgentTool("manage_accounts_pool", { action: "rotate" }, deps);
     actions.push({ tool: "manage_accounts_pool", summary: r.summary, ok: r.ok });

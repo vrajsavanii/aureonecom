@@ -24,6 +24,7 @@ import {
   poolSnapshot,
   recordAccountUsage,
   removeAccount,
+  removeUsedAccounts,
   resolveProfileDir,
   rotateAccount,
   setActiveAccount,
@@ -2480,6 +2481,17 @@ function buildAgentDeps(): AgentDeps {
         broadcastState();
         return { message: `Switched Pixii account: ${previous?.label ?? "none"} → ${next.label}`, pool: poolSnapshot() };
       }
+      if (action === "remove_used") {
+        for (const acc of loadPool().accounts) {
+          if (acc.status === "used") await closeAccountContextIfIdle(acc.id);
+        }
+        const { removedIds } = removeUsedAccounts(true);
+        broadcastState();
+        return {
+          message: removedIds.length ? `Removed ${removedIds.length} used Pixii account(s).` : "No used accounts to remove.",
+          pool: poolSnapshot(),
+        };
+      }
       const target = findPoolAccount(accountQuery) ?? (action === "mark_used" ? poolSnapshot().accounts.find((a) => a.isNext) ?? null : null);
       if (!target) throw new Error(`Could not find account matching "${accountQuery ?? ""}"`);
       if (action === "remove") {
@@ -3448,6 +3460,17 @@ const server = http.createServer(async (req, res) => {
       log("info", `Removed Pixii account ${id}`);
       broadcastState();
       return sendJson(res, 200, poolSnapshot());
+    }
+
+    if (route === "POST /api/accounts/delete-used") {
+      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+      for (const acc of loadPool().accounts) {
+        if (acc.status === "used") await closeAccountContextIfIdle(acc.id);
+      }
+      const { removedIds } = removeUsedAccounts(body.deleteProfile !== false);
+      if (removedIds.length > 0) log("info", `Removed ${removedIds.length} used Pixii account(s)`);
+      broadcastState();
+      return sendJson(res, 200, { removedCount: removedIds.length, removedIds, ...poolSnapshot() });
     }
 
     if (route === "POST /api/accounts/login") {

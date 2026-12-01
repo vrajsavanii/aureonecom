@@ -1647,6 +1647,16 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
       await page.fill('.acc-edit-form input[placeholder="Label"]', "Edited Label");
       await page.click('.acc-edit-form button[type="submit"]');
       await page.waitForFunction(() => document.querySelector(".acc-card")?.textContent?.includes("Edited Label"));
+      // Add a second account marked Used -> Remove used removes only the used one
+      await page.fill("#accLabel", "Used To Remove");
+      await page.fill("#accEmail", "used2@example.com");
+      await page.click('#accAddForm button[type="submit"]');
+      await page.waitForFunction(() => document.querySelectorAll(".acc-card").length === 2);
+      await page.locator(".acc-card", { hasText: "Used To Remove" }).locator(".acc-used-btn").click();
+      await page.waitForSelector("#accDeleteUsedBtn:not([hidden])");
+      await page.click("#accDeleteUsedBtn");
+      await page.waitForFunction(() => document.querySelectorAll(".acc-card").length === 1);
+      expect(await page.textContent(".acc-card")).toContain("Edited Label");
 
       // 2. Scrapes CRUD: Add manual -> Edit -> Delete
       await page.click('button[data-goto="scrape"]');

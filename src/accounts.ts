@@ -368,6 +368,35 @@ export function removeAccount(id: string, deleteProfile = false): { pool: Accoun
   return { pool, removed: true };
 }
 
+/** Removes all accounts whose status is `used` while keeping the active cursor aligned. */
+export function removeUsedAccounts(deleteProfile = false): { pool: AccountPoolState; removedIds: string[] } {
+  const pool = loadPool();
+  const nextActive = pickAccount(pool);
+  const removedIds: string[] = [];
+  const kept: PixiiAccount[] = [];
+
+  for (const acc of pool.accounts) {
+    if (acc.status === "used") {
+      removedIds.push(acc.id);
+      if (deleteProfile) {
+        const target = resolveProfileDir(acc);
+        if (path.resolve(target) !== path.resolve(LEGACY_PROFILE_DIR) && existsSync(target)) {
+          rmSync(target, { recursive: true, force: true });
+        }
+      }
+    } else {
+      kept.push(acc);
+    }
+  }
+
+  if (removedIds.length === 0) return { pool, removedIds };
+  pool.accounts = kept;
+  const nextIdx = nextActive ? kept.findIndex((a) => a.id === nextActive.id) : -1;
+  pool.cursor = nextIdx >= 0 ? nextIdx : 0;
+  savePool(pool);
+  return { pool, removedIds };
+}
+
 export function setRotateAfterNewGeneration(enabled: boolean): AccountPoolState {
   const pool = loadPool();
   pool.rotateAfterNewGeneration = enabled;
