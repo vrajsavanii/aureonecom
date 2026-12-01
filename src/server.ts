@@ -353,6 +353,7 @@ function snapshotState() {
   return {
     site: { name: cfg.name, url: cfg.url, country: cfg.country },
     videoFormats: cfg.videoFormats,
+    videoPrompt: cfg.videoPrompt,
     selectors: cfg.selectors,
     problems: configProblems(cfg),
     browser: {
@@ -3287,6 +3288,9 @@ const server = http.createServer(async (req, res) => {
           .split(",")
           .map((f) => f.trim())
           .filter(Boolean);
+      }
+      if (typeof body.videoPrompt === "string") {
+        cfg.videoPrompt = body.videoPrompt.trim();
       }
 
       saveConfig(cfg);

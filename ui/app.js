@@ -155,6 +155,7 @@ function renderState() {
 
   if (!settingsDirty) {
     $("fVideoFormats").value = (state.videoFormats ?? []).join(", ");
+    if ($("fVideoPrompt")) $("fVideoPrompt").value = state.videoPrompt ?? "Generate Product Video in Hindi";
     renderFields();
   }
 
@@ -1123,6 +1124,7 @@ function openDrawer() {
   $("drawer").hidden = false;
   $("scrim").hidden = false;
   $("fVideoFormats").value = (state?.videoFormats ?? []).join(", ");
+  if ($("fVideoPrompt")) $("fVideoPrompt").value = state?.videoPrompt ?? "Generate Product Video in Hindi";
   fillFields();
 }
 
@@ -1135,6 +1137,9 @@ $("openSettings").addEventListener("click", openDrawer);
 $("closeSettings").addEventListener("click", closeDrawer);
 $("scrim").addEventListener("click", closeDrawer);
 $("fVideoFormats").addEventListener("input", () => {
+  settingsDirty = true;
+});
+$("fVideoPrompt")?.addEventListener("input", () => {
   settingsDirty = true;
 });
 
@@ -1169,7 +1174,13 @@ $("saveCfg").addEventListener("click", async () => {
     state = await api("/api/config", {
       method: "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ url, country, videoFormats: $("fVideoFormats").value, selectors }),
+      body: JSON.stringify({
+        url,
+        country,
+        videoFormats: $("fVideoFormats").value,
+        videoPrompt: $("fVideoPrompt")?.value ?? "Generate Product Video in Hindi",
+        selectors,
+      }),
     });
     settingsDirty = false;
     firstState = true;

@@ -59,6 +59,7 @@ function startMockPixii(assets: { png: Buffer; jpg: Buffer; mp4: Buffer }) {
   let freshFlows = 0;
   let reuseFlows = 0;
   const logins: string[] = [];
+  const videoPrompts: Array<{ format: string; prompt: string }> = [];
 
   const srv = http.createServer((req, res) => {
     const u = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -111,6 +112,15 @@ function startMockPixii(assets: { png: Buffer; jpg: Buffer; mp4: Buffer }) {
       res.end("ok");
       return;
     }
+    if (u.pathname === "/track-video") {
+      videoPrompts.push({
+        format: u.searchParams.get("format") ?? "",
+        prompt: u.searchParams.get("prompt") ?? "",
+      });
+      res.writeHead(200);
+      res.end("ok");
+      return;
+    }
 
     if (u.pathname === "/listing-builder" && u.searchParams.get("requireAuth") === "1" && !authed) {
       res.writeHead(302, { location: "/login" });
@@ -137,7 +147,7 @@ function startMockPixii(assets: { png: Buffer; jpg: Buffer; mp4: Buffer }) {
               <button type="button" role="menuitem" onclick="selectFmt('Talking UGC')">Talking UGC</button>
               <button type="button" role="menuitem" onclick="selectFmt('Listing Video')">Listing Video</button>
             </div>
-            <textarea aria-label="Describe your idea"></textarea>
+            <textarea aria-label="Describe your idea" id="videoIdea"></textarea>
             <div id="banner"></div>
             <button type="button" onclick="genVideo()">Generate Video</button>
           </div>
@@ -150,10 +160,14 @@ function startMockPixii(assets: { png: Buffer; jpg: Buffer; mp4: Buffer }) {
           }
           function genVideo() {
             vc++;
+            const idea = document.getElementById('videoIdea');
+            const fmt = document.getElementById('fmtTrigger').textContent || '';
+            fetch('/track-video?format=' + encodeURIComponent(fmt) + '&prompt=' + encodeURIComponent(idea.value));
             const b = document.getElementById('banner');
             b.textContent = 'Rendering · 1 min left';
             setTimeout(() => {
               b.textContent = '';
+              idea.value = '';
               const w = document.createElement('div');
               const v = document.createElement('video');
               v.src = '/media/vid-' + vc + '.mp4';
@@ -217,13 +231,13 @@ function startMockPixii(assets: { png: Buffer; jpg: Buffer; mp4: Buffer }) {
     if (req.url === "/track-reuse") reuseFlows++;
   });
 
-  return new Promise<{ url: string; close: () => Promise<void>; stats: () => { freshFlows: number; reuseFlows: number; logins: string[] } }>((resolve) => {
+  return new Promise<{ url: string; close: () => Promise<void>; stats: () => { freshFlows: number; reuseFlows: number; logins: string[]; videoPrompts: Array<{ format: string; prompt: string }> } }>((resolve) => {
     srv.listen(0, "127.0.0.1", () => {
       const addr = srv.address() as { port: number };
       resolve({
         url: `http://127.0.0.1:${addr.port}`,
         close: () => new Promise<void>((r) => srv.close(() => r())),
-        stats: () => ({ freshFlows, reuseFlows, logins }),
+        stats: () => ({ freshFlows, reuseFlows, logins, videoPrompts }),
       });
     });
   });
@@ -289,6 +303,10 @@ describe("E2E: src/run.ts Playwright automation + account login + cookie persist
       expect(events).toContain("finish:video-1");
       expect(events).toContain("finish:video-2");
       expect(events).toContain("finish:save");
+      expect(pixii.stats().videoPrompts).toEqual([
+        { format: "Talking UGC", prompt: "Generate Product Video in Hindi" },
+        { format: "Listing Video", prompt: "Generate Product Video in Hindi" },
+      ]);
     } finally {
       await ctx.close();
     }
@@ -706,6 +724,7 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
       // 5. Settings drawer: Save button is directly visible WITHOUT opening Advanced
       await page.click("#openSettings");
       await page.waitForSelector("#drawer:not([hidden])");
+      expect(await page.inputValue("#fVideoPrompt")).toBe("Generate Product Video in Hindi");
       await page.fill("#fVideoFormats", "Listing Video");
       expect(await page.isVisible("#saveCfg")).toBe(true);
       await page.click("#saveCfg");

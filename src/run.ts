@@ -214,6 +214,28 @@ async function pickOptional(page: Page, spec: string, timeoutMs: number): Promis
   return null;
 }
 
+/** Like pickOptional, but prioritizes a currently visible element matching the selector candidates. */
+async function pickVisibleOptional(page: Page, spec: string, timeoutMs: number): Promise<Locator | null> {
+  const list = candidates(spec);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    for (const one of list) {
+      try {
+        const base = toLocator(page, one);
+        const count = await base.count();
+        for (let i = 0; i < count; i++) {
+          const candidate = base.nth(i);
+          if (await candidate.isVisible().catch(() => false)) return candidate;
+        }
+      } catch {
+        // Not a valid/allowed selector on this page — try the next fallback.
+      }
+    }
+    await page.waitForTimeout(300);
+  }
+  return null;
+}
+
 const EXT_BY_TYPE: Record<string, string> = {
   "image/png": ".png",
   "image/jpeg": ".jpg",
@@ -541,11 +563,14 @@ async function runVideoStage(page: Page, cfg: SiteConfig, prompt: string, onEven
     onEvent({ kind: "step", step: `video-${already + i + 1}`, detail: `Generating ${format}…` });
     await chooseVideoFormat(page, cfg, format);
 
-    if (prompt.trim() && cfg.selectors.videoIdeaBox.trim()) {
-      const box = await pickOptional(page, cfg.selectors.videoIdeaBox, 5_000);
+    const videoPrompt = (typeof cfg.videoPrompt === "string" ? cfg.videoPrompt : "Generate Product Video in Hindi").trim() || prompt.trim();
+    if (videoPrompt && cfg.selectors.videoIdeaBox.trim()) {
+      const box = await pickVisibleOptional(page, cfg.selectors.videoIdeaBox, 5_000);
       if (box) {
-        await box.click();
-        await box.fill(prompt.trim());
+        await box.scrollIntoViewIfNeeded().catch(() => {});
+        await box.click().catch(() => {});
+        await box.fill(videoPrompt);
+        console.log(`  · video prompt: ${videoPrompt}`);
       }
     }
 

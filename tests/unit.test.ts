@@ -39,6 +39,7 @@ describe("src/config.ts", () => {
     a.videoFormats.push("Extra");
     expect(b.selectors.listingsTile).not.toBe("");
     expect(b.videoFormats).toEqual(["Talking UGC", "Talking UGC", "Listing Video"]);
+    expect(b.videoPrompt).toBe("Generate Product Video in Hindi");
     expect(mod.configProblems(b)).toEqual([]);
   });
 
@@ -65,14 +66,19 @@ describe("src/config.ts", () => {
     cfg.country = "US";
     cfg.selectors.readyMarker = ".done";
     cfg.videoFormats = ["Listing Video"];
+    cfg.videoPrompt = "Custom prompt";
     mod.saveConfig(cfg);
 
     const loaded = mod.loadConfig();
     expect(loaded.country).toBe("US");
     expect(loaded.selectors.readyMarker).toBe(".done");
     expect(loaded.videoFormats).toEqual(["Listing Video"]);
+    expect(loaded.videoPrompt).toBe("Custom prompt");
     expect(loaded.timing.resultTimeoutMs).toBe(900_000);
     expect(loaded.output.minBytes).toBe(8_000);
+
+    await writeFile(path.join(sandbox, "config.local.json"), JSON.stringify({ country: "IN" }), "utf8");
+    expect(mod.loadConfig().videoPrompt).toBe("Generate Product Video in Hindi");
 
     await writeFile(path.join(sandbox, "config.local.json"), "{not json", "utf8");
     expect(mod.loadConfig().country).toBe("IN");

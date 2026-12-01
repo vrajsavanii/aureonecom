@@ -74,6 +74,8 @@ export type SiteConfig = {
   };
   /** Formats to generate in order, e.g. two Talking UGC then one Listing Video. */
   videoFormats: string[];
+  /** Prompt entered in the video prompt box for every video generation. */
+  videoPrompt: string;
   timing: {
     /** How long a single generation may take before the run fails. */
     resultTimeoutMs: number;
@@ -110,10 +112,12 @@ const DEFAULTS: SiteConfig = {
     downloadButton: "",
     videoTile: 'role=button:Video | text="Video"',
     videoFormatOption: 'role=menuitem:{name} | role=option:{name} | text="{name}"',
-    videoIdeaBox: 'textarea[aria-label*="idea" i] | textarea',
+    videoIdeaBox:
+      'textarea[aria-label*="idea" i] | textarea[placeholder*="idea" i] | textarea[aria-label*="prompt" i] | textarea[placeholder*="prompt" i] | textarea',
     videoGenerateButton: 'role=button:Generate Video | text="Generate Video"',
   },
   videoFormats: ["Talking UGC", "Talking UGC", "Listing Video"],
+  videoPrompt: "Generate Product Video in Hindi",
   timing: {
     resultTimeoutMs: 900_000,
     settleMs: 4_000,
@@ -169,6 +173,9 @@ export function loadConfig(): SiteConfig {
         .map((f) => f.trim())
         .filter(Boolean);
     }
+    if (typeof saved.videoPrompt === "string") {
+      cfg.videoPrompt = saved.videoPrompt.trim();
+    }
   } catch {
     // A corrupt override file must not stop the app — fall back to defaults.
   }
@@ -183,6 +190,7 @@ export function saveConfig(cfg: SiteConfig): void {
     country: cfg.country,
     selectors: cfg.selectors,
     videoFormats: cfg.videoFormats,
+    videoPrompt: cfg.videoPrompt,
   };
   writeFileSync(OVERRIDE_FILE, `${JSON.stringify(out, null, 2)}\n`, "utf8");
 }
