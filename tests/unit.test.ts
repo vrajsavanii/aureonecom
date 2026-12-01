@@ -1730,14 +1730,19 @@ describe("src/audio.ts + parallel Instagram publish + agent batch publish", () =
 
       const autodm = await import(`${pathToFileURL(path.join(box, "src", "autodm.ts")).href}?t=${Date.now()}`);
       const outDir = path.join(box, "out");
-      autodm.saveAutoDmState(outDir, {
-        pollingEnabled: false,
-        pollIntervalSec: 30,
-        lastPollAt: null,
-        rules: {},
-        logs: [{ id: "1", at: new Date().toISOString(), mediaId: "m1", commentId: "c1", username: "u1", commentText: "hi", replyText: "hello", ok: true }],
-      });
+      autodm.upsertAutoDmRule(outDir, { mediaId: "m1", enabled: true });
+      const withLog = autodm.loadAutoDmState(outDir);
+      withLog.rules.m1.sentCount = 3;
+      withLog.logs = [{ at: new Date().toISOString(), mediaId: "m1", commentId: "c1", username: "u1", commentText: "hi", replyText: "hello", ok: true }];
+      autodm.saveAutoDmState(outDir, withLog);
       expect(autodm.clearAutoDmLogs(outDir).logs).toEqual([]);
+      const clearedHist = autodm.clearAutoDmHistory(outDir, ["m1", "m_other"]);
+      expect(clearedHist.logs).toEqual([]);
+      expect(clearedHist.rules.m1.sentCount).toBe(0);
+      expect(clearedHist.rules.m1.enabled).toBe(true);
+      expect(clearedHist.archivedMediaIds).toEqual(["m1", "m_other"]);
+      expect(autodm.setAutoDmDefaultLink(outDir, "https://www.amazon.in/shop/test").defaultLink).toBe("https://www.amazon.in/shop/test");
+      expect(autodm.unarchiveAutoDmMedia(outDir).archivedMediaIds).toEqual([]);
 
       const accMod = await import(`${pathToFileURL(path.join(box, "src", "accounts.ts")).href}?t=${Date.now()}`);
       const a1 = accMod.addAccount({ email: "used@example.com", label: "UsedOne" }).account;

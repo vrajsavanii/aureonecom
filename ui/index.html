@@ -1149,25 +1149,40 @@
         <div class="rhead">
           <div class="rtitle">
             <h2>Published Reels · Auto-DM</h2>
-            <span class="muted" id="dmMeta">Map one product link &amp; DM message per published Reel</span>
+            <span class="muted" id="dmMeta">Auto-replies &amp; DMs on every published Reel (24/7 Cloudflare + local)</span>
           </div>
           <div style="margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap;">
             <button class="btn small" id="dmRefreshBtn" type="button">↻ Sync published Reels</button>
+            <button class="btn ghost small" id="dmClearHistoryBtn" type="button">Clear history</button>
             <button class="btn primary small" id="dmRunBtn" type="button">⚡ Check comments &amp; send</button>
           </div>
         </div>
 
-        <div class="pool-bar">
+        <div class="pool-bar" style="flex-wrap: wrap; gap: 10px;">
           <label class="toggle-row">
             <input type="checkbox" id="dmPollToggle" />
-            <span>Auto-check published Reels for new comments every 30s</span>
+            <span>Local 30s check</span>
           </label>
+          <span class="chip" id="dmCloudStatus" hidden>☁️ 24/7 Cloud</span>
           <span class="muted small" id="dmLastRun">Not run yet</span>
+        </div>
+
+        <div class="pool-bar" style="margin-top: 8px; gap: 8px; flex-wrap: wrap;">
+          <span class="muted small">Default link for new Reels without ASIN:</span>
+          <input id="dmDefaultLinkInput" type="url" placeholder="Optional fallback URL (e.g. Amazon storefront) — leaves custom ASINs intact" style="flex: 1; min-width: 220px;" />
+          <button class="btn small" id="dmSaveDefaultLinkBtn" type="button">Save default</button>
         </div>
 
         <div class="dm-banner" id="dmCapBanner" hidden></div>
         <div class="err-line" id="dmError" hidden></div>
         <div class="muted small" id="dmNote" style="margin-top: 10px" hidden></div>
+        <div class="pool-bar" id="dmArchiveBar" hidden style="margin-top: 10px; gap: 10px; flex-wrap: wrap;">
+          <span class="muted small" id="dmArchiveSummary"></span>
+          <div style="margin-left: auto; display: flex; gap: 8px;">
+            <button class="btn ghost small" id="dmToggleArchivedBtn" type="button">Show archived</button>
+            <button class="btn ghost small" id="dmUnarchiveAllBtn" type="button">Restore all</button>
+          </div>
+        </div>
         <div class="dm-list" id="dmReelList"></div>
 
         <details class="bulk-box" style="margin-top: 20px;" open>

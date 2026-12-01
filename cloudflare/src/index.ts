@@ -8,6 +8,7 @@
  */
 import type { Env } from "../cloudflare.config";
 import {
+  clearWorkerHistory,
   handleWebhookComment,
   loadWorkerLogs,
   loadWorkerState,
@@ -90,12 +91,13 @@ export default {
           activeRules: enabledRules,
           totalRules: Object.keys(state.rules).length,
           amazonDomain: state.amazonDomain,
+          defaultLink: state.defaultLink,
           asinHints: state.asinHints.length,
           lastPollAt: state.lastPollAt,
           lastError: state.lastError,
           hasMetaToken: Boolean(env.META_ACCESS_TOKEN),
           hasWebhookSecret: Boolean(env.META_APP_SECRET),
-          endpoints: ["/webhook", "/privacy", "/terms", "/data-deletion", "/api/state", "/api/sync", "/api/run"],
+          endpoints: ["/webhook", "/privacy", "/terms", "/data-deletion", "/api/state", "/api/sync", "/api/run", "/api/history/clear"],
         });
       }
 
@@ -237,6 +239,8 @@ export default {
             amazonDomain?: string;
             defaultLink?: string | null;
             deletedRuleIds?: string[];
+            clearLogs?: boolean;
+            clearHistory?: boolean;
             asinHints?: AsinHint[];
             rules?: Record<string, Partial<ReelAutoDmRule>>;
             repliedCommentIds?: Record<string, string>;
@@ -248,9 +252,16 @@ export default {
               syncedRules: res.syncedRules,
               seededRepliedIds: res.seededRepliedIds,
               asinHints: res.state.asinHints.length,
+              clearedLogs: Boolean(payload.clearLogs || payload.clearHistory),
             }),
           );
           return Response.json(res);
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/history/clear") {
+          const state = await clearWorkerHistory(env.AUTODM_KV, { brand, igUserId });
+          console.log(JSON.stringify({ event: "cleared_history", totalRules: Object.keys(state.rules).length }));
+          return Response.json({ ok: true, state, logs: [] });
         }
 
         if (request.method === "POST" && url.pathname === "/api/run") {

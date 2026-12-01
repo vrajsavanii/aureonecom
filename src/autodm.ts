@@ -48,6 +48,8 @@ export type AutoDmLogEntry = {
 export type AutoDmState = {
   pollingEnabled: boolean;
   pollIntervalSec: number;
+  defaultLink?: string | null;
+  archivedMediaIds?: string[];
   rules: Record<string, ReelAutoDmRule>;
   deletedRuleIds?: string[];
   repliedCommentIds: Record<string, string>;
@@ -76,14 +78,23 @@ export type AutoDmRunReport = {
   entries: AutoDmLogEntry[];
 };
 
-const DEFAULT_VARIATIONS = [
+export const DEFAULT_VARIATIONS = [
   "Hi {name}, thanks for commenting! Grab yours directly here: {link}\n\nRegards,\n@{brand}",
   "Hey {name}! Here's your direct product link to check details & price: {link}\n\nBest regards,\n@{brand}",
 ];
-const DEFAULT_COMMENT_REPLIES = [
+export const DEFAULT_NO_LINK_VARIATIONS = [
+  "Hi {name}, thanks for commenting! Reply here anytime and we'll help you with the product details.\n\nRegards,\n@{brand}",
+  "Hey {name}! Thanks for watching our Reel — let us know if you'd like the product details right here.\n\nBest regards,\n@{brand}",
+];
+export const DEFAULT_COMMENT_REPLIES = [
   "Hi {name}, check your DM — just sent the link!",
   "Sent to your DMs, {name}! Check Message Requests if you don't see it.",
   "Link dropped in your DM, {name}! Please check your inbox.",
+];
+export const DEFAULT_NO_LINK_COMMENT_REPLIES = [
+  "Hi {name}, check your DM — just messaged you!",
+  "Sent you a DM, {name}! Check Message Requests if you don't see it.",
+  "Dropped you a message in DM, {name}! Please check your inbox.",
 ];
 const SEVEN_DAYS_MS = 7 * 86_400_000;
 
@@ -116,6 +127,8 @@ export function loadAutoDmState(outRoot: string): AutoDmState {
   const empty: AutoDmState = {
     pollingEnabled: false,
     pollIntervalSec: 30,
+    defaultLink: null,
+    archivedMediaIds: [],
     rules: {},
     deletedRuleIds: [],
     repliedCommentIds: {},
@@ -144,6 +157,8 @@ export function loadAutoDmState(outRoot: string): AutoDmState {
     return {
       pollingEnabled: raw.pollingEnabled === true,
       pollIntervalSec: typeof raw.pollIntervalSec === "number" && raw.pollIntervalSec >= 10 ? Math.min(3600, raw.pollIntervalSec) : 30,
+      defaultLink: typeof raw.defaultLink === "string" && raw.defaultLink.trim() ? raw.defaultLink.trim() : null,
+      archivedMediaIds: Array.isArray(raw.archivedMediaIds) ? raw.archivedMediaIds.map((id) => String(id)).filter(Boolean).slice(-500) : [],
       rules,
       deletedRuleIds: Array.isArray(raw.deletedRuleIds) ? raw.deletedRuleIds.map((id) => String(id)).filter(Boolean).slice(-300) : [],
       repliedCommentIds: raw.repliedCommentIds && typeof raw.repliedCommentIds === "object" ? raw.repliedCommentIds : {},
@@ -214,24 +229,28 @@ export function upsertAutoDmRule(
     (rawAsin ? `https://${host}/dp/${rawAsin}` : "");
 
   const explicitLink = input.link !== undefined ? validateHttpUrl(input.link) : existing?.link ?? "";
-  // Fall back to the ASIN link automatically whenever no custom URL was configured.
-  const link = explicitLink || fallbackAsinUrl;
+  const stateDefaultLink = state.defaultLink ? validateHttpUrl(state.defaultLink) : "";
+  // Fall back to the ASIN link or default fallback URL when no custom URL was configured.
+  const link = explicitLink || fallbackAsinUrl || stateDefaultLink;
 
+  const defaultVars = link ? DEFAULT_VARIATIONS : DEFAULT_NO_LINK_VARIATIONS;
+  const defaultCReplies = link ? DEFAULT_COMMENT_REPLIES : DEFAULT_NO_LINK_COMMENT_REPLIES;
   const variations =
     input.variations !== undefined || input.message !== undefined
-      ? normalizeVariations(input.variations, input.message, existing?.variations ?? DEFAULT_VARIATIONS)
-      : existing?.variations ?? [...DEFAULT_VARIATIONS];
+      ? normalizeVariations(input.variations, input.message, existing?.variations ?? defaultVars)
+      : existing?.variations ?? [...defaultVars];
   const message = variations[0];
   const commentReplyEnabled =
     input.commentReplyEnabled !== undefined ? Boolean(input.commentReplyEnabled) : existing?.commentReplyEnabled ?? true;
   const commentReplies =
     input.commentReplies !== undefined
-      ? normalizeCommentReplies(input.commentReplies, existing?.commentReplies ?? DEFAULT_COMMENT_REPLIES)
-      : existing?.commentReplies ?? [...DEFAULT_COMMENT_REPLIES];
+      ? normalizeCommentReplies(input.commentReplies, existing?.commentReplies ?? defaultCReplies)
+      : existing?.commentReplies ?? [...defaultCReplies];
   const keywords = input.keywords !== undefined ? normalizeKeywords(input.keywords) : existing?.keywords ?? [];
   const enabled = input.enabled !== undefined ? Boolean(input.enabled) : existing?.enabled ?? true;
 
-  if (enabled && !link && !message.replace(/\{link\}|\{username\}|\{name\}|\{brand\}/g, "").trim()) {
+  const requiresLink = variations.some((v) => /\{link\}/i.test(v));
+  if (enabled && !link && (requiresLink || !message.replace(/\{link\}|\{username\}|\{name\}|\{brand\}/g, "").trim())) {
     throw new Error("Add a product link or message before enabling Auto-DM");
   }
 
@@ -271,6 +290,46 @@ export function deleteAutoDmRule(outRoot: string, mediaId: string): AutoDmState 
 export function clearAutoDmLogs(outRoot: string): AutoDmState {
   const state = loadAutoDmState(outRoot);
   state.logs = [];
+  state.lastRunAt = null;
+  state.lastError = null;
+  saveAutoDmState(outRoot, state);
+  return state;
+}
+
+export function clearAutoDmHistory(outRoot: string, mediaIdsToArchive: string[] = []): AutoDmState {
+  const state = loadAutoDmState(outRoot);
+  state.logs = [];
+  state.lastRunAt = null;
+  state.lastError = null;
+  state.deletedRuleIds = [];
+  for (const rule of Object.values(state.rules)) {
+    rule.sentCount = 0;
+    rule.lastSentAt = null;
+    rule.lastError = null;
+  }
+  const archived = new Set([
+    ...(state.archivedMediaIds ?? []),
+    ...Object.keys(state.rules),
+    ...mediaIdsToArchive.map((id) => String(id).trim()).filter(Boolean),
+  ]);
+  state.archivedMediaIds = [...archived].slice(-500);
+  saveAutoDmState(outRoot, state);
+  return state;
+}
+
+export function setAutoDmDefaultLink(outRoot: string, rawLink: string | null): AutoDmState {
+  const state = loadAutoDmState(outRoot);
+  const clean = typeof rawLink === "string" ? rawLink.trim() : "";
+  state.defaultLink = clean ? validateHttpUrl(clean) : null;
+  saveAutoDmState(outRoot, state);
+  return state;
+}
+
+export function unarchiveAutoDmMedia(outRoot: string, mediaId?: string): AutoDmState {
+  const state = loadAutoDmState(outRoot);
+  state.archivedMediaIds = mediaId
+    ? (state.archivedMediaIds ?? []).filter((id) => id !== mediaId)
+    : [];
   saveAutoDmState(outRoot, state);
   return state;
 }
@@ -496,6 +555,13 @@ export async function processAutoDmRules(
           }
         } catch (err) {
           const msg = (err as Error).message;
+          if (/already has a reply|already been replied|2534023/i.test(msg)) {
+            newReplied[comment.id] = entry.at;
+            if (ruleDeltas[rule.mediaId].lastError && /already has a reply|2534023/i.test(ruleDeltas[rule.mediaId].lastError!)) {
+              ruleDeltas[rule.mediaId].lastError = null;
+            }
+            continue;
+          }
           entry.ok = false;
           entry.error = msg;
           ruleDeltas[rule.mediaId].lastError = msg;

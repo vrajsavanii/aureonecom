@@ -3822,8 +3822,9 @@ for (const btn of document.querySelectorAll("#chatStarters [data-chat-send], #ch
 
 // ------------------------------------------------------------------ published reels auto-dm
 
-let autoDmData = { reels: [], state: { pollingEnabled: false, pollIntervalSec: 30, rules: {}, logs: [], lastRunAt: null }, capabilities: null };
+let autoDmData = { reels: [], state: { pollingEnabled: false, pollIntervalSec: 30, defaultLink: null, archivedMediaIds: [], rules: {}, logs: [], lastRunAt: null }, cloud: null, capabilities: null };
 let autoDmFocusMediaId = null;
+let dmShowArchived = false;
 
 function openAutoDm(focusMediaId) {
   dismissed = true;
@@ -3854,12 +3855,40 @@ function setDmStatus(errMsg, okMsg) {
 
 function renderAutoDm() {
   const reels = autoDmData.reels ?? [];
-  const stateObj = autoDmData.state ?? { pollingEnabled: false, rules: {}, logs: [] };
+  const stateObj = autoDmData.state ?? { pollingEnabled: false, defaultLink: null, rules: {}, logs: [] };
+  const cloud = autoDmData.cloud;
+  const archivedReels = reels.filter((r) => r.archived);
+  const unarchivedReels = reels.filter((r) => !r.archived);
+  const visibleReels = dmShowArchived ? reels : unarchivedReels;
   const activeCount = reels.filter((r) => r.rule?.enabled).length;
 
-  $("dmMeta").textContent = `${reels.length} published Reel${reels.length === 1 ? "" : "s"} · ${activeCount} Auto-DM rule${activeCount === 1 ? "" : "s"} active`;
+  $("dmMeta").textContent = `${reels.length} published Reel${reels.length === 1 ? "" : "s"} · ${activeCount} Auto-DM rule${activeCount === 1 ? "" : "s"} active${archivedReels.length ? ` (${archivedReels.length} archived)` : ""}`;
   $("dmPollToggle").checked = Boolean(stateObj.pollingEnabled);
-  $("dmLastRun").textContent = stateObj.lastRunAt ? `Last checked ${fmtTime(stateObj.lastRunAt)}` : "Not run yet";
+
+  const cloudEl = $("dmCloudStatus");
+  if (cloudEl) {
+    if (cloud?.configured) {
+      cloudEl.hidden = false;
+      cloudEl.className = `chip ${cloud.ok && cloud.pollingEnabled ? "ok" : "warn"}`;
+      cloudEl.textContent = cloud.ok
+        ? cloud.pollingEnabled
+          ? `☁️ 24/7 Cloudflare ON · ${cloud.activeRules}/${cloud.totalRules} rules`
+          : `☁️ Cloudflare Paused · ${cloud.activeRules}/${cloud.totalRules} rules`
+        : `☁️ Cloudflare offline: ${cloud.lastError || "check worker"}`;
+    } else {
+      cloudEl.hidden = true;
+    }
+  }
+
+  const lastActivityAt = cloud?.lastPollAt && (!stateObj.lastRunAt || cloud.lastPollAt > stateObj.lastRunAt)
+    ? cloud.lastPollAt
+    : stateObj.lastRunAt;
+  $("dmLastRun").textContent = lastActivityAt ? `Last activity ${fmtTime(lastActivityAt)}` : "Ready (no recent comment activity)";
+
+  const defLinkIn = $("dmDefaultLinkInput");
+  if (defLinkIn && document.activeElement !== defLinkIn) {
+    defLinkIn.value = stateObj.defaultLink || cloud?.defaultLink || "";
+  }
 
   const banner = $("dmCapBanner");
   const caps = autoDmData.capabilities;
@@ -3871,17 +3900,27 @@ function renderAutoDm() {
     banner.hidden = true;
   }
 
+  const archBar = $("dmArchiveBar");
+  if (archBar) {
+    archBar.hidden = archivedReels.length === 0;
+    if (archivedReels.length > 0) {
+      $("dmArchiveSummary").textContent = `${archivedReels.length} older Reel${archivedReels.length === 1 ? "" : "s"} archived from view (24/7 Auto-DM rules stay active for them & any newly uploaded Reel)`;
+      $("dmToggleArchivedBtn").textContent = dmShowArchived ? "Hide archived" : `Show archived (${archivedReels.length})`;
+    }
+  }
+
   const list = $("dmReelList");
   list.textContent = "";
 
-  if (reels.length === 0) {
+  if (visibleReels.length === 0) {
     const empty = document.createElement("div");
     empty.className = "muted";
-    empty.textContent =
-      "No published Reels found yet. Only Reels already published to Instagram appear here so you can map individual links.";
+    empty.textContent = archivedReels.length > 0
+      ? "Auto-DM page history is clear. Every newly uploaded Reel will appear here and auto-enable 24/7 replies automatically."
+      : "No published Reels found yet. Upload a Reel on Instagram and 24/7 Auto-DM will auto-enable automatically.";
     list.appendChild(empty);
   } else {
-    for (const reel of reels) {
+    for (const reel of visibleReels) {
       const rule = reel.rule;
       const isFocused = autoDmFocusMediaId && autoDmFocusMediaId === reel.mediaId;
       const card = document.createElement("div");
@@ -3968,8 +4007,13 @@ function renderAutoDm() {
       }
 
       const brandHandle = (ig?.username || autoDmData.instagram?.username || "aurnecom").replace(/^@+/, "");
-      const defVar1 = `Hi {name}, thanks for commenting! Grab yours directly here: {link}\n\nRegards,\n@${brandHandle}`;
-      const defVar2 = `Hey {name}! Here's the direct product link to check details & price: {link}\n\nBest regards,\n@${brandHandle}`;
+      const hasResolvedLink = Boolean(rule?.link || reel.suggestedLink || stateObj.defaultLink);
+      const defVar1 = hasResolvedLink
+        ? `Hi {name}, thanks for commenting! Grab yours directly here: {link}\n\nRegards,\n@${brandHandle}`
+        : `Hi {name}, thanks for commenting! Reply here anytime and we'll help you with the product details.\n\nRegards,\n@${brandHandle}`;
+      const defVar2 = hasResolvedLink
+        ? `Hey {name}! Here's the direct product link to check details & price: {link}\n\nBest regards,\n@${brandHandle}`
+        : `Hey {name}! Thanks for watching our Reel — let us know if you'd like the product details right here.\n\nBest regards,\n@${brandHandle}`;
       const savedVars = Array.isArray(rule?.variations) && rule.variations.length ? rule.variations : rule?.message ? [rule.message] : [];
 
       const varsGrid = document.createElement("div");
@@ -4001,11 +4045,17 @@ function renderAutoDm() {
       const v2 = makeVarBox("Variation 2 (alternates per comment)", "dm-msg-2", savedVars[1] ?? (savedVars.length === 0 ? defVar2 : ""), "Optional 2nd short DM variation");
       varsGrid.append(v1.wrap, v2.wrap);
 
-      const defCommentReplies = [
-        "Hi {name}, check your DM — just sent the link!",
-        "Sent to your DMs, {name}! Check Message Requests if you don't see it.",
-        "Link dropped in your DM, {name}! Please check your inbox.",
-      ];
+      const defCommentReplies = hasResolvedLink
+        ? [
+            "Hi {name}, check your DM — just sent the link!",
+            "Sent to your DMs, {name}! Check Message Requests if you don't see it.",
+            "Link dropped in your DM, {name}! Please check your inbox.",
+          ]
+        : [
+            "Hi {name}, check your DM — just messaged you!",
+            "Sent you a DM, {name}! Check Message Requests if you don't see it.",
+            "Dropped you a message in DM, {name}! Please check your inbox.",
+          ];
       const savedCommentReplies = Array.isArray(rule?.commentReplies) && rule.commentReplies.length ? rule.commentReplies : defCommentReplies;
 
       const creplyWrap = document.createElement("div");
@@ -4184,7 +4234,16 @@ function renderAutoDm() {
     }
   }
 
-  const logs = [...(stateObj.logs ?? [])].reverse();
+  const combinedLogs = [];
+  const seenLogKeys = new Set();
+  for (const entry of [...(stateObj.logs ?? []), ...(cloud?.logs ?? [])]) {
+    const key = `${entry.commentId || ""}|${entry.at || ""}`;
+    if (seenLogKeys.has(key)) continue;
+    seenLogKeys.add(key);
+    combinedLogs.push(entry);
+  }
+  combinedLogs.sort((a, b) => String(b.at || "").localeCompare(String(a.at || "")));
+  const logs = combinedLogs;
   $("dmLogCount").textContent = String(logs.length);
   const logsBox = $("dmLogs");
   logsBox.textContent = "";
@@ -4199,7 +4258,13 @@ function renderAutoDm() {
       row.className = "dm-log";
       const st = document.createElement("span");
       st.className = `chip ${entry.ok ? "ok" : "warn"}`;
-      st.textContent = entry.ok ? (entry.dryRun ? "Dry-run" : "Sent") : "Failed";
+      st.textContent = entry.ok
+        ? entry.dryRun
+          ? "Dry-run"
+          : entry.source
+            ? `Sent (${entry.source})`
+            : "Sent"
+        : "Failed";
       const txt = document.createElement("span");
       const crNote = entry.commentReplyOk
         ? ` · Comment reply: "${entry.commentReplyText}"`
@@ -4218,6 +4283,45 @@ function renderAutoDm() {
 }
 
 $("dmRefreshBtn")?.addEventListener("click", () => loadAutoDm(true));
+attachTwoStepConfirm($("dmClearHistoryBtn"), "Clear history", "Confirm clear history?", async () => {
+  setDmStatus("", "");
+  autoDmData = await api("/api/autodm/history/clear", { method: "POST" });
+  dmShowArchived = false;
+  renderAutoDm();
+  setDmStatus("", "Cleared Auto-DM Reels page history & 24/7 Cloudflare logs. Future new Reels auto-enable automatically.");
+});
+$("dmToggleArchivedBtn")?.addEventListener("click", () => {
+  dmShowArchived = !dmShowArchived;
+  renderAutoDm();
+});
+$("dmUnarchiveAllBtn")?.addEventListener("click", async () => {
+  setDmStatus("", "");
+  try {
+    autoDmData = await api("/api/autodm/settings", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ unarchiveAll: true }),
+    });
+    dmShowArchived = false;
+    renderAutoDm();
+  } catch (err) {
+    setDmStatus(err.message, "");
+  }
+});
+$("dmSaveDefaultLinkBtn")?.addEventListener("click", async () => {
+  setDmStatus("", "");
+  try {
+    autoDmData = await api("/api/autodm/settings", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ defaultLink: $("dmDefaultLinkInput").value.trim() }),
+    });
+    renderAutoDm();
+    setDmStatus("", autoDmData.state?.defaultLink ? `Saved fallback link for new Reels: ${autoDmData.state.defaultLink}` : "Cleared fallback default link.");
+  } catch (err) {
+    setDmStatus(err.message, "");
+  }
+});
 $("dmClearLogsBtn")?.addEventListener("click", async (e) => {
   e.preventDefault();
   e.stopPropagation();

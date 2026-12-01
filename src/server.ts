@@ -77,13 +77,16 @@ import {
 } from "./audio";
 import { runChatTurn, type AgentDeps, type ChatMessage, type PublishMode, type PublishResult } from "./agent";
 import {
+  clearAutoDmHistory,
   clearAutoDmLogs,
   deleteAutoDmRule,
   extractAsinFromText,
   loadAutoDmState,
   processAutoDmRules,
   resolveProductLink,
+  setAutoDmDefaultLink,
   setAutoDmPolling,
+  unarchiveAutoDmMedia,
   upsertAutoDmRule,
 } from "./autodm";
 
@@ -907,19 +910,20 @@ async function autoEnableReelAutoDm(params: {
 }) {
   reelsCache = null;
   const ctx = await resolveReelContext(params.runDir, params.runId, params.caption);
-  if (ctx.asin && ctx.link) {
-    try {
-      const existing = loadAutoDmState(OUT_ROOT).rules[params.mediaId];
-      if (!existing) {
-        upsertAutoDmRule(OUT_ROOT, {
-          mediaId: params.mediaId,
-          permalink: params.permalink ?? null,
-          asin: ctx.asin,
-          link: ctx.link,
-          defaultLink: ctx.link,
-          country: ctx.market,
-          enabled: true,
-        });
+  const currentState = loadAutoDmState(OUT_ROOT);
+  const resolvedLink = ctx.link || currentState.defaultLink || "";
+  try {
+    const existing = currentState.rules[params.mediaId];
+    if (!existing) {
+      upsertAutoDmRule(OUT_ROOT, {
+        mediaId: params.mediaId,
+        permalink: params.permalink ?? null,
+        asin: ctx.asin,
+        ...(resolvedLink ? { link: resolvedLink, defaultLink: resolvedLink } : {}),
+        country: ctx.market,
+        enabled: true,
+      });
+      if (ctx.asin && resolvedLink) {
         const draft = await writeDmReplies({
           asin: ctx.asin,
           product: ctx.scraped?.summary?.title ?? undefined,
@@ -934,19 +938,19 @@ async function autoEnableReelAutoDm(params: {
             mediaId: params.mediaId,
             permalink: params.permalink ?? null,
             asin: ctx.asin,
-            link: ctx.link,
-            defaultLink: ctx.link,
+            link: resolvedLink,
+            defaultLink: resolvedLink,
             country: ctx.market,
             variations: draft.variations,
             commentReplies: draft.commentReplies,
             enabled: true,
           });
         }
-        log("info", `Auto-DM enabled for new Reel ${params.mediaId} (${ctx.asin} → ${ctx.link})`);
       }
-    } catch (dmErr) {
-      log("warn", `Auto-DM rule creation failed: ${(dmErr as Error).message}`);
+      log("info", `Auto-DM enabled for new Reel ${params.mediaId}${ctx.asin ? ` (${ctx.asin} → ${resolvedLink})` : resolvedLink ? ` (${resolvedLink})` : " (ready for comments)"}`);
     }
+  } catch (dmErr) {
+    log("warn", `Auto-DM rule creation failed: ${(dmErr as Error).message}`);
   }
   void autoDmPayload().then((payload) => broadcast("autodm", payload)).catch(() => {});
   await syncAutoDmToCloud().catch(() => {});
@@ -2865,8 +2869,10 @@ async function publishedReelsCatalog(refresh = false) {
     asin: string | null;
     suggestedLink: string | null;
     source: "instagram" | "local";
+    archived: boolean;
     rule: ReturnType<typeof loadAutoDmState>["rules"][string] | null;
   }> = [];
+  const archivedSet = new Set(dmState.archivedMediaIds ?? []);
 
   for (const reel of liveReels) {
     seen.add(reel.mediaId);
@@ -2884,6 +2890,7 @@ async function publishedReelsCatalog(refresh = false) {
       asin,
       suggestedLink,
       source: "instagram",
+      archived: archivedSet.has(reel.mediaId),
       rule: dmState.rules[reel.mediaId] ?? null,
     });
   }
@@ -2901,22 +2908,23 @@ async function publishedReelsCatalog(refresh = false) {
       asin: local.asin,
       suggestedLink,
       source: "local",
+      archived: archivedSet.has(mediaId),
       rule: dmState.rules[mediaId] ?? null,
     });
   }
 
-  // Auto-enable ASIN-linked Auto-DM defaults for every discovered Reel unless explicitly deleted.
+  // Auto-enable Auto-DM + comment reply defaults for every discovered Reel unless explicitly deleted.
   const deleted = new Set(dmState.deletedRuleIds ?? []);
   let autoCreated = 0;
   for (const entry of out) {
-    if (!entry.rule && !deleted.has(entry.mediaId) && entry.asin && entry.suggestedLink) {
+    if (!entry.rule && !deleted.has(entry.mediaId)) {
+      const resolvedLink = entry.suggestedLink || dmState.defaultLink || "";
       try {
         const res = upsertAutoDmRule(OUT_ROOT, {
           mediaId: entry.mediaId,
           permalink: entry.permalink,
           asin: entry.asin,
-          link: entry.suggestedLink,
-          defaultLink: entry.suggestedLink,
+          ...(resolvedLink ? { link: resolvedLink, defaultLink: resolvedLink } : {}),
           country,
           enabled: true,
         });
@@ -2926,11 +2934,71 @@ async function publishedReelsCatalog(refresh = false) {
     }
   }
   if (autoCreated > 0) {
-    log("info", `Auto-DM enabled with ASIN link default for ${autoCreated} published Reel(s)`);
+    log("info", `Auto-DM enabled automatically for ${autoCreated} published Reel(s)`);
     void syncAutoDmToCloud().catch(() => {});
   }
 
   return out;
+}
+
+async function fetchCloudAutoDmStatus() {
+  const workerUrl = (process.env.CLOUDFLARE_WORKER_URL ?? "").trim().replace(/\/+$/, "");
+  const adminKey = (process.env.CLOUDFLARE_WORKER_ADMIN_KEY || process.env.ADMIN_API_KEY || "").trim();
+  if (!workerUrl) return { configured: false, ok: false, url: null, pollingEnabled: false, activeRules: 0, totalRules: 0, logs: [], lastPollAt: null, lastError: null };
+  try {
+    if (adminKey) {
+      const res = await fetch(`${workerUrl}/api/state`, {
+        headers: { authorization: `Bearer ${adminKey}` },
+        signal: AbortSignal.timeout(3_500),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as { state?: any; logs?: any[] };
+        const st = json.state ?? {};
+        const rules = Object.values((st.rules ?? {}) as Record<string, any>);
+        return {
+          configured: true,
+          ok: true,
+          url: workerUrl,
+          pollingEnabled: st.pollingEnabled !== false,
+          activeRules: rules.filter((r) => r?.enabled).length,
+          totalRules: rules.length,
+          defaultLink: st.defaultLink ?? null,
+          logs: Array.isArray(json.logs) ? json.logs : [],
+          lastPollAt: st.lastPollAt ?? null,
+          lastError: st.lastError ?? null,
+        };
+      }
+    }
+    const healthRes = await fetch(`${workerUrl}/health`, { signal: AbortSignal.timeout(3_000) });
+    if (healthRes.ok) {
+      const h = (await healthRes.json()) as Record<string, any>;
+      return {
+        configured: true,
+        ok: Boolean(h.ok),
+        url: workerUrl,
+        pollingEnabled: Boolean(h.pollingEnabled),
+        activeRules: Number(h.activeRules ?? 0),
+        totalRules: Number(h.totalRules ?? 0),
+        defaultLink: h.defaultLink ?? null,
+        logs: [],
+        lastPollAt: h.lastPollAt ?? null,
+        lastError: h.lastError ?? null,
+      };
+    }
+  } catch (err) {
+    return {
+      configured: true,
+      ok: false,
+      url: workerUrl,
+      pollingEnabled: false,
+      activeRules: 0,
+      totalRules: 0,
+      logs: [],
+      lastPollAt: null,
+      lastError: err instanceof Error ? err.message : String(err),
+    };
+  }
+  return { configured: true, ok: false, url: workerUrl, pollingEnabled: false, activeRules: 0, totalRules: 0, logs: [], lastPollAt: null, lastError: "Cloudflare Worker unreachable" };
 }
 
 async function autoDmPayload(refresh = false) {
@@ -2951,10 +3019,11 @@ async function autoDmPayload(refresh = false) {
       dmCapCache = { at: Date.now(), caps: capabilities };
     }
   }
-  const reels = await publishedReelsCatalog(refresh);
+  const [reels, cloud] = await Promise.all([publishedReelsCatalog(refresh), fetchCloudAutoDmStatus()]);
   return {
     reels,
     state: loadAutoDmState(OUT_ROOT),
+    cloud,
     capabilities,
     instagram: ig,
     runningNow: dmRunning,
@@ -3000,7 +3069,7 @@ async function runAutoDmCycle(options: { dryRun?: boolean; onlyMediaId?: string 
   }
 }
 
-async function buildAsinHintsForCloud(amazonHost: string) {
+async function buildAsinHintsForCloud(amazonHost: string, dm?: ReturnType<typeof loadAutoDmState>) {
   const hintMap = new Map<string, { asin: string; link: string; title: string; tokens: Set<string> }>();
   const scrapes = await listScrapes().catch(() => []);
   for (const s of scrapes) {
@@ -3027,6 +3096,22 @@ async function buildAsinHintsForCloud(amazonHost: string) {
     }
     hintMap.set(asin, hint);
   }
+  const rulesByMedia = dm?.rules ?? {};
+  for (const reel of reelsCache?.reels ?? []) {
+    const rule = rulesByMedia[reel.mediaId];
+    const asin = (rule?.asin || extractAsinFromText(reel.caption) || "").trim().toUpperCase();
+    if (!asin) continue;
+    const hint = hintMap.get(asin) ?? {
+      asin,
+      link: rule?.link || `https://${amazonHost}/dp/${asin}`,
+      title: "",
+      tokens: new Set<string>(),
+    };
+    if (reel.caption) {
+      for (const t of extractHintTokens(reel.caption)) hint.tokens.add(t);
+    }
+    hintMap.set(asin, hint);
+  }
   return [...hintMap.values()].map((h) => ({
     asin: h.asin,
     link: h.link,
@@ -3036,7 +3121,7 @@ async function buildAsinHintsForCloud(amazonHost: string) {
 }
 
 /** Best-effort background sync of Auto-DM rules to the deployed 24/7 Cloudflare Worker when configured. */
-async function syncAutoDmToCloud(options: { syncPolling?: boolean } = {}): Promise<void> {
+async function syncAutoDmToCloud(options: { syncPolling?: boolean; clearLogs?: boolean; clearHistory?: boolean } = {}): Promise<void> {
   const workerUrl = (process.env.CLOUDFLARE_WORKER_URL ?? "").trim().replace(/\/+$/, "");
   const adminKey = (process.env.CLOUDFLARE_WORKER_ADMIN_KEY || process.env.ADMIN_API_KEY || "").trim();
   if (!workerUrl || !adminKey) return;
@@ -3046,7 +3131,7 @@ async function syncAutoDmToCloud(options: { syncPolling?: boolean } = {}): Promi
   const brand = (process.env.IG_BRAND || brandName()).replace(/^@+/, "");
   const domain = amazonDomain(loadConfig().country);
   const host = domain.startsWith("www.") ? domain : `www.${domain}`;
-  const asinHints = await buildAsinHintsForCloud(host);
+  const asinHints = await buildAsinHintsForCloud(host, dm);
 
   try {
     const res = await fetch(`${workerUrl}/api/sync`, {
@@ -3059,7 +3144,10 @@ async function syncAutoDmToCloud(options: { syncPolling?: boolean } = {}): Promi
         brand,
         igUserId,
         amazonDomain: host,
+        defaultLink: dm.defaultLink ?? null,
         deletedRuleIds: dm.deletedRuleIds ?? [],
+        clearLogs: options.clearLogs === true,
+        clearHistory: options.clearHistory === true,
         asinHints,
         rules: dm.rules,
         repliedCommentIds: dm.repliedCommentIds,
@@ -3072,6 +3160,21 @@ async function syncAutoDmToCloud(options: { syncPolling?: boolean } = {}): Promi
     }
   } catch (err) {
     log("warn", `Cloudflare Auto-DM sync failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function clearCloudAutoDmHistory(): Promise<void> {
+  const workerUrl = (process.env.CLOUDFLARE_WORKER_URL ?? "").trim().replace(/\/+$/, "");
+  const adminKey = (process.env.CLOUDFLARE_WORKER_ADMIN_KEY || process.env.ADMIN_API_KEY || "").trim();
+  if (!workerUrl || !adminKey) return;
+  try {
+    await fetch(`${workerUrl}/api/history/clear`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminKey}` },
+      signal: AbortSignal.timeout(8_000),
+    });
+  } catch (err) {
+    log("warn", `Cloudflare history clear failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -3671,9 +3774,44 @@ const server = http.createServer(async (req, res) => {
 
     if (route === "POST /api/autodm/logs/clear") {
       clearAutoDmLogs(OUT_ROOT);
+      await syncAutoDmToCloud({ clearLogs: true });
       const payload = await autoDmPayload();
       broadcast("autodm", payload);
       log("info", "Cleared Auto-DM activity log");
+      return sendJson(res, 200, payload);
+    }
+
+    if (route === "POST /api/autodm/history/clear") {
+      const catalog = await publishedReelsCatalog().catch(() => []);
+      clearAutoDmHistory(
+        OUT_ROOT,
+        catalog.map((r) => r.mediaId),
+      );
+      await clearCloudAutoDmHistory();
+      await syncAutoDmToCloud({ clearHistory: true, clearLogs: true });
+      const payload = await autoDmPayload();
+      broadcast("autodm", payload);
+      log("ok", "Cleared Auto-DM Reels page history locally & on 24/7 Cloudflare Worker");
+      return sendJson(res, 200, payload);
+    }
+
+    if (route === "POST /api/autodm/settings") {
+      const body = await readJson(req);
+      if (body.defaultLink !== undefined) {
+        try {
+          setAutoDmDefaultLink(OUT_ROOT, typeof body.defaultLink === "string" ? body.defaultLink : null);
+        } catch (err) {
+          return sendJson(res, 400, { error: (err as Error).message });
+        }
+      }
+      if (body.unarchiveAll === true) {
+        unarchiveAutoDmMedia(OUT_ROOT);
+      } else if (typeof body.unarchiveMediaId === "string" && body.unarchiveMediaId.trim()) {
+        unarchiveAutoDmMedia(OUT_ROOT, body.unarchiveMediaId.trim());
+      }
+      await syncAutoDmToCloud();
+      const payload = await autoDmPayload();
+      broadcast("autodm", payload);
       return sendJson(res, 200, payload);
     }
 
@@ -3683,6 +3821,9 @@ const server = http.createServer(async (req, res) => {
         dryRun: body.dryRun === true,
         onlyMediaId: typeof body.mediaId === "string" && body.mediaId.trim() ? body.mediaId.trim() : undefined,
       });
+      if (!report.dryRun && (report.sent > 0 || report.failed > 0)) {
+        void syncAutoDmToCloud();
+      }
       const payload = await autoDmPayload();
       broadcast("autodm", payload);
       return sendJson(res, 200, { report, ...payload });

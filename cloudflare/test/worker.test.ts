@@ -424,4 +424,100 @@ describe("Cloudflare 24/7 Auto-DM Worker", () => {
     expect(dmsSent[1].text).toContain("https://www.amazon.in/dp/B0HMDCLDBB");
     expect(repliesSent.length).toBe(2);
   });
+
+  test("auto-enables Auto-DM & comment reply for every newly uploaded Reel without ASIN, handles already-replied race, and clears history", async () => {
+    const kv = new MemoryKv();
+    const env = makeEnv(kv);
+    const dmsSent: Array<{ commentId: string; text: string }> = [];
+    const repliesSent: string[] = [];
+    const nowIso = new Date().toISOString();
+    let simulateRace = false;
+
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      if (url.includes("me/accounts")) {
+        return new Response(
+          JSON.stringify({ data: [{ id: "pg_1", access_token: "PAGE_TOK", instagram_business_account: { id: "17841422567308341" } }] }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/17841422567308341/media")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "reel_generic_new",
+                media_product_type: "REELS",
+                media_type: "VIDEO",
+                permalink: "https://www.instagram.com/reel/generic/",
+                caption: "New product drop! Comment below for info",
+                comments: {
+                  data: [
+                    { id: "cm_gen_1", text: "Price please", username: "curious", timestamp: nowIso },
+                    { id: "cm_race_1", text: "Details", username: "racer", timestamp: nowIso },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/pg_1/messages")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}"));
+        if (simulateRace && parsed.recipient.comment_id === "cm_race_1") {
+          return new Response(
+            JSON.stringify({ error: { code: -1, error_subcode: 2534023, message: "(#-1) The comment you are trying to reply to, already has a reply." } }),
+            { status: 400 },
+          );
+        }
+        dmsSent.push({ commentId: parsed.recipient.comment_id, text: parsed.message.text });
+        return new Response(JSON.stringify({ recipient_id: "r1", message_id: `m_${dmsSent.length}` }), { status: 200 });
+      }
+      if (url.includes("/replies")) {
+        repliesSent.push(url);
+        return new Response(JSON.stringify({ id: `cr_${repliesSent.length}` }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+
+    simulateRace = true;
+    const cronCtx = makeCtx() as ExecutionContext & { flush: () => Promise<void> };
+    await worker.scheduled({} as ScheduledController, env, cronCtx);
+    await cronCtx.flush();
+
+    expect(dmsSent.length).toBe(1);
+    expect(dmsSent[0].commentId).toBe("cm_gen_1");
+    expect(dmsSent[0].text).toContain("thanks for commenting");
+    expect(repliesSent.length).toBe(1);
+
+    const stateAfter = await (await worker.fetch(
+      new Request("https://example.workers.dev/api/state", { headers: { authorization: "Bearer admin_secret_123" } }),
+      env,
+      makeCtx(),
+    )).json() as { state: any; logs: any[] };
+    expect(stateAfter.state.rules.reel_generic_new?.enabled).toBe(true);
+    expect(stateAfter.state.rules.reel_generic_new?.lastError).toBe(null);
+    expect(stateAfter.logs.length).toBe(1);
+    expect(stateAfter.logs[0].ok).toBe(true);
+    expect(await kv.get("replied:cm_race_1")).not.toBeNull();
+
+    const clearRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/history/clear", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123" },
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(clearRes.status).toBe(200);
+    const cleared = await (await worker.fetch(
+      new Request("https://example.workers.dev/api/state", { headers: { authorization: "Bearer admin_secret_123" } }),
+      env,
+      makeCtx(),
+    )).json() as { state: any; logs: any[] };
+    expect(cleared.logs).toEqual([]);
+    expect(cleared.state.rules.reel_generic_new.sentCount).toBe(0);
+    expect(cleared.state.rules.reel_generic_new.enabled).toBe(true);
+  });
 });

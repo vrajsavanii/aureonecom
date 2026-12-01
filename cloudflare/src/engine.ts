@@ -97,11 +97,24 @@ const DEFAULT_VARIATIONS = [
   "Hi {name}, thanks for commenting! Grab yours directly here: {link}\n\nRegards,\n@{brand}",
   "Hey {name}! Here's your direct product link: {link}\n\nBest regards,\n@{brand}",
 ];
+const DEFAULT_NO_LINK_VARIATIONS = [
+  "Hi {name}, thanks for commenting! Reply here anytime and we'll help you with the product details.\n\nRegards,\n@{brand}",
+  "Hey {name}! Thanks for watching our Reel — let us know if you'd like the product details right here.\n\nBest regards,\n@{brand}",
+];
 const DEFAULT_COMMENT_REPLIES = [
   "Hi {name}, check your DM — just sent the link!",
   "Sent to your DMs, {name}! Check Message Requests if you don't see it.",
   "Link dropped in your DM, {name}! Please check your inbox.",
 ];
+const DEFAULT_NO_LINK_COMMENT_REPLIES = [
+  "Hi {name}, check your DM — just messaged you!",
+  "Sent you a DM, {name}! Check Message Requests if you don't see it.",
+  "Dropped you a message in DM, {name}! Please check your inbox.",
+];
+
+function isAlreadyRepliedError(msg: string): boolean {
+  return /already has a reply|already been replied|2534023/i.test(msg);
+}
 
 export function displayNameForComment(comment: { name?: string | null; username?: string | null }): string {
   const fullName = (comment.name ?? "").replace(/\s+/g, " ").trim();
@@ -285,20 +298,15 @@ function findMatchingAsinHint(caption: string, hints: AsinHint[]): AsinHint | nu
   return best.hint;
 }
 
-/** Auto-provisions an enabled ASIN-linked rule for any newly discovered Reel that is not yet configured. */
+/** Auto-provisions an enabled Auto-DM & comment-reply rule for any newly discovered Reel. */
 export function ensureRuleForDiscoveredReel(
   state: WorkerAutoDmState,
   media: Pick<PublishedMediaItem, "mediaId" | "permalink" | "caption" | "mediaProductType" | "mediaType">,
 ): { rule: ReelAutoDmRule | null; created: boolean } {
-  const existing = state.rules[media.mediaId];
-  if (existing) return { rule: existing, created: false };
-  if (state.deletedRuleIds.includes(media.mediaId)) return { rule: null, created: false };
-
-  const isReel =
-    media.mediaProductType === "REELS" ||
-    (!media.mediaProductType && media.mediaType === "VIDEO");
+  const isReel = media.mediaProductType === "REELS" || media.mediaType === "VIDEO";
   if (!isReel) return { rule: null, created: false };
 
+  const existing = state.rules[media.mediaId];
   const captionAsin = extractAsinFromText(media.caption || "");
   const matchedHint = captionAsin
     ? state.asinHints.find((h) => h.asin.toUpperCase() === captionAsin) ?? {
@@ -310,9 +318,24 @@ export function ensureRuleForDiscoveredReel(
 
   const asin = matchedHint?.asin ?? null;
   const link = matchedHint?.link || state.defaultLink || "";
-  if (!link) return { rule: null, created: false };
 
-  const variations = [...DEFAULT_VARIATIONS];
+  if (existing) {
+    // Upgrade earlier auto-discovered linkless rule if caption/hints/defaultLink now resolve a link.
+    if (existing.autoDiscovered && !existing.link && !existing.asin && link) {
+      existing.asin = asin;
+      existing.link = link;
+      existing.variations = [...DEFAULT_VARIATIONS];
+      existing.message = existing.variations[0];
+      existing.commentReplies = [...DEFAULT_COMMENT_REPLIES];
+      existing.updatedAt = new Date().toISOString();
+      return { rule: existing, created: true };
+    }
+    return { rule: existing, created: false };
+  }
+  if (state.deletedRuleIds.includes(media.mediaId)) return { rule: null, created: false };
+
+  const variations = link ? [...DEFAULT_VARIATIONS] : [...DEFAULT_NO_LINK_VARIATIONS];
+  const commentReplies = link ? [...DEFAULT_COMMENT_REPLIES] : [...DEFAULT_NO_LINK_COMMENT_REPLIES];
   const createdRule: ReelAutoDmRule = {
     mediaId: media.mediaId,
     permalink: media.permalink ?? null,
@@ -321,7 +344,7 @@ export function ensureRuleForDiscoveredReel(
     message: variations[0],
     variations,
     commentReplyEnabled: true,
-    commentReplies: [...DEFAULT_COMMENT_REPLIES],
+    commentReplies,
     keywords: [],
     enabled: true,
     autoDiscovered: true,
@@ -459,6 +482,13 @@ async function processSingleComment(params: {
     return { matched: true, sent: true, commentReplied: didCommentReply, failed: false, stateDirty: true, entry };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (isAlreadyRepliedError(msg)) {
+      await kv.put(`${REPLIED_PREFIX}${comment.id}`, nowIso, { expirationTtl: EIGHT_DAYS_SEC });
+      recordRecentId(state, comment.id);
+      const cleared = Boolean(rule.lastError && isAlreadyRepliedError(rule.lastError));
+      if (cleared) rule.lastError = null;
+      return { matched: false, sent: false, commentReplied: false, failed: false, stateDirty: true, entry: null };
+    }
     const prevErr = rule.lastError;
     entry.ok = false;
     entry.error = msg;
@@ -720,6 +750,23 @@ export async function handleWebhookComment(params: {
   return out.entry;
 }
 
+export async function clearWorkerHistory(
+  kv: KVNamespace,
+  defaults: { brand: string; igUserId: string },
+): Promise<WorkerAutoDmState> {
+  const state = await loadWorkerState(kv, defaults);
+  for (const rule of Object.values(state.rules)) {
+    rule.sentCount = 0;
+    rule.lastSentAt = null;
+    rule.lastError = null;
+  }
+  state.deletedRuleIds = [];
+  state.lastPollAt = null;
+  state.lastError = null;
+  await Promise.all([kv.put(LOGS_KEY, "[]"), kv.put(STATE_KEY, JSON.stringify(state))]);
+  return state;
+}
+
 export async function syncStateFromLocal(
   kv: KVNamespace,
   defaults: { brand: string; igUserId: string },
@@ -730,6 +777,8 @@ export async function syncStateFromLocal(
     amazonDomain?: string;
     defaultLink?: string | null;
     deletedRuleIds?: string[];
+    clearLogs?: boolean;
+    clearHistory?: boolean;
     asinHints?: AsinHint[];
     rules?: Record<string, Partial<ReelAutoDmRule>>;
     repliedCommentIds?: Record<string, string>;
@@ -737,10 +786,12 @@ export async function syncStateFromLocal(
 ): Promise<{ syncedRules: number; seededRepliedIds: number; state: WorkerAutoDmState }> {
   const current = await loadWorkerState(kv, defaults);
   const amazonHost = normalizeAmazonHost(payload.amazonDomain || current.amazonDomain || "www.amazon.in");
-  const deletedSet = new Set<string>([
-    ...current.deletedRuleIds,
-    ...(Array.isArray(payload.deletedRuleIds) ? payload.deletedRuleIds.map((id) => String(id).trim()).filter(Boolean) : []),
-  ]);
+  const deletedSet = payload.clearHistory
+    ? new Set<string>()
+    : new Set<string>([
+        ...current.deletedRuleIds,
+        ...(Array.isArray(payload.deletedRuleIds) ? payload.deletedRuleIds.map((id) => String(id).trim()).filter(Boolean) : []),
+      ]);
 
   const nextRules: Record<string, ReelAutoDmRule> = {};
   const incomingRules = payload.rules ?? {};
@@ -773,10 +824,14 @@ export async function syncStateFromLocal(
       enabled: incoming.enabled !== undefined ? Boolean(incoming.enabled) : prev?.enabled ?? true,
       autoDiscovered: incoming.autoDiscovered ?? false,
       updatedAt: incoming.updatedAt || new Date().toISOString(),
-      sentCount: Math.max(prev?.sentCount ?? 0, Number(incoming.sentCount ?? 0) || 0),
-      lastSentAt: prev?.lastSentAt && (!incoming.lastSentAt || prev.lastSentAt > incoming.lastSentAt)
-        ? prev.lastSentAt
-        : incoming.lastSentAt ?? prev?.lastSentAt ?? null,
+      sentCount: payload.clearHistory
+        ? 0
+        : Math.max(prev?.sentCount ?? 0, Number(incoming.sentCount ?? 0) || 0),
+      lastSentAt: payload.clearHistory
+        ? null
+        : prev?.lastSentAt && (!incoming.lastSentAt || prev.lastSentAt > incoming.lastSentAt)
+          ? prev.lastSentAt
+          : incoming.lastSentAt ?? prev?.lastSentAt ?? null,
       lastError: null,
     };
   }
@@ -784,7 +839,9 @@ export async function syncStateFromLocal(
   // Keep Worker auto-discovered rules that local Content Studio hasn't synced yet (unless deleted).
   for (const [mediaId, prev] of Object.entries(current.rules)) {
     if (!nextRules[mediaId] && prev.autoDiscovered && !deletedSet.has(mediaId)) {
-      nextRules[mediaId] = prev;
+      nextRules[mediaId] = payload.clearHistory
+        ? { ...prev, sentCount: 0, lastSentAt: null, lastError: null }
+        : prev;
     }
   }
 
@@ -799,9 +856,27 @@ export async function syncStateFromLocal(
     }
   }
 
-  const nextHints = Array.isArray(payload.asinHints)
+  const incomingHints = Array.isArray(payload.asinHints)
     ? payload.asinHints.filter((h): h is AsinHint => Boolean(h && h.asin && h.link && Array.isArray(h.tokens)))
-    : current.asinHints;
+    : [];
+  const mergedHintMap = new Map<string, AsinHint>();
+  for (const h of current.asinHints) mergedHintMap.set(h.asin.toUpperCase(), h);
+  for (const h of incomingHints) {
+    const key = h.asin.toUpperCase();
+    const prev = mergedHintMap.get(key);
+    mergedHintMap.set(
+      key,
+      prev
+        ? {
+            asin: key,
+            link: h.link || prev.link,
+            title: h.title || prev.title,
+            tokens: [...new Set([...prev.tokens, ...h.tokens])].slice(0, 24),
+          }
+        : { ...h, asin: key },
+    );
+  }
+  const nextHints = [...mergedHintMap.values()];
 
   const merged: WorkerAutoDmState = {
     pollingEnabled: payload.pollingEnabled !== undefined ? Boolean(payload.pollingEnabled) : current.pollingEnabled,
@@ -815,10 +890,14 @@ export async function syncStateFromLocal(
     deletedRuleIds: [...deletedSet].slice(-300),
     asinHints: nextHints,
     recentRepliedIds: current.recentRepliedIds,
-    lastPollAt: current.lastPollAt,
+    lastPollAt: payload.clearLogs || payload.clearHistory ? null : current.lastPollAt,
     lastError: null,
   };
 
-  await kv.put(STATE_KEY, JSON.stringify(merged));
+  const writes: Promise<unknown>[] = [kv.put(STATE_KEY, JSON.stringify(merged))];
+  if (payload.clearLogs || payload.clearHistory) {
+    writes.push(kv.put(LOGS_KEY, "[]"));
+  }
+  await Promise.all(writes);
   return { syncedRules: Object.keys(nextRules).length, seededRepliedIds, state: merged };
 }
