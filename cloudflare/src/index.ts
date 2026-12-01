@@ -441,6 +441,117 @@ export default {
           return Response.json({ report });
         }
 
+        // Mobile APK <-> PC server discovery & fallback Cloudflare command bridge
+        if (request.method === "POST" && url.pathname === "/api/mobile/endpoint") {
+          const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+          const prev = (await env.AUTODM_KV.get<Record<string, unknown>>("mobile:endpoint", "json").catch(() => null)) ?? {};
+          const next = {
+            ...prev,
+            tunnelUrl: typeof body.tunnelUrl === "string" || body.tunnelUrl === null ? body.tunnelUrl : prev.tunnelUrl ?? null,
+            lanUrl: typeof body.lanUrl === "string" || body.lanUrl === null ? body.lanUrl : prev.lanUrl ?? null,
+            lanUrls: Array.isArray(body.lanUrls) ? body.lanUrls : prev.lanUrls ?? [],
+            localPort: typeof body.localPort === "number" ? body.localPort : prev.localPort ?? 4173,
+            pcOnline: body.pcOnline !== false,
+            igUsername: typeof body.igUsername === "string" || body.igUsername === null ? body.igUsername : prev.igUsername ?? null,
+            poolAvailable: typeof body.poolAvailable === "number" ? body.poolAvailable : prev.poolAvailable ?? 0,
+            poolTotal: typeof body.poolTotal === "number" ? body.poolTotal : prev.poolTotal ?? 0,
+            activeJobs: typeof body.activeJobs === "number" ? body.activeJobs : prev.activeJobs ?? 0,
+            snapshot: body.snapshot !== undefined ? body.snapshot : prev.snapshot ?? null,
+            updatedAt: new Date().toISOString(),
+          };
+          await env.AUTODM_KV.put("mobile:endpoint", JSON.stringify(next));
+          return Response.json({ ok: true, endpoint: next });
+        }
+
+        if (request.method === "GET" && url.pathname === "/api/mobile/status") {
+          const poller = getPollerStub(env);
+          const [rawEndpoint, state, logs, pollerInfo] = await Promise.all([
+            env.AUTODM_KV.get<Record<string, any>>("mobile:endpoint", "json").catch(() => null),
+            loadWorkerState(env.AUTODM_KV, { brand, igUserId }),
+            loadWorkerLogs(env.AUTODM_KV),
+            poller ? poller.fetch("https://poller/status").then((r) => r.json()).catch(() => null) : Promise.resolve(null),
+          ]);
+          const updatedMs = rawEndpoint?.updatedAt ? Date.parse(String(rawEndpoint.updatedAt)) : 0;
+          const stale = !updatedMs || Date.now() - updatedMs > 180_000;
+          const endpoint = rawEndpoint ? { ...rawEndpoint, pcOnline: Boolean(rawEndpoint.pcOnline && !stale) } : { pcOnline: false };
+          return Response.json({
+            endpoint,
+            health: {
+              ok: true,
+              pollingEnabled: state.pollingEnabled,
+              activeRules: Object.values(state.rules).filter((r) => r.enabled).length,
+              totalRules: Object.keys(state.rules).length,
+              asinHints: state.asinHints.length,
+              defaultLink: state.defaultLink,
+              lastPollAt: state.lastPollAt,
+              lastError: state.lastError,
+              fastPoller: pollerInfo,
+            },
+            logs: logs.slice(-20),
+          });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/bridge/request") {
+          const body = (await request.json().catch(() => ({}))) as { action?: string; payload?: Record<string, unknown> };
+          const action = String(body.action ?? "").trim();
+          if (!action) return Response.json({ error: "Missing bridge action" }, { status: 400 });
+          const id = `job_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 6)}`;
+          const job = {
+            id,
+            action,
+            payload: body.payload ?? {},
+            status: "pending",
+            createdAt: new Date().toISOString(),
+          };
+          const pending = (await env.AUTODM_KV.get<any[]>("mobile:bridge:pending", "json").catch(() => null)) ?? [];
+          pending.push(job);
+          await Promise.all([
+            env.AUTODM_KV.put("mobile:bridge:pending", JSON.stringify(pending.slice(-20))),
+            env.AUTODM_KV.put(`mobile:bridge:res:${id}`, JSON.stringify(job), { expirationTtl: 900 }),
+          ]);
+          return Response.json({ ok: true, job });
+        }
+
+        if (request.method === "GET" && url.pathname === "/api/bridge/next") {
+          const pending = await env.AUTODM_KV.get<any[]>("mobile:bridge:pending", "json").catch(() => null);
+          if (!Array.isArray(pending) || pending.length === 0) {
+            return Response.json({ job: null });
+          }
+          const [job, ...rest] = pending;
+          await env.AUTODM_KV.put("mobile:bridge:pending", JSON.stringify(rest));
+          return Response.json({ job });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/bridge/complete") {
+          const body = (await request.json().catch(() => ({}))) as {
+            id?: string;
+            action?: string;
+            ok?: boolean;
+            result?: unknown;
+            error?: string;
+          };
+          const id = String(body.id ?? "").trim();
+          if (!id) return Response.json({ error: "Missing bridge job id" }, { status: 400 });
+          const done = {
+            id,
+            action: body.action ?? "",
+            status: body.ok === false ? "error" : "done",
+            result: body.result ?? null,
+            error: body.error ?? null,
+            finishedAt: new Date().toISOString(),
+          };
+          await env.AUTODM_KV.put(`mobile:bridge:res:${id}`, JSON.stringify(done), { expirationTtl: 900 });
+          return Response.json({ ok: true, job: done });
+        }
+
+        if (request.method === "GET" && url.pathname === "/api/bridge/job") {
+          const id = (url.searchParams.get("id") ?? "").trim();
+          if (!id) return Response.json({ error: "Missing job id" }, { status: 400 });
+          const job = await env.AUTODM_KV.get(`mobile:bridge:res:${id}`, "json").catch(() => null);
+          if (!job) return Response.json({ error: "Job not found or expired" }, { status: 404 });
+          return Response.json({ job });
+        }
+
         return Response.json({ error: "Not found" }, { status: 404 });
       }
 

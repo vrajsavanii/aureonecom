@@ -627,4 +627,82 @@ describe("Cloudflare 24/7 Auto-DM Worker", () => {
     expect(st.armed).toBe(true);
     expect(st.intervalMs).toBe(3_000);
   });
+
+  test("registers PC mobile endpoints and routes mobile bridge commands via KV", async () => {
+    const kv = new MemoryKv();
+    const env = makeEnv(kv);
+
+    const epRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/mobile/endpoint", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({
+          tunnelUrl: "https://demo-pc.trycloudflare.com",
+          lanUrl: "http://192.168.1.14:4173",
+          pcOnline: true,
+          poolAvailable: 5,
+          poolTotal: 15,
+        }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(epRes.status).toBe(200);
+
+    const statusJson = (await (
+      await worker.fetch(
+        new Request("https://example.workers.dev/api/mobile/status", { headers: { authorization: "Bearer admin_secret_123" } }),
+        env,
+        makeCtx(),
+      )
+    ).json()) as { endpoint: any; health: any };
+    expect(statusJson.endpoint.pcOnline).toBe(true);
+    expect(statusJson.endpoint.tunnelUrl).toBe("https://demo-pc.trycloudflare.com");
+    expect(statusJson.endpoint.lanUrl).toBe("http://192.168.1.14:4173");
+
+    const reqRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/bridge/request", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ action: "generate", payload: { asins: ["B0HS9XKTQT"] } }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(reqRes.status).toBe(200);
+    const reqJson = (await reqRes.json()) as { job: { id: string } };
+    expect(reqJson.job.id).toMatch(/^job_/);
+
+    const nextJson = (await (
+      await worker.fetch(
+        new Request("https://example.workers.dev/api/bridge/next", { headers: { authorization: "Bearer admin_secret_123" } }),
+        env,
+        makeCtx(),
+      )
+    ).json()) as { job: { id: string; action: string } };
+    expect(nextJson.job.id).toBe(reqJson.job.id);
+    expect(nextJson.job.action).toBe("generate");
+
+    await worker.fetch(
+      new Request("https://example.workers.dev/api/bridge/complete", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ id: reqJson.job.id, action: "generate", ok: true, result: { queued: 1 } }),
+      }),
+      env,
+      makeCtx(),
+    );
+
+    const jobJson = (await (
+      await worker.fetch(
+        new Request(`https://example.workers.dev/api/bridge/job?id=${reqJson.job.id}`, {
+          headers: { authorization: "Bearer admin_secret_123" },
+        }),
+        env,
+        makeCtx(),
+      )
+    ).json()) as { job: { status: string; result: { queued: number } } };
+    expect(jobJson.job.status).toBe("done");
+    expect(jobJson.job.result.queued).toBe(1);
+  });
 });

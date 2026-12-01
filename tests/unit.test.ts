@@ -1755,6 +1755,11 @@ describe("src/audio.ts + parallel Instagram publish + agent batch publish", () =
       const rem = accMod.removeUsedAccounts(true);
       expect(rem.removedIds).toEqual([a1.id]);
       expect(accMod.loadPool().accounts.map((a) => a.email)).toEqual(["fresh@example.com"]);
+
+      const tunnelMod = await import(`../src/tunnel.ts?t=${Date.now()}`);
+      expect(Array.isArray(tunnelMod.getLanUrls(4173))).toBe(true);
+      const bin = tunnelMod.findCloudflaredBinary();
+      expect(bin === null || typeof bin === "string").toBe(true);
     } finally {
       await rm(box, { recursive: true, force: true });
     }

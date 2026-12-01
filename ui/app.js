@@ -1245,7 +1245,45 @@ function openDrawer() {
   $("fVideoFormats").value = (state?.videoFormats ?? []).join(", ");
   if ($("fVideoPrompt")) $("fVideoPrompt").value = state?.videoPrompt ?? DEFAULT_VIDEO_PROMPT;
   fillFields();
+  void refreshMobileRemoteStatus();
 }
+
+async function refreshMobileRemoteStatus() {
+  const stEl = $("mobileRemoteStatus");
+  const dlEl = $("downloadApkLink");
+  if (!stEl) return;
+  try {
+    const info = await api("/api/mobile/info");
+    const parts = [];
+    if (info.lanUrl) parts.push(`Wi-Fi: ${info.lanUrl}`);
+    if (info.tunnelUrl) parts.push(`Remote: ${info.tunnelUrl}`);
+    if (info.cloudUrl) parts.push(`24/7 Cloud: ${info.cloudUrl}`);
+    stEl.textContent = parts.join(" · ") || "Ready";
+    if (dlEl) dlEl.hidden = !info.apkAvailable;
+  } catch {
+    stEl.textContent = "Could not load remote endpoints.";
+  }
+}
+
+$("copyMobilePairBtn")?.addEventListener("click", async () => {
+  const btn = $("copyMobilePairBtn");
+  try {
+    const info = await api("/api/mobile/info");
+    const pairing = JSON.stringify({
+      cloudUrl: info.cloudUrl || "",
+      tunnelUrl: info.tunnelUrl || "",
+      lanUrl: info.lanUrl || "",
+      token: info.accessToken || "",
+    });
+    await navigator.clipboard.writeText(pairing);
+    if (btn) {
+      btn.textContent = "Copied pairing JSON!";
+      setTimeout(() => { btn.textContent = "Copy pairing config"; }, 1800);
+    }
+  } catch (err) {
+    alert(err.message);
+  }
+});
 
 function closeDrawer() {
   $("drawer").hidden = true;

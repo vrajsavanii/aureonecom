@@ -1736,6 +1736,16 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
       await page.waitForSelector("#dmClearLogsBtn");
       await page.click("#dmClearLogsBtn");
       await page.waitForFunction(() => document.getElementById("dmLogCount")?.textContent === "0");
+
+      // 5. Mobile APK discovery & remote proxy security check
+      const mobInfoRes = await fetch(`${base}/api/mobile/info`);
+      expect(mobInfoRes.status).toBe(200);
+      const mobInfo = await mobInfoRes.json();
+      expect(mobInfo.pcOnline).toBe(true);
+      const mobOverRes = await fetch(`${base}/api/mobile/overview`);
+      expect(mobOverRes.status).toBe(200);
+      const proxiedDenied = await fetch(`${base}/api/mobile/overview`, { headers: { "cf-connecting-ip": "8.8.8.8" } });
+      expect(proxiedDenied.status).toBe(401);
     } finally {
       await browser.close();
       proc.kill();

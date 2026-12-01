@@ -6,6 +6,7 @@
  *
  * Node's http server on purpose, so it needs no extra dependencies.
  */
+import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import path from "node:path";
 import { mkdir, readFile, readdir, rm, stat, unlink, writeFile } from "node:fs/promises";
@@ -88,9 +89,11 @@ import {
   unarchiveAutoDmMedia,
   upsertAutoDmRule,
 } from "./autodm";
+import { getLanUrls, startCloudflareTunnel, type TunnelHandle } from "./tunnel";
 
 const PORT = Number(process.env.PORT) > 0 ? Number(process.env.PORT) : 4173;
 const HOST = "127.0.0.1";
+const LISTEN_HOST = (process.env.HOST ?? "0.0.0.0").trim() || "0.0.0.0";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const OUT_ROOT = path.join(ROOT, "out");
 const UI_ROOT = path.join(ROOT, "ui");
@@ -1655,6 +1658,10 @@ async function serveFile(req: http.IncomingMessage, res: http.ServerResponse, fi
             "accept-ranges": "bytes",
             "cache-control": "no-store",
           });
+          if (req.method === "HEAD") {
+            res.end();
+            return;
+          }
           createReadStream(file, { start, end }).pipe(res);
           return;
         }
@@ -1670,6 +1677,10 @@ async function serveFile(req: http.IncomingMessage, res: http.ServerResponse, fi
       "accept-ranges": "bytes",
       "cache-control": "no-store",
     });
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
     createReadStream(file).pipe(res);
   } catch {
     sendJson(res, 404, { error: "Not found" });
@@ -3189,6 +3200,275 @@ setInterval(() => {
     .catch(() => {});
 }, 15_000).unref();
 
+// ---------------------------------------------------------------- mobile remote access + bridge
+
+let currentPort = PORT;
+let currentTunnelUrl: string | null = null;
+let tunnelHandle: TunnelHandle | null = null;
+let bridgeBusy = false;
+
+function remoteAccessSecret(): string {
+  return (
+    process.env.MOBILE_ACCESS_TOKEN ||
+    process.env.CLOUDFLARE_WORKER_ADMIN_KEY ||
+    process.env.ADMIN_API_KEY ||
+    ""
+  ).trim();
+}
+
+function safeTokenEqual(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = createHash("sha256").update(provided).digest();
+  const b = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(a, b);
+}
+
+function cookieDigestForSecret(secret: string): string {
+  return createHash("sha256").update(`aureon_mobile_cookie:${secret}`).digest("hex");
+}
+
+function parseCookieHeader(raw: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of (raw ?? "").split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return out;
+}
+
+function isDirectLoopback(req: http.IncomingMessage): boolean {
+  if (req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"] || req.headers["cf-ray"]) {
+    return false;
+  }
+  const addr = (req.socket?.remoteAddress ?? "").replace(/^::ffff:/, "");
+  return addr === "127.0.0.1" || addr === "::1";
+}
+
+function isPrivateLanAddress(addrRaw: string): boolean {
+  const addr = addrRaw.replace(/^::ffff:/, "");
+  return (
+    addr === "127.0.0.1" ||
+    addr === "::1" ||
+    addr.startsWith("192.168.") ||
+    addr.startsWith("10.") ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(addr)
+  );
+}
+
+function authorizeRequest(req: http.IncomingMessage, url: URL): { ok: boolean; setCookie?: string } {
+  if (isDirectLoopback(req)) return { ok: true };
+  const secret = remoteAccessSecret();
+  if (!secret) {
+    const hasProxy = Boolean(req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"] || req.headers["cf-ray"]);
+    return { ok: !hasProxy && isPrivateLanAddress(req.socket?.remoteAddress ?? "") };
+  }
+
+  const authHeader = req.headers.authorization ?? "";
+  const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+  const headerToken = typeof req.headers["x-aureon-token"] === "string" ? req.headers["x-aureon-token"].trim() : "";
+  const queryToken = (url.searchParams.get("token") ?? "").trim();
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const cookieDigest = (cookies.aureon_token ?? "").trim();
+  const expectedDigest = cookieDigestForSecret(secret);
+
+  if (safeTokenEqual(bearer, secret) || safeTokenEqual(headerToken, secret)) {
+    return { ok: true };
+  }
+  if (queryToken && safeTokenEqual(queryToken, secret)) {
+    return {
+      ok: true,
+      setCookie: `aureon_token=${encodeURIComponent(expectedDigest)}; Path=/; HttpOnly; SameSite=Lax`,
+    };
+  }
+  if (cookieDigest && safeTokenEqual(cookieDigest, expectedDigest)) {
+    return { ok: true };
+  }
+  return { ok: false };
+}
+
+function findBuiltApkPath(): string | null {
+  const candidates = [
+    path.join(ROOT, "Aureon-Studio.apk"),
+    path.join(ROOT, "android", "app", "build", "outputs", "apk", "debug", "app-debug.apk"),
+    path.join(ROOT, "android", "app", "build", "outputs", "apk", "release", "app-release.apk"),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+
+async function mobileOverviewPayload(includeToken = false) {
+  const [runs, scrapes, ig] = await Promise.all([
+    listRuns().catch(() => []),
+    listScrapes().catch(() => []),
+    igStatus().catch(() => ({ connected: false, username: null, igUserId: null, error: null })),
+  ]);
+  const snap = snapshotState();
+  const pool = poolSnapshot();
+  const lanUrls = getLanUrls(currentPort);
+  const cloudUrl = (process.env.CLOUDFLARE_WORKER_URL ?? "").trim().replace(/\/+$/, "") || null;
+  const secret = remoteAccessSecret();
+  return {
+    pcOnline: true,
+    cloudUrl,
+    tunnelUrl: currentTunnelUrl,
+    lanUrl: lanUrls[0] ?? null,
+    lanUrls,
+    apkAvailable: Boolean(findBuiltApkPath()),
+    ...(includeToken && secret ? { accessToken: secret } : {}),
+    snapshot: snap,
+    pool,
+    ig,
+    runs: runs.slice(0, 15),
+    scrapes: scrapes.slice(0, 20),
+    chat: { messages: loadChat().slice(-20), busy: chatBusy, pipeline: activePipeline },
+    logs: logBuffer.slice(-30),
+  };
+}
+
+async function executeChatTurnText(text: string) {
+  if (chatBusy) throw new HttpError(409, "Assistant is still finishing the previous message");
+  chatBusy = true;
+  appendChatMessage("user", text);
+  try {
+    const result = await runChatTurn(loadChat(), buildAgentDeps());
+    chatBusy = false;
+    const reply = appendChatMessage("assistant", result.text, result.actions);
+    return { messages: loadChat(), reply, provider: result.provider, pipeline: activePipeline };
+  } finally {
+    if (chatBusy) {
+      chatBusy = false;
+      broadcast("chat", { messages: loadChat(), busy: false, pipeline: activePipeline });
+    }
+  }
+}
+
+async function syncMobileEndpointToCloud(pcOnline = true): Promise<void> {
+  const workerUrl = (process.env.CLOUDFLARE_WORKER_URL ?? "").trim().replace(/\/+$/, "");
+  const adminKey = (process.env.CLOUDFLARE_WORKER_ADMIN_KEY || process.env.ADMIN_API_KEY || "").trim();
+  if (!workerUrl || !adminKey) return;
+
+  try {
+    const lanUrls = getLanUrls(currentPort);
+    const pool = poolSnapshot();
+    const ig = await igStatus().catch(() => ({ connected: false, username: null }));
+    const activeJobs = jobs.filter((j) => j.phase === "queued" || j.phase === "running").length;
+    const runs = await listRuns().catch(() => []);
+    const res = await fetch(`${workerUrl}/api/mobile/endpoint`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${adminKey}`,
+      },
+      body: JSON.stringify({
+        tunnelUrl: pcOnline ? currentTunnelUrl : null,
+        lanUrl: pcOnline ? lanUrls[0] ?? null : null,
+        lanUrls: pcOnline ? lanUrls : [],
+        localPort: currentPort,
+        pcOnline,
+        igUsername: ig.username ?? null,
+        poolAvailable: pool.readyCount,
+        poolTotal: pool.total,
+        activeJobs,
+        snapshot: pcOnline
+          ? {
+              activeJobs,
+              jobs: jobs.slice(-6),
+              publishJobs: publishJobs.slice(-6).map(toPublicPublishJob),
+              recentRuns: runs.slice(0, 8),
+              logs: logBuffer.slice(-15),
+              chat: loadChat().slice(-10),
+            }
+          : null,
+      }),
+      signal: AbortSignal.timeout(6_000),
+    });
+    if (!res.ok) {
+      const msg = await res.text().catch(() => "");
+      log("warn", `Cloudflare mobile endpoint sync returned HTTP ${res.status}${msg ? `: ${msg.slice(0, 120)}` : ""}`);
+    }
+  } catch (err) {
+    log("warn", `Cloudflare mobile endpoint sync failed: ${(err as Error).message}`);
+  }
+}
+
+async function handleBridgeCommand(job: { id: string; action: string; payload?: Record<string, any> }): Promise<unknown> {
+  const p = job.payload ?? {};
+  switch (job.action) {
+    case "status":
+      return await mobileOverviewPayload(false);
+    case "chat": {
+      const text = typeof p.message === "string" ? p.message.trim() : "";
+      if (!text) throw new Error("Missing assistant message");
+      return await executeChatTurnText(text);
+    }
+    case "generate": {
+      const items = Array.isArray(p.asins)
+        ? p.asins.map((x) => String(x).trim()).filter(Boolean)
+        : typeof p.asin === "string"
+          ? parseBatchInputs(p.asin)
+          : [];
+      if (items.length === 0) throw new Error("Provide one or more ASINs");
+      const out = await startRun(
+        items,
+        typeof p.country === "string" && p.country.trim() ? p.country.trim() : loadConfig().country,
+        typeof p.prompt === "string" ? p.prompt : "",
+        p.concurrency,
+        { autoVerify: p.autoVerify !== false, forceFresh: p.forceFresh === true },
+      );
+      return { enqueued: out.enqueued.map((j) => ({ id: j.id, asin: j.asin, phase: j.phase })), skippedActive: out.skippedActive };
+    }
+    case "publish": {
+      const jobRes = enqueuePublishJob(p);
+      return { queued: true, job: toPublicPublishJob(jobRes) };
+    }
+    case "autodm_run":
+      return await runAutoDmCycle({ dryRun: p.dryRun === true });
+    default:
+      throw new Error(`Unsupported bridge action: ${job.action}`);
+  }
+}
+
+async function pollCloudBridgeOnce(): Promise<void> {
+  if (bridgeBusy) return;
+  const workerUrl = (process.env.CLOUDFLARE_WORKER_URL ?? "").trim().replace(/\/+$/, "");
+  const adminKey = (process.env.CLOUDFLARE_WORKER_ADMIN_KEY || process.env.ADMIN_API_KEY || "").trim();
+  if (!workerUrl || !adminKey) return;
+
+  bridgeBusy = true;
+  try {
+    const res = await fetch(`${workerUrl}/api/bridge/next`, {
+      headers: { authorization: `Bearer ${adminKey}` },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) return;
+    const json = (await res.json()) as { job?: { id: string; action: string; payload?: Record<string, any> } | null };
+    const job = json.job;
+    if (!job?.id) return;
+
+    log("info", `Mobile bridge command received: ${job.action} (${job.id})`);
+    try {
+      const result = await handleBridgeCommand(job);
+      await fetch(`${workerUrl}/api/bridge/complete`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${adminKey}` },
+        body: JSON.stringify({ id: job.id, action: job.action, ok: true, result }),
+      });
+    } catch (err) {
+      await fetch(`${workerUrl}/api/bridge/complete`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${adminKey}` },
+        body: JSON.stringify({ id: job.id, action: job.action, ok: false, error: (err as Error).message }),
+      });
+    }
+    void syncMobileEndpointToCloud(true);
+  } catch {} finally {
+    bridgeBusy = false;
+  }
+}
+
 // ---------------------------------------------------------------- server
 
 const server = http.createServer(async (req, res) => {
@@ -3196,6 +3476,42 @@ const server = http.createServer(async (req, res) => {
   const route = `${req.method} ${url.pathname}`;
 
   try {
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, { "cache-control": "no-store" });
+      res.end();
+      return;
+    }
+
+    const auth = authorizeRequest(req, url);
+    if (!auth.ok) {
+      return sendJson(res, 401, { error: "Unauthorized — connect from localhost or provide Bearer mobile access token" });
+    }
+    if (auth.setCookie) {
+      res.setHeader("set-cookie", auth.setCookie);
+    }
+
+    if (route === "GET /api/mobile/info") {
+      const info = await mobileOverviewPayload(isDirectLoopback(req));
+      return sendJson(res, 200, {
+        pcOnline: info.pcOnline,
+        cloudUrl: info.cloudUrl,
+        lanUrl: info.lanUrl,
+        lanUrls: info.lanUrls,
+        tunnelUrl: info.tunnelUrl,
+        apkAvailable: info.apkAvailable,
+        ...("accessToken" in info ? { accessToken: info.accessToken } : {}),
+      });
+    }
+    if (route === "GET /api/mobile/overview") {
+      return sendJson(res, 200, await mobileOverviewPayload(false));
+    }
+    if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/api/mobile/apk") {
+      const apkPath = findBuiltApkPath();
+      if (!apkPath) return sendJson(res, 404, { error: "APK has not been built yet" });
+      res.setHeader("content-disposition", 'attachment; filename="Aureon-Studio.apk"');
+      return await serveFile(req, res, apkPath, "application/vnd.android.package-archive");
+    }
+
     if (route === "GET /" || route === "GET /index.html") {
       return await serveFile(req, res, path.join(UI_ROOT, "index.html"), "text/html; charset=utf-8");
     }
@@ -3840,24 +4156,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (route === "POST /api/chat") {
-      if (chatBusy) return sendJson(res, 409, { error: "Assistant is still finishing the previous message" });
       const body = await readJson(req);
       const text = typeof body.message === "string" ? body.message.trim() : "";
       if (!text) return sendJson(res, 400, { error: "Type a message or paste an ASIN / account list" });
-
-      chatBusy = true;
-      appendChatMessage("user", text);
-      try {
-        const result = await runChatTurn(loadChat(), buildAgentDeps());
-        chatBusy = false;
-        const reply = appendChatMessage("assistant", result.text, result.actions);
-        return sendJson(res, 200, { messages: loadChat(), reply, provider: result.provider, pipeline: activePipeline });
-      } finally {
-        if (chatBusy) {
-          chatBusy = false;
-          broadcast("chat", { messages: loadChat(), busy: false, pipeline: activePipeline });
-        }
-      }
+      return sendJson(res, 200, await executeChatTurnText(text));
     }
 
     if (route === "GET /api/events") {
@@ -3901,18 +4203,45 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
+server.listen(PORT, LISTEN_HOST, () => {
   const address = server.address();
   const actualPort = typeof address === "object" && address ? address.port : PORT;
+  currentPort = actualPort;
+  const lanUrls = getLanUrls(actualPort);
   console.log(`\nContent Studio running at http://${HOST}:${actualPort}`);
+  if (lanUrls[0]) console.log(`Mobile LAN URL: ${lanUrls[0]}`);
   console.log(`Results folder: ${OUT_ROOT}`);
   console.log("Press Ctrl+C to stop.\n");
+
+  const hasCloudSync = Boolean((process.env.CLOUDFLARE_WORKER_URL ?? "").trim() && (process.env.CLOUDFLARE_WORKER_ADMIN_KEY || process.env.ADMIN_API_KEY || "").trim());
   if ((process.env.META_ACCESS_TOKEN ?? "").trim() && (process.env.CLOUDFLARE_WORKER_URL ?? "").trim()) {
     setTimeout(() => {
       void autoDmPayload(true).then(() => syncAutoDmToCloud()).catch(() => {});
     }, 2500).unref();
   }
+
+  if (hasCloudSync) {
+    if (process.env.DISABLE_TUNNEL !== "1") {
+      tunnelHandle = startCloudflareTunnel(actualPort, {
+        onUrl: (tunnelUrl) => {
+          currentTunnelUrl = tunnelUrl;
+          void syncMobileEndpointToCloud(true);
+        },
+        onLog: (level, text) => log(level, text),
+      });
+    }
+    void syncMobileEndpointToCloud(true);
+    setInterval(() => void syncMobileEndpointToCloud(true), 45_000).unref();
+    setInterval(() => void pollCloudBridgeOnce(), 3_500).unref();
+  }
 });
+
+const handleShutdown = () => {
+  tunnelHandle?.stop();
+  void syncMobileEndpointToCloud(false).finally(() => process.exit(0));
+};
+process.once("SIGINT", handleShutdown);
+process.once("SIGTERM", handleShutdown);
 
 server.on("error", (err: NodeJS.ErrnoException) => {
   if (err.code === "EADDRINUSE") {

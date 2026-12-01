@@ -18,3 +18,4 @@ cloudflare/.cloudflare/
 cloudflare/.wrangler/
 cloudflare/dist/
 cloudflare/node_modules/
+*.apk
