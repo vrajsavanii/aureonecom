@@ -1,10 +1,10 @@
 package com.example.aureonstudio.data
 
 enum class RouteMode(val label: String) {
-    DIRECT_LAN("PC Direct (Wi-Fi)"),
-    DIRECT_TUNNEL("PC Tunnel (Cloudflare)"),
+    DIRECT_LAN("Wi-Fi Direct"),
+    DIRECT_TUNNEL("Cloudflare Tunnel"),
     CLOUD_BRIDGE("Cloudflare Bridge"),
-    CLOUD_ONLY("PC Offline (24/7 Cloud)"),
+    CLOUD_ONLY("PC Offline · Cloud Only"),
     DISCONNECTED("Not Paired"),
 }
 
@@ -20,14 +20,46 @@ data class ConnConfig(
     }
 }
 
+data class JobStepItem(
+    val id: String,
+    val label: String,
+    val state: String, // "pending", "active", "done", "skipped"
+)
+
 data class JobItem(
     val id: String,
     val asin: String,
-    val phase: String,
+    val phase: String, // "queued", "running", "done", "error"
     val note: String,
     val fileCount: Int,
     val accountLabel: String?,
     val error: String?,
+    val steps: List<JobStepItem> = emptyList(),
+    val startedAt: String? = null,
+    val finishedAt: String? = null,
+    val runId: String? = null,
+    val verified: Boolean? = null,
+)
+
+data class PublishJobItem(
+    val id: String,
+    val runId: String,
+    val asin: String,
+    val mode: String,
+    val phase: String,
+    val stage: String,
+    val username: String?,
+    val igUserId: String?,
+    val permalink: String?,
+    val error: String?,
+)
+
+data class MediaFileItem(
+    val name: String,
+    val label: String,
+    val url: String,
+    val size: Long,
+    val kind: String,
 )
 
 data class RunItem(
@@ -37,13 +69,16 @@ data class RunItem(
     val createdAt: String,
     val imageCount: Int,
     val reelCount: Int,
-    val carouselFiles: List<String> = emptyList(),
-    val reelFiles: List<String> = emptyList(),
+    val carouselItems: List<MediaFileItem> = emptyList(),
+    val reelItems: List<MediaFileItem> = emptyList(),
     val caption: String?,
     val carouselPublished: Boolean,
     val reelPublished: Boolean,
     val permalink: String?,
-)
+) {
+    val carouselFiles: List<String> get() = carouselItems.map { it.name }
+    val reelFiles: List<String> get() = reelItems.map { it.name }
+}
 
 data class ChatActionItem(
     val tool: String,
@@ -57,6 +92,33 @@ data class ChatMsg(
     val text: String,
     val createdAt: String,
     val actions: List<ChatActionItem> = emptyList(),
+)
+
+data class LocalChatThread(
+    val id: String,
+    val title: String,
+    val updatedAt: Long,
+    val messages: List<ChatMsg>,
+)
+
+data class PixiiAccountItem(
+    val id: String,
+    val label: String,
+    val email: String,
+    val enabled: Boolean,
+    val status: String,
+    val generations: Int,
+    val lastUsedAt: String?,
+    val lastError: String?,
+    val sessionExists: Boolean,
+    val isNext: Boolean,
+)
+
+data class IgAccountItem(
+    val igUserId: String,
+    val username: String,
+    val loginType: String,
+    val active: Boolean,
 )
 
 data class AutoDmLogItem(
@@ -94,14 +156,18 @@ data class StudioOverview(
     val routeMode: RouteMode = RouteMode.DISCONNECTED,
     val activePcUrl: String? = null,
     val igUsername: String? = null,
+    val igUserId: String? = null,
     val igConnected: Boolean = false,
+    val igAccounts: List<IgAccountItem> = emptyList(),
     val poolAvailable: Int = 0,
     val poolTotal: Int = 0,
     val poolUsed: Int = 0,
+    val pixiiAccounts: List<PixiiAccountItem> = emptyList(),
     val maxConcurrency: Int = 5,
     val jobs: List<JobItem> = emptyList(),
+    val publishJobs: List<PublishJobItem> = emptyList(),
     val runs: List<RunItem> = emptyList(),
-    val chat: List<ChatMsg> = emptyList(),
+    val serverChat: List<ChatMsg> = emptyList(),
     val chatBusy: Boolean = false,
     val serverLogs: List<ServerLogItem> = emptyList(),
     val cloud: CloudHealthSummary = CloudHealthSummary(),

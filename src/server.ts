@@ -57,6 +57,7 @@ import {
   publishToInstagram,
   replyToComment,
   resolveAccount,
+  resolveAllAccounts,
   searchIgAudio,
   sendCommentPrivateReply,
   type DmCapabilities,
@@ -702,6 +703,9 @@ type PublishJob = {
   effectiveMode: "carousel" | "reel";
   files: string[];
   caption: string;
+  autoCaption: boolean;
+  igUserId: string | null;
+  targetAccount: string | null;
   music: CarouselMusicOption | null;
   autoDmEnabled: boolean;
   phase: "queued" | "running" | "done" | "error";
@@ -737,6 +741,7 @@ function toPublicPublishJob(job: PublishJob) {
     mediaId: job.mediaId,
     permalink: job.permalink,
     username: job.username,
+    igUserId: job.igUserId,
     createdAt: job.createdAt,
     startedAt: job.startedAt,
     finishedAt: job.finishedAt,
@@ -798,6 +803,115 @@ async function setEnvValue(name: string, value: string | null) {
 
   if (value) process.env[name] = value;
   else delete process.env[name];
+}
+
+const IG_ACCOUNTS_FILE = path.join(ROOT, "ig-accounts.local.json");
+
+type StoredIgAccount = {
+  igUserId: string;
+  username: string;
+  token: string;
+  loginType: "facebook" | "instagram";
+  addedAt: string;
+};
+
+type IgAccountsStore = {
+  activeIgUserId: string | null;
+  accounts: StoredIgAccount[];
+};
+
+function loadIgAccountsStore(): IgAccountsStore {
+  try {
+    if (!existsSync(IG_ACCOUNTS_FILE)) return { activeIgUserId: null, accounts: [] };
+    const parsed = JSON.parse(readFileSync(IG_ACCOUNTS_FILE, "utf8")) as Partial<IgAccountsStore>;
+    const accounts = Array.isArray(parsed.accounts)
+      ? parsed.accounts.filter((a): a is StoredIgAccount => Boolean(a && typeof a.igUserId === "string" && typeof a.token === "string"))
+      : [];
+    return {
+      activeIgUserId: typeof parsed.activeIgUserId === "string" ? parsed.activeIgUserId : null,
+      accounts,
+    };
+  } catch {
+    return { activeIgUserId: null, accounts: [] };
+  }
+}
+
+function saveIgAccountsStore(store: IgAccountsStore) {
+  writeFileSync(IG_ACCOUNTS_FILE, `${JSON.stringify(store, null, 2)}\n`, "utf8");
+}
+
+function upsertStoredIgAccounts(
+  entries: Array<{ igUserId: string; username: string; token: string }>,
+  activeIgUserId?: string,
+) {
+  const store = loadIgAccountsStore();
+  for (const e of entries) {
+    const loginType: "facebook" | "instagram" = e.token.startsWith("IG") ? "instagram" : "facebook";
+    const idx = store.accounts.findIndex((a) => a.igUserId === e.igUserId);
+    const record: StoredIgAccount = {
+      igUserId: e.igUserId,
+      username: e.username,
+      token: e.token,
+      loginType,
+      addedAt: idx >= 0 ? store.accounts[idx].addedAt : new Date().toISOString(),
+    };
+    if (idx >= 0) store.accounts[idx] = record;
+    else store.accounts.push(record);
+  }
+  if (activeIgUserId) store.activeIgUserId = activeIgUserId;
+  else if (!store.activeIgUserId && store.accounts[0]) store.activeIgUserId = store.accounts[0].igUserId;
+  saveIgAccountsStore(store);
+  return store;
+}
+
+async function igAccountsSnapshot(currentIg?: IgStatus) {
+  const status = currentIg ?? (await igStatus().catch(() => ({ connected: false, username: null, igUserId: null, brand: brandName(), error: null })));
+  const store = loadIgAccountsStore();
+  const envToken = (process.env.META_ACCESS_TOKEN ?? "").trim();
+  const merged = [...store.accounts];
+  if (status.connected && status.igUserId && envToken && !merged.some((a) => a.igUserId === status.igUserId)) {
+    merged.unshift({
+      igUserId: status.igUserId,
+      username: status.username || "instagram",
+      token: envToken,
+      loginType: envToken.startsWith("IG") ? "instagram" : "facebook",
+      addedAt: new Date().toISOString(),
+    });
+  }
+  const activeId = status.igUserId || store.activeIgUserId || merged[0]?.igUserId || null;
+  return {
+    activeIgUserId: activeId,
+    accounts: merged.map((a) => ({
+      igUserId: a.igUserId,
+      username: a.username,
+      loginType: a.loginType,
+      active: Boolean(activeId && a.igUserId === activeId),
+      addedAt: a.addedAt,
+    })),
+  };
+}
+
+function resolveIgCredentials(target?: string | null): { token: string; igUserId: string | undefined } {
+  const q = (target ?? "").trim().replace(/^@/, "");
+  const store = loadIgAccountsStore();
+  if (q) {
+    const match = store.accounts.find(
+      (a) => a.igUserId === q || a.username.toLowerCase() === q.toLowerCase(),
+    );
+    if (match) return { token: match.token, igUserId: match.igUserId };
+    const envToken = (process.env.META_ACCESS_TOKEN ?? "").trim();
+    const envId = (process.env.META_IG_USER_ID ?? "").trim();
+    if (envToken && (q === envId || (igCache?.status.username ?? "").toLowerCase() === q.toLowerCase())) {
+      return { token: envToken, igUserId: envId || undefined };
+    }
+    throw new HttpError(400, `Instagram account "${target}" is not connected — check Settings -> Instagram Accounts.`);
+  }
+  const envToken = (process.env.META_ACCESS_TOKEN ?? "").trim();
+  const envId = (process.env.META_IG_USER_ID ?? "").trim();
+  if (envToken) return { token: envToken, igUserId: envId || undefined };
+  const fallback = store.accounts.find((a) => a.igUserId === store.activeIgUserId) ?? store.accounts[0];
+  if (fallback) return { token: fallback.token, igUserId: fallback.igUserId };
+  throw new HttpError(400, "Connect an Instagram account first");
 }
 
 function resolveSafeSubpath(baseDir: string, rel: string, minSegments = 1, maxSegments = 3): string | null {
@@ -959,17 +1073,36 @@ async function autoEnableReelAutoDm(params: {
 }
 
 async function executePublishJob(job: PublishJob) {
-  const token = (process.env.META_ACCESS_TOKEN ?? "").trim();
-  if (!token) throw new HttpError(400, "Connect an Instagram account first");
-  const account = await resolveAccount(token, (process.env.META_IG_USER_ID ?? "").trim() || undefined).catch((err) => {
+  const creds = resolveIgCredentials(job.igUserId || job.targetAccount);
+  const account = await resolveAccount(creds.token, creds.igUserId).catch((err) => {
     throw new HttpError(400, (err as Error).message);
   });
+  const token = creds.token;
+  job.igUserId = account.igUserId;
+  job.username = account.username;
 
   const setStage = (stage: string) => {
     job.stage = stage;
     broadcast("publish", { jobId: job.id, asin: job.asin, mode: job.mode, text: `[${job.asin}] ${stage}` });
     broadcastPublishJobs();
   };
+
+  if (!job.caption.trim() && job.autoCaption) {
+    setStage(`Writing caption for @${account.username}…`);
+    const capMode: "carousel" | "reel" =
+      job.mode === "carousel" && job.music && job.music.source !== "none" && job.music.delivery === "slideshow_reel"
+        ? "reel"
+        : job.mode;
+    const drafted = await draftCaption({
+      asin: job.asin,
+      runId: job.runId,
+      count: job.files.length,
+      mode: capMode,
+      useApify: true,
+    });
+    job.caption = drafted.text.trim();
+  }
+  if (!job.caption.trim()) throw new HttpError(400, "Add a caption before posting");
 
   const resolvedFiles: { file: string; isVideo: boolean }[] = [];
   for (const name of job.files) {
@@ -1135,7 +1268,7 @@ function pumpPublishQueue() {
     next.stage = "Starting publish worker…";
     broadcastPublishJobs();
 
-    const key = `${next.runId}:${next.mode}`;
+    const key = `${next.runId}:${next.mode}:${next.igUserId || next.targetAccount || "default"}`;
     void executePublishJob(next)
       .catch((err) => {
         next.phase = "error";
@@ -1158,6 +1291,9 @@ function enqueuePublishJob(body: Record<string, unknown>): PublishJob {
   const runId = String(body.runId ?? "").trim();
   const names = Array.isArray(body.files) ? body.files.filter((f): f is string => typeof f === "string") : [];
   const caption = String(body.caption ?? "").trim();
+  const autoCaption = body.autoCaption === true;
+  const requestedIgUserId = typeof body.igUserId === "string" && body.igUserId.trim() ? body.igUserId.trim() : null;
+  const requestedTarget = typeof body.targetAccount === "string" && body.targetAccount.trim() ? body.targetAccount.trim() : null;
   const mode: "carousel" | "reel" = body.mode === "reel" ? "reel" : "carousel";
   const music = mode === "carousel" ? parseMusicOption(body.music) : null;
 
@@ -1176,10 +1312,11 @@ function enqueuePublishJob(body: Record<string, unknown>): PublishJob {
       throw new HttpError(400, "Carousel mode publishes generated images only — use Reel mode for videos");
     }
   }
-  if (!caption) throw new HttpError(400, "Add a caption before posting");
-  if (!(process.env.META_ACCESS_TOKEN ?? "").trim()) throw new HttpError(400, "Connect an Instagram account first");
+  if (!caption && !autoCaption) throw new HttpError(400, "Add a caption before posting");
+  const creds = resolveIgCredentials(requestedIgUserId || requestedTarget);
 
-  const key = `${runId}:${mode}`;
+  const resolvedAccountKey = creds.igUserId || requestedIgUserId || requestedTarget || "default";
+  const key = `${runId}:${mode}:${resolvedAccountKey}`;
   if (activePublishKeys.has(key)) {
     throw new HttpError(409, `${runId} (${mode}) is already queued or publishing`);
   }
@@ -1194,10 +1331,13 @@ function enqueuePublishJob(body: Record<string, unknown>): PublishJob {
     effectiveMode: music && music.source !== "none" && music.delivery === "slideshow_reel" ? "reel" : mode,
     files: names,
     caption,
+    autoCaption,
+    igUserId: creds.igUserId ?? requestedIgUserId,
+    targetAccount: requestedTarget,
     music,
     autoDmEnabled: body.autoDmEnabled !== false,
     phase: "queued",
-    stage: "Queued for Instagram…",
+    stage: autoCaption && !caption ? "Queued (auto-writing caption)…" : "Queued for Instagram…",
     error: null,
     mediaId: null,
     permalink: null,
@@ -1240,6 +1380,7 @@ type BatchPublishInputItem = {
   caption?: string;
   useApify?: boolean;
   music?: CarouselMusicOption | null;
+  targetAccount?: string;
 };
 
 /** Queues multiple ASINs / modes onto the parallel Instagram publishing pool (up to 5 concurrently). */
@@ -1248,13 +1389,12 @@ async function publishBatchQueue(params: {
   concurrency?: unknown;
   defaultMusic?: CarouselMusicOption | null;
   useApify?: boolean;
+  targetAccount?: string;
 }) {
   if (params.concurrency !== undefined) {
     maxPublishConcurrency = clampConcurrency(params.concurrency, maxPublishConcurrency);
   }
-  if (!(process.env.META_ACCESS_TOKEN ?? "").trim()) {
-    throw new HttpError(400, "Connect an Instagram account first before batch publishing");
-  }
+  resolveIgCredentials(params.targetAccount);
 
   const library = buildLibrary(await listRuns());
   const byRunId = new Map<string, { asin: string; carousels: FileInfo[]; reels: FileInfo[] }>();
@@ -1283,6 +1423,7 @@ async function publishBatchQueue(params: {
     caption: string;
     music: CarouselMusicOption | null;
     useApify: boolean;
+    targetAccount?: string;
   }> = [];
 
   for (const raw of params.items) {
@@ -1318,6 +1459,7 @@ async function publishBatchQueue(params: {
       caption: typeof raw.caption === "string" ? raw.caption.trim() : "",
       music,
       useApify: raw.useApify ?? params.useApify ?? true,
+      targetAccount: raw.targetAccount ?? params.targetAccount,
     });
   }
 
@@ -1345,6 +1487,7 @@ async function publishBatchQueue(params: {
         files: spec.files,
         caption: spec.caption,
         music: spec.music,
+        ...(spec.targetAccount ? { targetAccount: spec.targetAccount } : {}),
       });
       queuedJobs.push(job);
     } catch (err) {
@@ -2431,6 +2574,7 @@ function buildAgentDeps(): AgentDeps {
       const runs = await listRuns();
       const library = buildLibrary(runs);
       const ig = await igStatus();
+      const igAccounts = await igAccountsSnapshot(ig);
       const scrapes = await listScrapes();
       const p = currentProgress();
       return {
@@ -2444,6 +2588,11 @@ function buildAgentDeps(): AgentDeps {
         },
         accounts: poolSnapshot(),
         instagram: ig,
+        igAccounts: igAccounts.accounts.map((a) => ({
+          igUserId: a.igUserId,
+          username: a.username,
+          active: a.active,
+        })),
         library,
         scrapes: scrapes.map((s) => ({
           asin: s.asin,
@@ -2587,14 +2736,13 @@ function buildAgentDeps(): AgentDeps {
         concurrency,
       });
     },
-    publishAsin: async ({ asin, modes, caption, useApify = true, music = null }) => {
+    publishAsin: async ({ asin, modes, caption, useApify = true, music = null, targetAccount }) => {
       const library = buildLibrary(await listRuns());
       const item = library.find((entry) => entry.asin === asin);
       const gen = item?.generations[0];
       if (!gen) throw new Error(`No generated content found for ${asin} yet — generate it first.`);
 
-      const ig = await igStatus();
-      if (!ig.connected) throw new Error(`Instagram is not connected (${ig.error || "save a token in the sidebar first"}).`);
+      resolveIgCredentials(targetAccount);
 
       // Publish all requested modes for this ASIN concurrently via the parallel publish pool.
       const entries = await mapWithConcurrency(modes, Math.min(maxPublishConcurrency, modes.length), async (mode) => {
@@ -2621,6 +2769,7 @@ function buildAgentDeps(): AgentDeps {
           files,
           caption: postCaption,
           asin,
+          ...(targetAccount ? { targetAccount } : {}),
           ...(mode === "carousel" && music ? { music } : {}),
         });
         return {
@@ -2643,7 +2792,7 @@ function buildAgentDeps(): AgentDeps {
         captions: entries.map((e) => e.drafted).filter((c): c is Awaited<ReturnType<typeof draftCaption>> => Boolean(c)),
       };
     },
-    publishBatch: async ({ asins, modes, concurrency, music = null, useApify = true }) => {
+    publishBatch: async ({ asins, modes, concurrency, music = null, useApify = true, targetAccount }) => {
       const library = buildLibrary(await listRuns());
       const targets =
         asins && asins.length > 0
@@ -2654,17 +2803,17 @@ function buildAgentDeps(): AgentDeps {
       const items: BatchPublishInputItem[] = [];
       for (const a of targets) {
         for (const mode of modes) {
-          items.push({ asin: a, mode, ...(mode === "carousel" && music ? { music } : {}), useApify });
+          items.push({ asin: a, mode, ...(targetAccount ? { targetAccount } : {}), ...(mode === "carousel" && music ? { music } : {}), useApify });
         }
       }
-      const res = await publishBatchQueue({ items, concurrency, defaultMusic: music, useApify });
+      const res = await publishBatchQueue({ items, concurrency, defaultMusic: music, useApify, targetAccount });
       return {
         queuedCount: res.queuedCount,
         skipped: res.skipped,
         jobs: res.jobs.map((j) => ({ id: j.id, asin: j.asin, mode: j.mode, phase: j.phase })),
       };
     },
-    runPipeline: async ({ asin, publishModes, country, prompt }) => {
+    runPipeline: async ({ asin, publishModes, country, prompt, targetAccount }) => {
       const library = buildLibrary(await listRuns());
       const existing = library.find((entry) => entry.asin === asin)?.generations[0];
       const hasAllModes =
@@ -2672,7 +2821,7 @@ function buildAgentDeps(): AgentDeps {
         publishModes.every((m) => (m === "reel" ? existing.reels.length > 0 : existing.carousels.length > 0));
 
       if (hasAllModes) {
-        const res = await buildAgentDeps().publishAsin({ asin, modes: publishModes, useApify: true });
+        const res = await buildAgentDeps().publishAsin({ asin, modes: publishModes, useApify: true, targetAccount });
         return { stage: "published_existing", runId: res.runId, asin, published: res.published };
       }
 
@@ -2684,10 +2833,7 @@ function buildAgentDeps(): AgentDeps {
       if (pool.accounts.length > 0 && !active && inFlightAccountIds.size === 0) {
         throw new Error("All Pixii mails in pool are Used — add fresh mails or mark one unused first.");
       }
-      const ig = await igStatus();
-      if (!ig.connected) {
-        throw new Error(`Connect an Instagram account first before running a generate → Instagram pipeline (${ig.error || "disconnected"}).`);
-      }
+      resolveIgCredentials(targetAccount);
 
       const { enqueued, waitAll } = await startRun([asin], (country ?? "").trim().toUpperCase().slice(0, 2), (prompt ?? "").trim());
       const targetJob = enqueued[0] ?? jobs.find((j) => j.asin === asin && (j.phase === "queued" || j.phase === "running"));
@@ -2704,7 +2850,7 @@ function buildAgentDeps(): AgentDeps {
           activePipeline = { asin, publishModes, stage: "publishing" };
           broadcast("chat", { messages: loadChat(), busy: chatBusy, pipeline: activePipeline });
 
-          const pub = await buildAgentDeps().publishAsin({ asin, modes: publishModes, useApify: true });
+          const pub = await buildAgentDeps().publishAsin({ asin, modes: publishModes, useApify: true, targetAccount });
           const summaryLines = pub.published
             .map((p) => `- **${p.mode.toUpperCase()}** on @${p.username}: ${p.permalink ?? p.mediaId}`)
             .join("\n");
@@ -3303,8 +3449,9 @@ async function mobileOverviewPayload(includeToken = false) {
   const [runs, scrapes, ig] = await Promise.all([
     listRuns().catch(() => []),
     listScrapes().catch(() => []),
-    igStatus().catch(() => ({ connected: false, username: null, igUserId: null, error: null })),
+    igStatus().catch(() => ({ connected: false, username: null, igUserId: null, brand: brandName(), error: null })),
   ]);
+  const igAccounts = await igAccountsSnapshot(ig).catch(() => ({ activeIgUserId: ig.igUserId ?? null, accounts: [] }));
   const snap = snapshotState();
   const pool = poolSnapshot();
   const lanUrls = getLanUrls(currentPort);
@@ -3321,7 +3468,8 @@ async function mobileOverviewPayload(includeToken = false) {
     snapshot: snap,
     pool,
     ig,
-    runs: runs.slice(0, 15),
+    igAccounts,
+    runs: runs.slice(0, 25),
     scrapes: scrapes.slice(0, 20),
     chat: { messages: loadChat().slice(-20), busy: chatBusy, pipeline: activePipeline },
     logs: logBuffer.slice(-30),
@@ -3353,7 +3501,8 @@ async function syncMobileEndpointToCloud(pcOnline = true): Promise<void> {
   try {
     const lanUrls = getLanUrls(currentPort);
     const pool = poolSnapshot();
-    const ig = await igStatus().catch(() => ({ connected: false, username: null }));
+    const ig = await igStatus().catch(() => ({ connected: false, username: null, igUserId: null, brand: brandName(), error: null }));
+    const igAccounts = await igAccountsSnapshot(ig).catch(() => ({ activeIgUserId: ig.igUserId ?? null, accounts: [] }));
     const activeJobs = jobs.filter((j) => j.phase === "queued" || j.phase === "running").length;
     const runs = await listRuns().catch(() => []);
     const res = await fetch(`${workerUrl}/api/mobile/endpoint`, {
@@ -3375,11 +3524,14 @@ async function syncMobileEndpointToCloud(pcOnline = true): Promise<void> {
         snapshot: pcOnline
           ? {
               activeJobs,
-              jobs: jobs.slice(-6),
-              publishJobs: publishJobs.slice(-6).map(toPublicPublishJob),
-              recentRuns: runs.slice(0, 8),
+              jobs: jobs.slice(-8).map(toPublicJob),
+              publishJobs: publishJobs.slice(-8).map(toPublicPublishJob),
+              recentRuns: runs.slice(0, 15),
+              pool,
+              ig,
+              igAccounts,
               logs: logBuffer.slice(-15),
-              chat: loadChat().slice(-10),
+              chat: loadChat().slice(-15),
             }
           : null,
       }),
@@ -3404,12 +3556,14 @@ async function handleBridgeCommand(job: { id: string; action: string; payload?: 
       if (!text) throw new Error("Missing assistant message");
       return await executeChatTurnText(text);
     }
+    case "chat_reset": {
+      chatMessages = [];
+      saveChat();
+      broadcast("chat", { messages: chatMessages, busy: chatBusy, pipeline: activePipeline });
+      return { reset: true };
+    }
     case "generate": {
-      const items = Array.isArray(p.asins)
-        ? p.asins.map((x) => String(x).trim()).filter(Boolean)
-        : typeof p.asin === "string"
-          ? parseBatchInputs(p.asin)
-          : [];
+      const items = parseRunItems(p.asins ?? p.asin);
       if (items.length === 0) throw new Error("Provide one or more ASINs");
       const out = await startRun(
         items,
@@ -3423,6 +3577,48 @@ async function handleBridgeCommand(job: { id: string; action: string; payload?: 
     case "publish": {
       const jobRes = enqueuePublishJob(p);
       return { queued: true, job: toPublicPublishJob(jobRes) };
+    }
+    case "ig_select": {
+      const targetId = typeof p.igUserId === "string" ? p.igUserId.trim() : "";
+      const store = loadIgAccountsStore();
+      const match = store.accounts.find((a) => a.igUserId === targetId);
+      if (!match) throw new Error("Instagram account not found");
+      store.activeIgUserId = match.igUserId;
+      saveIgAccountsStore(store);
+      await setEnvValue("META_ACCESS_TOKEN", match.token);
+      await setEnvValue("META_IG_USER_ID", match.igUserId);
+      igCache = null;
+      dmCapCache = null;
+      reelsCache = null;
+      const ig = await igStatus(true);
+      broadcastState();
+      return { ig, igAccounts: await igAccountsSnapshot(ig) };
+    }
+    case "accounts_rotate": {
+      const rot = rotateAccount();
+      broadcastState();
+      return { pool: poolSnapshot(), activeId: rot.next?.id ?? null };
+    }
+    case "accounts_bulk": {
+      const res = addAccountsBulk(String(p.text ?? ""));
+      broadcastState();
+      return { added: res.added.length, skipped: res.skipped, pool: poolSnapshot() };
+    }
+    case "accounts_action": {
+      const id = String(p.id ?? "").trim();
+      const act = String(p.operation ?? "").trim();
+      if (act === "remove_used") {
+        removeUsedAccounts();
+      } else if (id) {
+        const cur = getAccount(id);
+        if (!cur) throw new Error("Pixii account not found");
+        if (act === "delete") removeAccount(id);
+        else if (act === "mark_unused") updateAccount(id, { status: hasSavedSession(cur) ? "ready" : "needs_login", enabled: true, lastError: null });
+        else if (act === "mark_used") updateAccount(id, { status: "used" });
+        else if (act === "toggle") updateAccount(id, { enabled: !cur.enabled });
+      }
+      broadcastState();
+      return { pool: poolSnapshot() };
     }
     case "autodm_run":
       return await runAutoDmCycle({ dryRun: p.dryRun === true });
@@ -3627,6 +3823,34 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, await igStatus(url.searchParams.get("refresh") === "1"));
     }
 
+    if (route === "GET /api/instagram/accounts") {
+      const ig = await igStatus(url.searchParams.get("refresh") === "1");
+      return sendJson(res, 200, await igAccountsSnapshot(ig));
+    }
+
+    if (route === "POST /api/instagram/accounts/select") {
+      const body = await readJson(req);
+      const targetId = typeof body.igUserId === "string" ? body.igUserId.trim() : "";
+      if (!targetId) return sendJson(res, 400, { error: "Missing igUserId" });
+      const snap0 = await igAccountsSnapshot();
+      const store = loadIgAccountsStore();
+      const creds = resolveIgCredentials(targetId);
+      if (store.accounts.some((a) => a.igUserId === targetId)) {
+        store.activeIgUserId = targetId;
+        saveIgAccountsStore(store);
+      } else if (snap0.accounts.some((a) => a.igUserId === targetId)) {
+        upsertStoredIgAccounts([{ igUserId: targetId, username: snap0.accounts.find((a) => a.igUserId === targetId)!.username, token: creds.token }], targetId);
+      }
+      await setEnvValue("META_ACCESS_TOKEN", creds.token);
+      await setEnvValue("META_IG_USER_ID", creds.igUserId ?? targetId);
+      igCache = null;
+      dmCapCache = null;
+      reelsCache = null;
+      const ig = await igStatus(true);
+      broadcastState();
+      return sendJson(res, 200, { ok: true, ig, igAccounts: await igAccountsSnapshot(ig) });
+    }
+
     if (route === "POST /api/instagram/connect") {
       const body = await readJson(req);
       let token = typeof body.token === "string" ? body.token.trim() : "";
@@ -3649,26 +3873,52 @@ const server = http.createServer(async (req, res) => {
         log("warn", `Could not exchange for 60-day token (${(err as Error).message}) — using original token`);
       }
 
-      const account = await resolveAccount(token, hint || undefined).catch((err) => {
+      const accounts = await resolveAllAccounts(token, hint || undefined).catch((err) => {
         throw new HttpError(400, (err as Error).message);
       });
+      const primary = accounts[0];
+      upsertStoredIgAccounts(
+        accounts.map((a) => ({ igUserId: a.igUserId, username: a.username, token })),
+        primary.igUserId,
+      );
       await setEnvValue("META_ACCESS_TOKEN", token);
-      await setEnvValue("META_IG_USER_ID", account.igUserId);
+      await setEnvValue("META_IG_USER_ID", primary.igUserId);
       igCache = null;
       dmCapCache = null;
       reelsCache = null;
-      log("ok", `Instagram connected as @${account.username}${days ? ` (${days}-day token)` : ""}`);
-      return sendJson(res, 200, await igStatus(true));
+      const ig = await igStatus(true);
+      broadcastState();
+      log("ok", `Instagram connected as @${primary.username}${accounts.length > 1 ? ` (+${accounts.length - 1} more)` : ""}${days ? ` (${days}-day token)` : ""}`);
+      return sendJson(res, 200, { ...ig, igAccounts: await igAccountsSnapshot(ig) });
     }
 
     if (route === "POST /api/instagram/disconnect") {
-      await setEnvValue("META_ACCESS_TOKEN", null);
-      await setEnvValue("META_IG_USER_ID", null);
+      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+      const targetId = typeof body.igUserId === "string" ? body.igUserId.trim() : "";
+      if (targetId) {
+        const store = loadIgAccountsStore();
+        store.accounts = store.accounts.filter((a) => a.igUserId !== targetId);
+        if (store.activeIgUserId === targetId) store.activeIgUserId = store.accounts[0]?.igUserId ?? null;
+        saveIgAccountsStore(store);
+        const nextActive = store.accounts.find((a) => a.igUserId === store.activeIgUserId) ?? store.accounts[0] ?? null;
+        if (nextActive) {
+          await setEnvValue("META_ACCESS_TOKEN", nextActive.token);
+          await setEnvValue("META_IG_USER_ID", nextActive.igUserId);
+        } else {
+          await setEnvValue("META_ACCESS_TOKEN", null);
+          await setEnvValue("META_IG_USER_ID", null);
+        }
+      } else {
+        await setEnvValue("META_ACCESS_TOKEN", null);
+        await setEnvValue("META_IG_USER_ID", null);
+      }
       igCache = null;
       dmCapCache = null;
       reelsCache = null;
-      log("info", "Instagram disconnected");
-      return sendJson(res, 200, await igStatus(true));
+      const ig = await igStatus(true);
+      broadcastState();
+      log("info", targetId ? `Removed Instagram account ${targetId}` : "Instagram disconnected");
+      return sendJson(res, 200, { ...ig, igAccounts: await igAccountsSnapshot(ig) });
     }
 
     if (route === "POST /api/caption") {

@@ -185,6 +185,29 @@ export async function resolveAccount(token: string, hint?: string): Promise<IgAc
   );
 }
 
+/** Discovers all Instagram professional accounts accessible via a Meta/IG token. */
+export async function resolveAllAccounts(token: string, hint?: string): Promise<IgAccount[]> {
+  if ((hint ?? "").trim() || token.startsWith("IG")) {
+    return [await resolveAccount(token, hint)];
+  }
+  const pages = await graph(token, "me/accounts", {
+    fields: "id,name,instagram_business_account{id,username}",
+  });
+  const seen = new Set<string>();
+  const out: IgAccount[] = [];
+  for (const page of (pages.data ?? []) as Json[]) {
+    const linked = page.instagram_business_account as Json | undefined;
+    const id = String(linked?.id ?? "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ igUserId: id, username: String(linked?.username ?? "instagram") });
+  }
+  if (out.length > 0) return out;
+  throw new Error(
+    "This Meta login has no Instagram professional account linked. Link your Instagram (Business or Creator) to a Facebook Page, then reconnect — or paste the IG user id below.",
+  );
+}
+
 async function createContainer(
   token: string,
   igUserId: string,

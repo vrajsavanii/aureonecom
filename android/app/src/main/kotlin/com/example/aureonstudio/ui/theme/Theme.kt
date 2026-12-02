@@ -1,35 +1,43 @@
 package com.example.aureonstudio.ui.theme
 
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
 
-private val AureonDarkScheme = darkColorScheme(
-    primary = AureonAccent,
-    onPrimary = AureonText,
-    primaryContainer = AureonAccentContainer,
-    onPrimaryContainer = AureonText,
-    secondary = AureonGreen,
-    onSecondary = AureonBg,
+private val AureonLightScheme = lightColorScheme(
+    primary = AureonPrimary,
+    onPrimary = Color.White,
+    primaryContainer = AureonPrimarySoft,
+    onPrimaryContainer = AureonPrimary,
+    secondary = AureonSecondary,
+    onSecondary = Color.White,
+    secondaryContainer = AureonSecondarySoft,
+    onSecondaryContainer = AureonSecondary,
+    tertiary = AureonSecondary,
+    onTertiary = Color.White,
     background = AureonBg,
     onBackground = AureonText,
     surface = AureonSurface,
     onSurface = AureonText,
-    surfaceVariant = AureonSurface2,
+    surfaceVariant = AureonSurfaceAlt,
     onSurfaceVariant = AureonMuted,
     outline = AureonLine,
-    error = AureonRed,
-    onError = AureonText,
+    outlineVariant = AureonLine,
+    error = AureonPrimary,
+    onError = Color.White,
+    errorContainer = AureonPrimarySoft,
+    onErrorContainer = AureonPrimary,
 )
 
 @Composable
 fun AureonStudioTheme(
-    @Suppress("UNUSED_PARAMETER") darkTheme: Boolean = true,
+    @Suppress("UNUSED_PARAMETER") darkTheme: Boolean = false,
     @Suppress("UNUSED_PARAMETER") dynamicColor: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     MaterialTheme(
-        colorScheme = AureonDarkScheme,
+        colorScheme = AureonLightScheme,
         typography = Typography,
         content = content,
     )

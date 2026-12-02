@@ -6,6 +6,7 @@ node_modules/
 out/
 config.local.json
 accounts.local.json
+ig-accounts.local.json
 *.log
 *.bak
 .login.env

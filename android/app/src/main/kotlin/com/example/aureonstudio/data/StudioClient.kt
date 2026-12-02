@@ -1,16 +1,22 @@
 package com.example.aureonstudio.data
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.UUID
 
 class ConfigStore(context: Context) {
     private val prefs = context.getSharedPreferences("aureon_studio_prefs", Context.MODE_PRIVATE)
@@ -45,6 +51,113 @@ class ConfigStore(context: Context) {
     }
 }
 
+class LocalChatStore(context: Context) {
+    private val file = File(context.filesDir, "aureon_chat_threads.json")
+
+    fun loadThreads(): List<LocalChatThread> {
+        if (!file.exists()) return listOf(newThread())
+        return runCatching {
+            val arr = JSONArray(file.readText(Charsets.UTF_8))
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id").ifBlank { continue }
+                    val title = o.optString("title", "New chat")
+                    val updatedAt = o.optLong("updatedAt", System.currentTimeMillis())
+                    val msgs = StudioClient.parseChat(o.optJSONArray("messages"))
+                    add(LocalChatThread(id = id, title = title, updatedAt = updatedAt, messages = msgs))
+                }
+            }.ifEmpty { listOf(newThread()) }
+        }.getOrElse { listOf(newThread()) }
+    }
+
+    fun saveThreads(threads: List<LocalChatThread>) {
+        runCatching {
+            val arr = JSONArray()
+            for (t in threads.take(50)) {
+                val msgArr = JSONArray()
+                for (m in t.messages.takeLast(80)) {
+                    val actArr = JSONArray()
+                    for (a in m.actions) {
+                        actArr.put(
+                            JSONObject()
+                                .put("tool", a.tool)
+                                .put("ok", a.ok)
+                                .put("summary", a.summary),
+                        )
+                    }
+                    msgArr.put(
+                        JSONObject()
+                            .put("id", m.id)
+                            .put("role", m.role)
+                            .put("text", m.text)
+                            .put("createdAt", m.createdAt)
+                            .put("actions", actArr),
+                    )
+                }
+                arr.put(
+                    JSONObject()
+                        .put("id", t.id)
+                        .put("title", t.title)
+                        .put("updatedAt", t.updatedAt)
+                        .put("messages", msgArr),
+                )
+            }
+            file.writeText(arr.toString(), Charsets.UTF_8)
+        }
+    }
+
+    companion object {
+        fun newThread(title: String = "New chat"): LocalChatThread = LocalChatThread(
+            id = "chat_${UUID.randomUUID()}",
+            title = title,
+            updatedAt = System.currentTimeMillis(),
+            messages = emptyList(),
+        )
+
+        fun deriveTitle(firstPrompt: String): String {
+            val clean = firstPrompt.replace(Regex("\\s+"), " ").trim()
+            return if (clean.length <= 34) clean else "${clean.take(31).trimEnd()}…"
+        }
+    }
+}
+
+object MediaLoader {
+    private val bitmapCache = object : LruCache<String, Bitmap>(32 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun cachedBitmap(key: String): Bitmap? = bitmapCache.get(key)
+
+    suspend fun loadBitmap(pcUrl: String, relUrl: String, token: String): Bitmap? = withContext(Dispatchers.IO) {
+        val fullUrl = StudioClient.resolveMediaUrl(pcUrl, relUrl, token = null)
+        bitmapCache.get(fullUrl)?.let { return@withContext it }
+
+        runCatching {
+            val conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5_000
+                readTimeout = 15_000
+                if (token.isNotBlank()) setRequestProperty("Authorization", "Bearer $token")
+            }
+            try {
+                if (conn.responseCode !in 200..299) return@runCatching null
+                val bytes = conn.inputStream.use { it.readBytes() }
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                var sample = 1
+                while (opts.outWidth / sample > 1280 || opts.outHeight / sample > 1280) sample *= 2
+                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+                if (bmp != null) bitmapCache.put(fullUrl, bmp)
+                bmp
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+    }
+}
+
 data class CloudProbeResult(
     val cfg: ConnConfig,
     val pcOnlineFromCloud: Boolean,
@@ -67,6 +180,47 @@ class StudioClient {
             legacyTotal ?: total ?: 0,
             legacyUsed ?: usedCount ?: 0,
         )
+
+        internal fun resolveMediaUrl(pcUrl: String, relUrl: String, token: String?): String {
+            val base = pcUrl.trim().trimEnd('/')
+            val pathPart = if (relUrl.startsWith("/")) relUrl else "/$relUrl"
+            if (token.isNullOrBlank()) return "$base$pathPart"
+            val sep = if (pathPart.contains("?")) "&" else "?"
+            return "$base$pathPart${sep}token=${Uri.encode(token.trim())}"
+        }
+
+        internal fun parseChat(arr: JSONArray?): List<ChatMsg> {
+            if (arr == null) return emptyList()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val actArr = o.optJSONArray("actions")
+                    val actions = buildList {
+                        if (actArr != null) {
+                            for (j in 0 until actArr.length()) {
+                                val a = actArr.optJSONObject(j) ?: continue
+                                add(
+                                    ChatActionItem(
+                                        tool = a.optString("tool", ""),
+                                        ok = a.optBoolean("ok", true),
+                                        summary = a.optString("summary", ""),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    add(
+                        ChatMsg(
+                            id = o.optString("id", "$i"),
+                            role = o.optString("role", "assistant"),
+                            text = o.optString("text", ""),
+                            createdAt = o.optString("createdAt", ""),
+                            actions = actions,
+                        ),
+                    )
+                }
+            }
+        }
     }
 
     private fun httpRequest(
@@ -103,6 +257,41 @@ class StudioClient {
                 throw IllegalStateException(errMsg)
             }
             return if (text.isBlank()) JSONObject() else JSONObject(text)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    suspend fun observeSseEvents(
+        pcUrl: String,
+        token: String,
+        shouldContinue: () -> Boolean,
+        onEvent: (String) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        val conn = (URL("${pcUrl.trimEnd('/')}/api/events").openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 4_000
+            readTimeout = 35_000
+            setRequestProperty("Accept", "text/event-stream")
+            if (token.isNotBlank()) setRequestProperty("Authorization", "Bearer $token")
+        }
+        try {
+            if (conn.responseCode !in 200..299) return@withContext
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                var currentEvent = ""
+                while (shouldContinue()) {
+                    val line = reader.readLine() ?: break
+                    if (line.startsWith("event:")) {
+                        currentEvent = line.removePrefix("event:").trim()
+                    } else if (line.isBlank() && currentEvent.isNotEmpty()) {
+                        if (currentEvent in setOf("state", "progress", "publishJobs", "results", "chat", "autodm")) {
+                            onEvent(currentEvent)
+                        }
+                        currentEvent = ""
+                    }
+                }
+            }
+        } catch (_: Exception) {
         } finally {
             conn.disconnect()
         }
@@ -161,16 +350,24 @@ class StudioClient {
 
         val snapObj = ep?.optJSONObject("snapshot")
         val fallback = if (pcOnline && snapObj != null) {
+            val poolObj = snapObj.optJSONObject("pool")
+            val igObj = snapObj.optJSONObject("ig")
+            val igAccObj = snapObj.optJSONObject("igAccounts")
             StudioOverview(
                 pcOnline = true,
                 routeMode = RouteMode.CLOUD_BRIDGE,
                 igUsername = ep.optString("igUsername").takeIf { it.isNotBlank() && it != "null" },
+                igUserId = igObj?.optString("igUserId")?.takeIf { it.isNotBlank() && it != "null" },
                 igConnected = ep.optString("igUsername").isNotBlank() && ep.optString("igUsername") != "null",
+                igAccounts = parseIgAccounts(igAccObj?.optJSONArray("accounts")),
                 poolAvailable = ep.optInt("poolAvailable", 0),
                 poolTotal = ep.optInt("poolTotal", 0),
+                poolUsed = poolObj?.optInt("usedCount", 0) ?: 0,
+                pixiiAccounts = parsePixiiAccounts(poolObj?.optJSONArray("accounts")),
                 jobs = parseJobs(snapObj.optJSONArray("jobs")),
+                publishJobs = parsePublishJobs(snapObj.optJSONArray("publishJobs")),
                 runs = parseRuns(snapObj.optJSONArray("recentRuns")),
-                chat = parseChat(snapObj.optJSONArray("chat")),
+                serverChat = parseChat(snapObj.optJSONArray("chat")),
                 serverLogs = parseServerLogs(snapObj.optJSONArray("logs")),
                 cloud = summary,
             )
@@ -214,27 +411,32 @@ class StudioClient {
                 legacyUsed = if (poolCounts != null && poolCounts.has("used")) poolCounts.optInt("used", 0) else null,
             )
             val ig = j.optJSONObject("ig")
+            val igAccObj = j.optJSONObject("igAccounts")
             val chatObj = j.optJSONObject("chat")
             StudioOverview(
                 pcOnline = true,
                 routeMode = mode,
                 activePcUrl = pcUrl,
                 igUsername = ig?.optString("username")?.takeIf { it.isNotBlank() && it != "null" },
+                igUserId = ig?.optString("igUserId")?.takeIf { it.isNotBlank() && it != "null" },
                 igConnected = ig?.optBoolean("connected", false) ?: false,
+                igAccounts = parseIgAccounts(igAccObj?.optJSONArray("accounts")),
                 poolAvailable = poolAvailable,
                 poolTotal = poolTotal,
                 poolUsed = poolUsed,
-                maxConcurrency = snap?.optInt("maxConcurrency", 5) ?: 5,
+                pixiiAccounts = parsePixiiAccounts(poolObj?.optJSONArray("accounts")),
+                maxConcurrency = snap?.optInt("concurrency", snap.optInt("maxConcurrency", 5)) ?: 5,
                 jobs = parseJobs(snap?.optJSONArray("jobs")),
+                publishJobs = parsePublishJobs(snap?.optJSONArray("publishJobs")),
                 runs = parseRuns(j.optJSONArray("runs")),
-                chat = parseChat(chatObj?.optJSONArray("messages")),
+                serverChat = parseChat(chatObj?.optJSONArray("messages")),
                 chatBusy = chatObj?.optBoolean("busy", false) ?: false,
                 serverLogs = parseServerLogs(j.optJSONArray("logs")),
                 cloud = cloud,
             )
         }
 
-    suspend fun callBridge(cfg: ConnConfig, action: String, payload: JSONObject = JSONObject(), waitTimeoutMs: Long = 45_000L): JSONObject =
+    suspend fun callBridge(cfg: ConnConfig, action: String, payload: JSONObject = JSONObject(), waitTimeoutMs: Long = 55_000L): JSONObject =
         withContext(Dispatchers.IO) {
             val base = cfg.cloudUrl.trim().trimEnd('/')
             val reqBody = JSONObject().put("action", action).put("payload", payload)
@@ -242,7 +444,7 @@ class StudioClient {
             val jobId = created.optJSONObject("job")?.optString("id") ?: throw IllegalStateException("Bridge failed to create job")
             val deadline = System.currentTimeMillis() + waitTimeoutMs
             while (System.currentTimeMillis() < deadline) {
-                delay(1_200)
+                delay(1_100)
                 val poll = httpRequest("$base/api/bridge/job?id=$jobId", token = cfg.token, connectTimeoutMs = 4_000, readTimeoutMs = 6_000)
                 val job = poll.optJSONObject("job") ?: continue
                 when (job.optString("status")) {
@@ -250,17 +452,33 @@ class StudioClient {
                     "error" -> throw IllegalStateException(job.optString("error").ifBlank { "Bridge task failed" })
                 }
             }
-            throw IllegalStateException("PC server timed out via Cloudflare Bridge ($action) — ensure Studio is running on PC.")
+            throw IllegalStateException("PC timed out via Cloudflare Bridge ($action) — ensure Studio is running.")
         }
 
-    suspend fun sendChat(cfg: ConnConfig, directUrl: String?, message: String): String = withContext(Dispatchers.IO) {
+    suspend fun sendChat(cfg: ConnConfig, directUrl: String?, message: String): ChatMsg = withContext(Dispatchers.IO) {
         val body = JSONObject().put("message", message)
         val res = if (directUrl != null) {
-            httpRequest("$directUrl/api/chat", method = "POST", token = cfg.token, jsonBody = body, readTimeoutMs = 60_000)
+            httpRequest("$directUrl/api/chat", method = "POST", token = cfg.token, jsonBody = body, readTimeoutMs = 90_000)
         } else {
-            callBridge(cfg, "chat", body, waitTimeoutMs = 60_000L)
+            callBridge(cfg, "chat", body, waitTimeoutMs = 90_000L)
         }
-        res.optJSONObject("reply")?.optString("text")?.ifBlank { null } ?: "Done."
+        val replyObj = res.optJSONObject("reply")
+        if (replyObj != null) {
+            parseChat(JSONArray().put(replyObj)).firstOrNull()
+                ?: ChatMsg("r_${System.currentTimeMillis()}", "assistant", "Done.", "")
+        } else {
+            ChatMsg("r_${System.currentTimeMillis()}", "assistant", "Done.", "")
+        }
+    }
+
+    suspend fun resetServerChat(cfg: ConnConfig, directUrl: String?) = withContext(Dispatchers.IO) {
+        runCatching {
+            if (directUrl != null) {
+                httpRequest("$directUrl/api/chat/reset", method = "POST", token = cfg.token, jsonBody = JSONObject())
+            } else if (cfg.token.isNotBlank() && cfg.cloudUrl.isNotBlank()) {
+                callBridge(cfg, "chat_reset", JSONObject(), waitTimeoutMs = 15_000L)
+            }
+        }
     }
 
     suspend fun startGenerate(
@@ -283,38 +501,32 @@ class StudioClient {
             callBridge(cfg, "generate", body)
         }
         val enq = res.optJSONArray("enqueued")?.length() ?: asins.size
-        "Queued $enq ASIN(s) on your PC (${asins.joinToString(", ")})"
+        "Started $enq generation job(s) (${asins.joinToString(", ")})"
     }
 
-    suspend fun draftCaption(directUrl: String, token: String, asin: String, runId: String, mode: String, count: Int): String =
-        withContext(Dispatchers.IO) {
-            val body = JSONObject()
-                .put("asin", asin)
-                .put("runId", runId)
-                .put("mode", mode)
-                .put("count", count)
-                .put("useApify", true)
-            val res = httpRequest("$directUrl/api/caption", method = "POST", token = token, jsonBody = body, readTimeoutMs = 30_000)
-            res.optString("text", "")
-        }
-
-    suspend fun publishPost(
+    suspend fun publishOneButton(
         cfg: ConnConfig,
         directUrl: String?,
         run: RunItem,
         mode: String,
-        caption: String,
+        targetIgUserId: String?,
+        targetUsername: String?,
         musicPresetId: String,
+        customCaption: String?,
     ): String = withContext(Dispatchers.IO) {
         val files = if (mode == "reel") run.reelFiles.take(1) else run.carouselFiles.take(10)
         if (files.isEmpty()) throw IllegalStateException("No ${if (mode == "reel") "video reels" else "carousel images"} found in ${run.runId}")
+        val cleanCaption = customCaption?.trim().orEmpty()
         val body = JSONObject()
             .put("runId", run.runId)
             .put("asin", run.asin)
             .put("mode", mode)
             .put("files", JSONArray(files))
-            .put("caption", caption)
+            .put("caption", cleanCaption)
+            .put("autoCaption", cleanCaption.isBlank())
             .put("wait", false)
+        if (!targetIgUserId.isNullOrBlank()) body.put("igUserId", targetIgUserId)
+        if (!targetUsername.isNullOrBlank()) body.put("targetAccount", targetUsername)
         if (mode == "carousel" && musicPresetId != "none") {
             body.put("music", JSONObject().put("source", "preset").put("presetId", musicPresetId).put("delivery", "slideshow_reel"))
         }
@@ -323,21 +535,69 @@ class StudioClient {
         } else {
             callBridge(cfg, "publish", body)
         }
-        res.optJSONObject("job")?.optString("stage")?.ifBlank { null } ?: "Queued for Instagram publishing on PC"
+        val accLabel = targetUsername?.let { " to @$it" }.orEmpty()
+        res.optJSONObject("job")?.optString("stage")?.ifBlank { null } ?: "Queued ${run.asin} ($mode)$accLabel"
     }
 
-    suspend fun addAccountsBulk(directUrl: String, token: String, lines: String): String = withContext(Dispatchers.IO) {
-        val res = httpRequest(
-            "$directUrl/api/accounts/bulk",
-            method = "POST",
-            token = token,
-            jsonBody = JSONObject().put("text", lines),
-        )
-        "Added ${res.optInt("added", 0)} account(s)"
+    suspend fun addAccountsBulk(cfg: ConnConfig, directUrl: String?, lines: String): String = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("bulk", lines)
+        val res = if (directUrl != null) {
+            httpRequest("$directUrl/api/accounts", method = "POST", token = cfg.token, jsonBody = body)
+        } else {
+            callBridge(cfg, "accounts_bulk", JSONObject().put("text", lines))
+        }
+        val added = if (res.has("added")) res.optInt("added", 0) else -1
+        if (added >= 0) "Added $added Pixii account(s)" else "Updated Pixii account pool"
     }
 
-    suspend fun rotateAccount(directUrl: String, token: String) = withContext(Dispatchers.IO) {
-        httpRequest("$directUrl/api/accounts/rotate", method = "POST", token = token, jsonBody = JSONObject())
+    suspend fun pixiiAccountAction(cfg: ConnConfig, directUrl: String?, operation: String, accountId: String? = null) =
+        withContext(Dispatchers.IO) {
+            if (directUrl != null) {
+                when (operation) {
+                    "rotate" -> httpRequest("$directUrl/api/accounts/rotate", method = "POST", token = cfg.token, jsonBody = JSONObject())
+                    "remove_used" -> httpRequest("$directUrl/api/accounts/delete-used", method = "POST", token = cfg.token, jsonBody = JSONObject().put("confirm", true))
+                    "delete" -> httpRequest("$directUrl/api/accounts/delete", method = "POST", token = cfg.token, jsonBody = JSONObject().put("id", accountId))
+                    "mark_unused" -> httpRequest(
+                        "$directUrl/api/accounts/update",
+                        method = "POST",
+                        token = cfg.token,
+                        jsonBody = JSONObject().put("id", accountId).put("status", "ready").put("enabled", true).put("lastError", JSONObject.NULL),
+                    )
+                    "mark_used" -> httpRequest(
+                        "$directUrl/api/accounts/update",
+                        method = "POST",
+                        token = cfg.token,
+                        jsonBody = JSONObject().put("id", accountId).put("status", "used"),
+                    )
+                }
+            } else {
+                when (operation) {
+                    "rotate" -> callBridge(cfg, "accounts_rotate")
+                    else -> callBridge(cfg, "accounts_action", JSONObject().put("operation", operation).put("id", accountId ?: ""))
+                }
+            }
+        }
+
+    suspend fun selectInstagramAccount(cfg: ConnConfig, directUrl: String?, igUserId: String) = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("igUserId", igUserId)
+        if (directUrl != null) {
+            httpRequest("$directUrl/api/instagram/accounts/select", method = "POST", token = cfg.token, jsonBody = body)
+        } else {
+            callBridge(cfg, "ig_select", body)
+        }
+    }
+
+    suspend fun connectInstagramAccount(directUrl: String, token: String, igToken: String, igUserIdHint: String = ""): String =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().put("token", igToken.trim())
+            if (igUserIdHint.isNotBlank()) body.put("igUserId", igUserIdHint.trim())
+            val res = httpRequest("$directUrl/api/instagram/connect", method = "POST", token = token, jsonBody = body, readTimeoutMs = 30_000)
+            val user = res.optString("username").takeIf { it.isNotBlank() && it != "null" }
+            if (user != null) "Connected @$user" else "Instagram account connected"
+        }
+
+    suspend fun removeInstagramAccount(directUrl: String, token: String, igUserId: String) = withContext(Dispatchers.IO) {
+        httpRequest("$directUrl/api/instagram/disconnect", method = "POST", token = token, jsonBody = JSONObject().put("igUserId", igUserId))
     }
 
     suspend fun runCloudAutoDmCheck(cfg: ConnConfig): String = withContext(Dispatchers.IO) {
@@ -355,6 +615,21 @@ class StudioClient {
         return buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
+                val stepsArr = o.optJSONArray("steps")
+                val parsedSteps = buildList {
+                    if (stepsArr != null) {
+                        for (s in 0 until stepsArr.length()) {
+                            val st = stepsArr.optJSONObject(s) ?: continue
+                            add(
+                                JobStepItem(
+                                    id = st.optString("id", "step_$s"),
+                                    label = st.optString("label", "Working"),
+                                    state = st.optString("state", "pending"),
+                                ),
+                            )
+                        }
+                    }
+                }
                 add(
                     JobItem(
                         id = o.optString("id", ""),
@@ -364,10 +639,102 @@ class StudioClient {
                         fileCount = o.optInt("fileCount", 0),
                         accountLabel = o.optString("accountLabel").takeIf { it.isNotBlank() && it != "null" },
                         error = o.optString("error").takeIf { it.isNotBlank() && it != "null" },
+                        steps = parsedSteps,
+                        startedAt = o.optString("startedAt").takeIf { it.isNotBlank() && it != "null" },
+                        finishedAt = o.optString("finishedAt").takeIf { it.isNotBlank() && it != "null" },
+                        runId = o.optString("runId").takeIf { it.isNotBlank() && it != "null" },
+                        verified = if (o.has("verified") && !o.isNull("verified")) o.optBoolean("verified") else null,
                     ),
                 )
             }
         }.reversed()
+    }
+
+    private fun parsePublishJobs(arr: JSONArray?): List<PublishJobItem> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                add(
+                    PublishJobItem(
+                        id = o.optString("id", ""),
+                        runId = o.optString("runId", ""),
+                        asin = o.optString("asin", ""),
+                        mode = o.optString("mode", "carousel"),
+                        phase = o.optString("phase", ""),
+                        stage = o.optString("stage", ""),
+                        username = o.optString("username").takeIf { it.isNotBlank() && it != "null" },
+                        igUserId = o.optString("igUserId").takeIf { it.isNotBlank() && it != "null" },
+                        permalink = o.optString("permalink").takeIf { it.isNotBlank() && it != "null" },
+                        error = o.optString("error").takeIf { it.isNotBlank() && it != "null" },
+                    ),
+                )
+            }
+        }.reversed()
+    }
+
+    private fun parsePixiiAccounts(arr: JSONArray?): List<PixiiAccountItem> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                add(
+                    PixiiAccountItem(
+                        id = o.optString("id", ""),
+                        label = o.optString("label", o.optString("email", "Account")),
+                        email = o.optString("email", ""),
+                        enabled = o.optBoolean("enabled", true),
+                        status = o.optString("status", "ready"),
+                        generations = o.optInt("generations", 0),
+                        lastUsedAt = o.optString("lastUsedAt").takeIf { it.isNotBlank() && it != "null" },
+                        lastError = o.optString("lastError").takeIf { it.isNotBlank() && it != "null" },
+                        sessionExists = o.optBoolean("sessionExists", false),
+                        isNext = o.optBoolean("isNext", false),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseIgAccounts(arr: JSONArray?): List<IgAccountItem> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("igUserId", "")
+                if (id.isBlank()) continue
+                add(
+                    IgAccountItem(
+                        igUserId = id,
+                        username = o.optString("username", "instagram"),
+                        loginType = o.optString("loginType", "instagram"),
+                        active = o.optBoolean("active", false),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseMediaItems(arr: JSONArray?, runId: String): List<MediaFileItem> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val name = o.optString("name", "").ifBlank { continue }
+                val url = o.optString("url", "").ifBlank {
+                    "/api/media?p=${Uri.encode("$runId/$name")}"
+                }
+                add(
+                    MediaFileItem(
+                        name = name,
+                        label = o.optString("label", name),
+                        url = url,
+                        size = o.optLong("size", 0L),
+                        kind = o.optString("kind", ""),
+                    ),
+                )
+            }
+        }
     }
 
     private fun parseRuns(arr: JSONArray?): List<RunItem> {
@@ -375,24 +742,9 @@ class StudioClient {
         return buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val carousels = o.optJSONArray("carousels")
-                val reels = o.optJSONArray("reels")
-                val cFiles = buildList {
-                    if (carousels != null) {
-                        for (j in 0 until carousels.length()) {
-                            val name = carousels.optJSONObject(j)?.optString("name").orEmpty()
-                            if (name.isNotBlank()) add(name)
-                        }
-                    }
-                }
-                val rFiles = buildList {
-                    if (reels != null) {
-                        for (j in 0 until reels.length()) {
-                            val name = reels.optJSONObject(j)?.optString("name").orEmpty()
-                            if (name.isNotBlank()) add(name)
-                        }
-                    }
-                }
+                val runId = o.optString("id", o.optString("runId", ""))
+                val cItems = parseMediaItems(o.optJSONArray("carousels"), runId)
+                val rItems = parseMediaItems(o.optJSONArray("reels"), runId)
                 val pubArr = o.optJSONArray("published")
                 var carPub = false
                 var reelPub = false
@@ -412,50 +764,17 @@ class StudioClient {
                 add(
                     RunItem(
                         asin = o.optString("asin", ""),
-                        runId = o.optString("id", o.optString("runId", "")),
+                        runId = runId,
                         product = o.optString("item").takeIf { it.isNotBlank() && it != "null" },
                         createdAt = o.optString("savedAt", o.optString("generationId", "")),
-                        imageCount = cFiles.size,
-                        reelCount = rFiles.size,
-                        carouselFiles = cFiles,
-                        reelFiles = rFiles,
+                        imageCount = cItems.size,
+                        reelCount = rItems.size,
+                        carouselItems = cItems,
+                        reelItems = rItems,
                         caption = lastCap,
                         carouselPublished = carPub,
                         reelPublished = reelPub,
                         permalink = lastPermalink,
-                    ),
-                )
-            }
-        }
-    }
-
-    private fun parseChat(arr: JSONArray?): List<ChatMsg> {
-        if (arr == null) return emptyList()
-        return buildList {
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val actArr = o.optJSONArray("actions")
-                val actions = buildList {
-                    if (actArr != null) {
-                        for (j in 0 until actArr.length()) {
-                            val a = actArr.optJSONObject(j) ?: continue
-                            add(
-                                ChatActionItem(
-                                    tool = a.optString("tool", ""),
-                                    ok = a.optBoolean("ok", true),
-                                    summary = a.optString("summary", ""),
-                                ),
-                            )
-                        }
-                    }
-                }
-                add(
-                    ChatMsg(
-                        id = o.optString("id", "$i"),
-                        role = o.optString("role", "assistant"),
-                        text = o.optString("text", ""),
-                        createdAt = o.optString("createdAt", ""),
-                        actions = actions,
                     ),
                 )
             }

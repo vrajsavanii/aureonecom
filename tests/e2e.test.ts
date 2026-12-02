@@ -1439,6 +1439,28 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
       const pub1 = JSON.parse(await readFile(path.join(pubBox, "out", "B0PARPUB01", "20261201-100000", "published.json"), "utf8"));
       expect(pub1.length).toBe(2);
       expect(pub1.map((p: any) => p.mode).sort()).toEqual(["carousel", "reel"]);
+
+      // 4. Multi-IG accounts list & 1-button autoCaption publish with target igUserId
+      const igAccList = await (await fetch(`${base}/api/instagram/accounts`)).json();
+      expect(igAccList.accounts.length).toBeGreaterThanOrEqual(1);
+      const pickedIgId = igAccList.accounts[0].igUserId;
+      const runInfo = (await (await fetch(`${base}/api/results`)).json()).find((r: any) => r.asin === "B0PARPUB01");
+      const autoCapPubRes = await fetch(`${base}/api/instagram/publish`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId: runInfo.id,
+          asin: "B0PARPUB01",
+          mode: "reel",
+          files: [runInfo.reels[0].name],
+          caption: "",
+          autoCaption: true,
+          igUserId: pickedIgId,
+        }),
+      });
+      expect(autoCapPubRes.status).toBe(200);
+      const autoCapJson = await autoCapPubRes.json();
+      expect(autoCapJson.mediaId).toBeTruthy();
     } finally {
       await browser.close();
       proc.kill();
@@ -1737,13 +1759,23 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
       await page.click("#dmClearLogsBtn");
       await page.waitForFunction(() => document.getElementById("dmLogCount")?.textContent === "0");
 
-      // 5. Mobile APK discovery & remote proxy security check
+      // 5. Mobile APK discovery, IG accounts endpoint, & remote proxy security check
       const mobInfoRes = await fetch(`${base}/api/mobile/info`);
       expect(mobInfoRes.status).toBe(200);
       const mobInfo = await mobInfoRes.json();
       expect(mobInfo.pcOnline).toBe(true);
       const mobOverRes = await fetch(`${base}/api/mobile/overview`);
       expect(mobOverRes.status).toBe(200);
+      const mobOver = await mobOverRes.json();
+      expect(Array.isArray(mobOver.igAccounts?.accounts)).toBe(true);
+      const igAccsRes = await fetch(`${base}/api/instagram/accounts`);
+      expect(igAccsRes.status).toBe(200);
+      const igSelBad = await fetch(`${base}/api/instagram/accounts/select`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(igSelBad.status).toBe(400);
       const proxiedDenied = await fetch(`${base}/api/mobile/overview`, { headers: { "cf-connecting-ip": "8.8.8.8" } });
       expect(proxiedDenied.status).toBe(401);
     } finally {

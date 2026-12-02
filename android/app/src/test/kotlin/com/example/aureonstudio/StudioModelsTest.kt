@@ -1,6 +1,7 @@
 package com.example.aureonstudio
 
 import com.example.aureonstudio.data.ConnConfig
+import com.example.aureonstudio.data.LocalChatStore
 import com.example.aureonstudio.data.RouteMode
 import com.example.aureonstudio.data.StudioClient
 import org.junit.Assert.assertEquals
@@ -12,8 +13,8 @@ class StudioModelsTest {
         val cfg = ConnConfig()
         assertEquals("https://aureon-autodm.aureonecom.workers.dev", cfg.cloudUrl)
         assertEquals("", cfg.token)
-        assertEquals("PC Direct (Wi-Fi)", RouteMode.DIRECT_LAN.label)
-        assertEquals("PC Tunnel (Cloudflare)", RouteMode.DIRECT_TUNNEL.label)
+        assertEquals("Wi-Fi Direct", RouteMode.DIRECT_LAN.label)
+        assertEquals("Cloudflare Tunnel", RouteMode.DIRECT_TUNNEL.label)
     }
 
     @Test
@@ -31,5 +32,11 @@ class StudioModelsTest {
             ),
         )
         assertEquals(Triple(0, 0, 0), StudioClient.resolvePoolCounts(null, null, null))
+    }
+
+    @Test
+    fun derivesChatThreadTitlesCleanly() {
+        assertEquals("generate B0HS9XKTQT", LocalChatStore.deriveTitle("  generate   B0HS9XKTQT "))
+        assertEquals("Generate and post reel for B0HS…", LocalChatStore.deriveTitle("Generate and post reel for B0HS9XKTQT onto @aurnecom"))
     }
 }

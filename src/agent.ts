@@ -49,6 +49,7 @@ export type StudioSnapshot = {
   progress: { phase: string; item: string | null; note: string; runId: string | null };
   accounts: PublicPoolSnapshot;
   instagram: { connected: boolean; username: string | null; igUserId: string | null; brand: string; error: string | null };
+  igAccounts?: Array<{ igUserId: string; username: string; active: boolean }>;
   library: StudioLibraryItem[];
   scrapes: Array<{ asin: string; title: string; brand: string | null; price: number | null; currency: string | null }>;
 };
@@ -115,6 +116,7 @@ export type AgentDeps = {
     caption?: string;
     useApify?: boolean;
     music?: CarouselMusicOption | null;
+    targetAccount?: string;
   }) => Promise<{ runId: string; asin: string; published: PublishResult[]; captions: CaptionResult[] }>;
   publishBatch?: (input: {
     asins?: string[];
@@ -122,6 +124,7 @@ export type AgentDeps = {
     concurrency?: number;
     music?: CarouselMusicOption | null;
     useApify?: boolean;
+    targetAccount?: string;
   }) => Promise<{
     queuedCount: number;
     skipped: Array<{ asin: string; reason: string }>;
@@ -132,6 +135,7 @@ export type AgentDeps = {
     publishModes: PublishMode[];
     country?: string;
     prompt?: string;
+    targetAccount?: string;
   }) => Promise<
     | { stage: "published_existing"; runId: string; asin: string; published: PublishResult[] }
     | { stage: "started_background"; asin: string; accountLabel: string | null; publishModes: PublishMode[] }
@@ -251,6 +255,7 @@ const AGENT_TOOLS: ToolSpec[] = [
           description: "Which Instagram formats to post. Default ['carousel'] unless user asks for reel or both.",
         },
         caption: { type: "string", description: "Optional custom caption; leave omitted to auto-generate AI caption from Apify" },
+        targetAccount: { type: "string", description: "Optional connected Instagram @username or igUserId to publish onto instead of default" },
         instrumentalPreset: {
           type: "string",
           enum: ["lofi-chill", "warm-piano", "ambient-zen", "upbeat-acoustic"],
@@ -312,6 +317,7 @@ const AGENT_TOOLS: ToolSpec[] = [
         },
         country: { type: "string" },
         prompt: { type: "string" },
+        targetAccount: { type: "string", description: "Optional connected Instagram @username or igUserId to publish onto instead of default" },
       },
       required: ["asin", "publishModes"],
     },
@@ -395,6 +401,7 @@ function summarizeSnapshot(s: StudioSnapshot) {
     running: s.running,
     progress: s.progress,
     instagram: s.instagram.connected ? `@${s.instagram.username} (connected)` : `Disconnected (${s.instagram.error ?? "no token"})`,
+    instagramAccounts: s.igAccounts ?? [],
     pixiiPool: {
       total: s.accounts.total,
       used: s.accounts.usedCount,
@@ -537,11 +544,13 @@ export async function executeAgentTool(
         const modes = normalizeModes(args.modes);
         const presetId = typeof args.instrumentalPreset === "string" && args.instrumentalPreset.trim() ? args.instrumentalPreset.trim() : null;
         const delivery = args.musicDelivery === "slideshow_reel" ? "slideshow_reel" : "carousel_slide1";
+        const targetAccount = typeof args.targetAccount === "string" && args.targetAccount.trim() ? args.targetAccount.trim() : undefined;
         const res = await deps.publishAsin({
           asin,
           modes,
           caption: typeof args.caption === "string" ? args.caption : undefined,
           useApify: true,
+          ...(targetAccount ? { targetAccount } : {}),
           ...(presetId ? { music: { source: "preset", presetId, delivery } } : {}),
         });
         return {
@@ -558,10 +567,12 @@ export async function executeAgentTool(
         const modes = normalizeModes(args.modes);
         const presetId = typeof args.instrumentalPreset === "string" && args.instrumentalPreset.trim() ? args.instrumentalPreset.trim() : null;
         const delivery = args.musicDelivery === "slideshow_reel" ? "slideshow_reel" : "carousel_slide1";
+        const targetAccount = typeof args.targetAccount === "string" && args.targetAccount.trim() ? args.targetAccount.trim() : undefined;
         const res = await deps.publishBatch({
           asins,
           modes,
           concurrency: typeof args.concurrency === "number" ? args.concurrency : undefined,
+          ...(targetAccount ? { targetAccount } : {}),
           ...(presetId ? { music: { source: "preset", presetId, delivery } } : {}),
           useApify: true,
         });
@@ -574,11 +585,13 @@ export async function executeAgentTool(
       case "run_asin_pipeline": {
         const asin = normalizeAsin(args.asin);
         const publishModes = normalizeModes(args.publishModes);
+        const targetAccount = typeof args.targetAccount === "string" && args.targetAccount.trim() ? args.targetAccount.trim() : undefined;
         const res = await deps.runPipeline({
           asin,
           publishModes,
           country: typeof args.country === "string" ? args.country : undefined,
           prompt: typeof args.prompt === "string" ? args.prompt : undefined,
+          ...(targetAccount ? { targetAccount } : {}),
         });
         return {
           ok: true,
@@ -898,6 +911,8 @@ async function runDeterministicFallback(
 
     if (wantsPost) {
       const modes = parseModesFromText(trimmed);
+      const targetMatch = /(?:^|\s)@([A-Za-z0-9._]{2,40})\b/.exec(trimmed);
+      const targetAccount = targetMatch ? targetMatch[1] : undefined;
       if (allAsins.length > 1 && deps.publishBatch) {
         const wantsMusic = /\b(instrumental|music|song|lofi|piano|ambient)\b/.test(lower);
         const r = await executeAgentTool(
@@ -905,6 +920,7 @@ async function runDeterministicFallback(
           {
             asins: allAsins,
             modes,
+            ...(targetAccount ? { targetAccount } : {}),
             ...(wantsMusic ? { instrumentalPreset: "lofi-chill", musicDelivery: "carousel_slide1" } : {}),
           },
           deps,
@@ -912,7 +928,11 @@ async function runDeterministicFallback(
         actions.push({ tool: "publish_parallel_batch", summary: r.summary, ok: r.ok });
         return { text: r.summary, actions };
       }
-      const r = await executeAgentTool("run_asin_pipeline", { asin, publishModes: modes }, deps);
+      const r = await executeAgentTool(
+        "run_asin_pipeline",
+        { asin, publishModes: modes, ...(targetAccount ? { targetAccount } : {}) },
+        deps,
+      );
       actions.push({ tool: "run_asin_pipeline", summary: r.summary, ok: r.ok });
       if (!r.ok) return { text: r.summary, actions };
       const d = r.data as Record<string, any>;
