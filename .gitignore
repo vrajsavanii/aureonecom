@@ -19,3 +19,4 @@ cloudflare/.wrangler/
 cloudflare/dist/
 cloudflare/node_modules/
 *.apk
+!Aureon-Studio.apk
