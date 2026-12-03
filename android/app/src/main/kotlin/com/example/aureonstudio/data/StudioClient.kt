@@ -135,8 +135,11 @@ object MediaLoader {
 
     fun cachedBitmap(key: String): Bitmap? = bitmapCache.get(key)
 
-    suspend fun loadBitmap(pcUrl: String, relUrl: String, token: String): Bitmap? = withContext(Dispatchers.IO) {
-        val fullUrl = StudioClient.resolveMediaUrl(pcUrl, relUrl, token = null)
+    suspend fun loadBitmap(pcUrl: String?, relUrl: String, token: String): Bitmap? = withContext(Dispatchers.IO) {
+        val cleanRel = relUrl.trim()
+        val isAbsolute = cleanRel.startsWith("http://") || cleanRel.startsWith("https://")
+        if (!isAbsolute && pcUrl.isNullOrBlank()) return@withContext null
+        val fullUrl = StudioClient.resolveMediaUrl(pcUrl, cleanRel, token = null)
         bitmapCache.get(fullUrl)?.let { return@withContext it }
 
         runCatching {
@@ -144,7 +147,7 @@ object MediaLoader {
                 requestMethod = "GET"
                 connectTimeout = 5_000
                 readTimeout = 15_000
-                if (token.isNotBlank()) setRequestProperty("Authorization", "Bearer $token")
+                if (!isAbsolute && token.isNotBlank()) setRequestProperty("Authorization", "Bearer $token")
             }
             try {
                 if (conn.responseCode !in 200..299) return@runCatching null
@@ -169,6 +172,8 @@ data class CloudProbeResult(
     val pcOnlineFromCloud: Boolean,
     val cloudHealth: CloudHealthSummary,
     val fallbackSnapshot: StudioOverview?,
+    val cloudStudioEnabled: Boolean = false,
+    val hasGithubRunner: Boolean = false,
 )
 
 class StudioClient {
@@ -214,9 +219,11 @@ class StudioClient {
             }.getOrDefault(1 to "1.0")
         }
 
-        internal fun resolveMediaUrl(pcUrl: String, relUrl: String, token: String?): String {
-            val base = pcUrl.trim().trimEnd('/')
-            val pathPart = if (relUrl.startsWith("/")) relUrl else "/$relUrl"
+        internal fun resolveMediaUrl(pcUrl: String?, relUrl: String, token: String?): String {
+            val clean = relUrl.trim()
+            if (clean.startsWith("http://") || clean.startsWith("https://")) return clean
+            val base = (pcUrl ?: "").trim().trimEnd('/')
+            val pathPart = if (clean.startsWith("/")) clean else "/$clean"
             if (token.isNullOrBlank()) return "$base$pathPart"
             val sep = if (pathPart.contains("?")) "&" else "?"
             return "$base$pathPart${sep}token=${Uri.encode(token.trim())}"
@@ -382,6 +389,8 @@ class StudioClient {
         )
 
         val cloudVer = parseAppVersion(ep?.optJSONObject("appVersion"), source = "Cloudflare")
+        val cloudStudioEnabled = json.optBoolean("cloudStudioEnabled", false)
+        val hasGithubRunner = json.optBoolean("hasGithubRunner", false)
         val snapObj = ep?.optJSONObject("snapshot")
         val fallback = if (pcOnline && snapObj != null) {
             val poolObj = snapObj.optJSONObject("pool")
@@ -389,6 +398,8 @@ class StudioClient {
             val igAccObj = snapObj.optJSONObject("igAccounts")
             StudioOverview(
                 pcOnline = true,
+                cloudStudioEnabled = cloudStudioEnabled,
+                hasGithubRunner = hasGithubRunner,
                 routeMode = RouteMode.CLOUD_BRIDGE,
                 igUsername = ep.optString("igUsername").takeIf { it.isNotBlank() && it != "null" },
                 igUserId = igObj?.optString("igUserId")?.takeIf { it.isNotBlank() && it != "null" },
@@ -410,7 +421,7 @@ class StudioClient {
             null
         }
 
-        CloudProbeResult(nextCfg, pcOnline, summary, fallback)
+        CloudProbeResult(nextCfg, pcOnline, summary, fallback, cloudStudioEnabled, hasGithubRunner)
     }
 
     suspend fun findReachableDirectPcUrl(cfg: ConnConfig): Pair<String, RouteMode>? = withContext(Dispatchers.IO) {
@@ -431,45 +442,64 @@ class StudioClient {
         null
     }
 
+    private fun parseOverviewJson(
+        j: JSONObject,
+        mode: RouteMode,
+        activePcUrl: String?,
+        cloud: CloudHealthSummary,
+    ): StudioOverview {
+        val snap = j.optJSONObject("snapshot")
+        val poolObj = j.optJSONObject("pool")
+        val poolCounts = poolObj?.optJSONObject("counts")
+        val (poolAvailable, poolTotal, poolUsed) = resolvePoolCounts(
+            readyCount = if (poolObj != null && poolObj.has("readyCount")) poolObj.optInt("readyCount", 0) else null,
+            total = if (poolObj != null && poolObj.has("total")) poolObj.optInt("total", 0) else null,
+            usedCount = if (poolObj != null && poolObj.has("usedCount")) poolObj.optInt("usedCount", 0) else null,
+            legacyAvailable = if (poolCounts != null && poolCounts.has("available")) poolCounts.optInt("available", 0) else null,
+            legacyTotal = if (poolCounts != null && poolCounts.has("total")) poolCounts.optInt("total", 0) else null,
+            legacyUsed = if (poolCounts != null && poolCounts.has("used")) poolCounts.optInt("used", 0) else null,
+        )
+        val ig = j.optJSONObject("ig")
+        val igAccObj = j.optJSONObject("igAccounts")
+        val chatObj = j.optJSONObject("chat")
+        val pcOnline = if (activePcUrl != null) true else j.optBoolean("pcOnline", false)
+        return StudioOverview(
+            pcOnline = pcOnline,
+            cloudStudioEnabled = j.optBoolean("cloudStudioEnabled", false),
+            hasGithubRunner = j.optBoolean("hasGithubRunner", false),
+            routeMode = mode,
+            activePcUrl = activePcUrl,
+            igUsername = ig?.optString("username")?.takeIf { it.isNotBlank() && it != "null" },
+            igUserId = ig?.optString("igUserId")?.takeIf { it.isNotBlank() && it != "null" },
+            igConnected = ig?.optBoolean("connected", false) ?: false,
+            igAccounts = parseIgAccounts(igAccObj?.optJSONArray("accounts")),
+            poolAvailable = poolAvailable,
+            poolTotal = poolTotal,
+            poolUsed = poolUsed,
+            pixiiAccounts = parsePixiiAccounts(poolObj?.optJSONArray("accounts")),
+            maxConcurrency = snap?.optInt("concurrency", snap.optInt("maxConcurrency", 5)) ?: 5,
+            jobs = parseJobs(snap?.optJSONArray("jobs")),
+            publishJobs = parsePublishJobs(snap?.optJSONArray("publishJobs")),
+            runs = parseRuns(j.optJSONArray("runs")),
+            serverChat = parseChat(chatObj?.optJSONArray("messages")),
+            chatBusy = chatObj?.optBoolean("busy", false) ?: false,
+            serverLogs = parseServerLogs(j.optJSONArray("logs")),
+            cloud = cloud,
+            latestAppVersion = parseAppVersion(j.optJSONObject("appVersion"), source = mode.label),
+        )
+    }
+
     suspend fun fetchDirectOverview(pcUrl: String, mode: RouteMode, token: String, cloud: CloudHealthSummary): StudioOverview =
         withContext(Dispatchers.IO) {
             val j = httpRequest("$pcUrl/api/mobile/overview", token = token, connectTimeoutMs = 3_000, readTimeoutMs = 10_000)
-            val snap = j.optJSONObject("snapshot")
-            val poolObj = j.optJSONObject("pool")
-            val poolCounts = poolObj?.optJSONObject("counts")
-            val (poolAvailable, poolTotal, poolUsed) = resolvePoolCounts(
-                readyCount = if (poolObj != null && poolObj.has("readyCount")) poolObj.optInt("readyCount", 0) else null,
-                total = if (poolObj != null && poolObj.has("total")) poolObj.optInt("total", 0) else null,
-                usedCount = if (poolObj != null && poolObj.has("usedCount")) poolObj.optInt("usedCount", 0) else null,
-                legacyAvailable = if (poolCounts != null && poolCounts.has("available")) poolCounts.optInt("available", 0) else null,
-                legacyTotal = if (poolCounts != null && poolCounts.has("total")) poolCounts.optInt("total", 0) else null,
-                legacyUsed = if (poolCounts != null && poolCounts.has("used")) poolCounts.optInt("used", 0) else null,
-            )
-            val ig = j.optJSONObject("ig")
-            val igAccObj = j.optJSONObject("igAccounts")
-            val chatObj = j.optJSONObject("chat")
-            StudioOverview(
-                pcOnline = true,
-                routeMode = mode,
-                activePcUrl = pcUrl,
-                igUsername = ig?.optString("username")?.takeIf { it.isNotBlank() && it != "null" },
-                igUserId = ig?.optString("igUserId")?.takeIf { it.isNotBlank() && it != "null" },
-                igConnected = ig?.optBoolean("connected", false) ?: false,
-                igAccounts = parseIgAccounts(igAccObj?.optJSONArray("accounts")),
-                poolAvailable = poolAvailable,
-                poolTotal = poolTotal,
-                poolUsed = poolUsed,
-                pixiiAccounts = parsePixiiAccounts(poolObj?.optJSONArray("accounts")),
-                maxConcurrency = snap?.optInt("concurrency", snap.optInt("maxConcurrency", 5)) ?: 5,
-                jobs = parseJobs(snap?.optJSONArray("jobs")),
-                publishJobs = parsePublishJobs(snap?.optJSONArray("publishJobs")),
-                runs = parseRuns(j.optJSONArray("runs")),
-                serverChat = parseChat(chatObj?.optJSONArray("messages")),
-                chatBusy = chatObj?.optBoolean("busy", false) ?: false,
-                serverLogs = parseServerLogs(j.optJSONArray("logs")),
-                cloud = cloud,
-                latestAppVersion = parseAppVersion(j.optJSONObject("appVersion"), source = mode.label),
-            )
+            parseOverviewJson(j, mode, pcUrl, cloud)
+        }
+
+    suspend fun fetchCloudOverview(cfg: ConnConfig, cloud: CloudHealthSummary): StudioOverview =
+        withContext(Dispatchers.IO) {
+            val base = cfg.cloudUrl.trim().trimEnd('/')
+            val j = httpRequest("$base/api/mobile/overview", token = cfg.token, connectTimeoutMs = 5_000, readTimeoutMs = 12_000)
+            parseOverviewJson(j, RouteMode.CLOUD_STUDIO, null, cloud)
         }
 
     suspend fun callBridge(cfg: ConnConfig, action: String, payload: JSONObject = JSONObject(), waitTimeoutMs: Long = 55_000L): JSONObject =
@@ -491,26 +521,32 @@ class StudioClient {
             throw IllegalStateException("PC timed out via Cloudflare Bridge ($action) — ensure Studio is running.")
         }
 
-    suspend fun sendChat(cfg: ConnConfig, directUrl: String?, message: String): ChatMsg = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("message", message)
-        val res = if (directUrl != null) {
-            httpRequest("$directUrl/api/chat", method = "POST", token = cfg.token, jsonBody = body, readTimeoutMs = 90_000)
-        } else {
-            callBridge(cfg, "chat", body, waitTimeoutMs = 90_000L)
-        }
-        val replyObj = res.optJSONObject("reply")
-        if (replyObj != null) {
-            parseChat(JSONArray().put(replyObj)).firstOrNull()
-                ?: ChatMsg("r_${System.currentTimeMillis()}", "assistant", "Done.", "")
-        } else {
-            ChatMsg("r_${System.currentTimeMillis()}", "assistant", "Done.", "")
-        }
-    }
+    private fun directOrCloudBase(cfg: ConnConfig, directUrl: String?, cloudDirect: Boolean): String? =
+        directUrl ?: if (cloudDirect && cfg.cloudUrl.isNotBlank()) cfg.cloudUrl.trim().trimEnd('/') else null
 
-    suspend fun resetServerChat(cfg: ConnConfig, directUrl: String?) = withContext(Dispatchers.IO) {
+    suspend fun sendChat(cfg: ConnConfig, directUrl: String?, message: String, cloudDirect: Boolean = false): ChatMsg =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().put("message", message)
+            val base = directOrCloudBase(cfg, directUrl, cloudDirect)
+            val res = if (base != null) {
+                httpRequest("$base/api/chat", method = "POST", token = cfg.token, jsonBody = body, readTimeoutMs = 90_000)
+            } else {
+                callBridge(cfg, "chat", body, waitTimeoutMs = 90_000L)
+            }
+            val replyObj = res.optJSONObject("reply")
+            if (replyObj != null) {
+                parseChat(JSONArray().put(replyObj)).firstOrNull()
+                    ?: ChatMsg("r_${System.currentTimeMillis()}", "assistant", "Done.", "")
+            } else {
+                ChatMsg("r_${System.currentTimeMillis()}", "assistant", "Done.", "")
+            }
+        }
+
+    suspend fun resetServerChat(cfg: ConnConfig, directUrl: String?, cloudDirect: Boolean = false) = withContext(Dispatchers.IO) {
         runCatching {
-            if (directUrl != null) {
-                httpRequest("$directUrl/api/chat/reset", method = "POST", token = cfg.token, jsonBody = JSONObject())
+            val base = directOrCloudBase(cfg, directUrl, cloudDirect)
+            if (base != null) {
+                httpRequest("$base/api/chat/reset", method = "POST", token = cfg.token, jsonBody = JSONObject())
             } else if (cfg.token.isNotBlank() && cfg.cloudUrl.isNotBlank()) {
                 callBridge(cfg, "chat_reset", JSONObject(), waitTimeoutMs = 15_000L)
             }
@@ -524,6 +560,7 @@ class StudioClient {
         country: String,
         prompt: String,
         concurrency: Int,
+        cloudDirect: Boolean = false,
     ): String = withContext(Dispatchers.IO) {
         val body = JSONObject()
             .put("asins", JSONArray(asins))
@@ -531,13 +568,24 @@ class StudioClient {
             .put("prompt", prompt)
             .put("concurrency", concurrency)
             .put("autoVerify", true)
-        val res = if (directUrl != null) {
-            httpRequest("$directUrl/api/run", method = "POST", token = cfg.token, jsonBody = body, readTimeoutMs = 20_000)
-        } else {
-            callBridge(cfg, "generate", body)
+        val res = when {
+            directUrl != null -> {
+                httpRequest("$directUrl/api/run", method = "POST", token = cfg.token, jsonBody = body, readTimeoutMs = 20_000)
+            }
+            cloudDirect -> {
+                val base = cfg.cloudUrl.trim().trimEnd('/')
+                httpRequest("$base/api/cloud/generate", method = "POST", token = cfg.token, jsonBody = body, readTimeoutMs = 25_000)
+            }
+            else -> {
+                callBridge(cfg, "generate", body)
+            }
         }
         val enq = res.optJSONArray("enqueued")?.length() ?: asins.size
-        "Started $enq generation job(s) (${asins.joinToString(", ")})"
+        if (directUrl == null && cloudDirect) {
+            "Dispatched $enq ASIN(s) to GitHub Cloud Runner (${asins.joinToString(", ")})"
+        } else {
+            "Started $enq generation job(s) (${asins.joinToString(", ")})"
+        }
     }
 
     suspend fun publishOneButton(
@@ -549,6 +597,7 @@ class StudioClient {
         targetUsername: String?,
         musicPresetId: String,
         customCaption: String?,
+        cloudDirect: Boolean = false,
     ): String = withContext(Dispatchers.IO) {
         val files = if (mode == "reel") run.reelFiles.take(1) else run.carouselFiles.take(10)
         if (files.isEmpty()) throw IllegalStateException("No ${if (mode == "reel") "video reels" else "carousel images"} found in ${run.runId}")
@@ -566,8 +615,9 @@ class StudioClient {
         if (mode == "carousel" && musicPresetId != "none") {
             body.put("music", JSONObject().put("source", "preset").put("presetId", musicPresetId).put("delivery", "slideshow_reel"))
         }
-        val res = if (directUrl != null) {
-            httpRequest("$directUrl/api/instagram/publish", method = "POST", token = cfg.token, jsonBody = body, readTimeoutMs = 30_000)
+        val base = directOrCloudBase(cfg, directUrl, cloudDirect)
+        val res = if (base != null) {
+            httpRequest("$base/api/instagram/publish", method = "POST", token = cfg.token, jsonBody = body, readTimeoutMs = 30_000)
         } else {
             callBridge(cfg, "publish", body)
         }
@@ -575,53 +625,63 @@ class StudioClient {
         res.optJSONObject("job")?.optString("stage")?.ifBlank { null } ?: "Queued ${run.asin} ($mode)$accLabel"
     }
 
-    suspend fun addAccountsBulk(cfg: ConnConfig, directUrl: String?, lines: String): String = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("bulk", lines)
-        val res = if (directUrl != null) {
-            httpRequest("$directUrl/api/accounts", method = "POST", token = cfg.token, jsonBody = body)
-        } else {
-            callBridge(cfg, "accounts_bulk", JSONObject().put("text", lines))
-        }
-        val added = if (res.has("added")) res.optInt("added", 0) else -1
-        if (added >= 0) "Added $added Pixii account(s)" else "Updated Pixii account pool"
-    }
-
-    suspend fun pixiiAccountAction(cfg: ConnConfig, directUrl: String?, operation: String, accountId: String? = null) =
+    suspend fun addAccountsBulk(cfg: ConnConfig, directUrl: String?, lines: String, cloudDirect: Boolean = false): String =
         withContext(Dispatchers.IO) {
-            if (directUrl != null) {
-                when (operation) {
-                    "rotate" -> httpRequest("$directUrl/api/accounts/rotate", method = "POST", token = cfg.token, jsonBody = JSONObject())
-                    "remove_used" -> httpRequest("$directUrl/api/accounts/delete-used", method = "POST", token = cfg.token, jsonBody = JSONObject().put("confirm", true))
-                    "delete" -> httpRequest("$directUrl/api/accounts/delete", method = "POST", token = cfg.token, jsonBody = JSONObject().put("id", accountId))
-                    "mark_unused" -> httpRequest(
-                        "$directUrl/api/accounts/update",
-                        method = "POST",
-                        token = cfg.token,
-                        jsonBody = JSONObject().put("id", accountId).put("status", "ready").put("enabled", true).put("lastError", JSONObject.NULL),
-                    )
-                    "mark_used" -> httpRequest(
-                        "$directUrl/api/accounts/update",
-                        method = "POST",
-                        token = cfg.token,
-                        jsonBody = JSONObject().put("id", accountId).put("status", "used"),
-                    )
-                }
+            val body = JSONObject().put("bulk", lines)
+            val base = directOrCloudBase(cfg, directUrl, cloudDirect)
+            val res = if (base != null) {
+                httpRequest("$base/api/accounts", method = "POST", token = cfg.token, jsonBody = body)
             } else {
-                when (operation) {
-                    "rotate" -> callBridge(cfg, "accounts_rotate")
-                    else -> callBridge(cfg, "accounts_action", JSONObject().put("operation", operation).put("id", accountId ?: ""))
-                }
+                callBridge(cfg, "accounts_bulk", JSONObject().put("text", lines))
+            }
+            val added = if (res.has("added")) res.optInt("added", 0) else -1
+            if (added >= 0) "Added $added Pixii account(s)" else "Updated Pixii account pool"
+        }
+
+    suspend fun pixiiAccountAction(
+        cfg: ConnConfig,
+        directUrl: String?,
+        operation: String,
+        accountId: String? = null,
+        cloudDirect: Boolean = false,
+    ) = withContext(Dispatchers.IO) {
+        val base = directOrCloudBase(cfg, directUrl, cloudDirect)
+        if (base != null) {
+            when (operation) {
+                "rotate" -> httpRequest("$base/api/accounts/rotate", method = "POST", token = cfg.token, jsonBody = JSONObject())
+                "remove_used" -> httpRequest("$base/api/accounts/delete-used", method = "POST", token = cfg.token, jsonBody = JSONObject().put("confirm", true))
+                "delete" -> httpRequest("$base/api/accounts/delete", method = "POST", token = cfg.token, jsonBody = JSONObject().put("id", accountId))
+                "mark_unused" -> httpRequest(
+                    "$base/api/accounts/update",
+                    method = "POST",
+                    token = cfg.token,
+                    jsonBody = JSONObject().put("id", accountId).put("status", "ready").put("enabled", true).put("lastError", JSONObject.NULL),
+                )
+                "mark_used" -> httpRequest(
+                    "$base/api/accounts/update",
+                    method = "POST",
+                    token = cfg.token,
+                    jsonBody = JSONObject().put("id", accountId).put("status", "used"),
+                )
+            }
+        } else {
+            when (operation) {
+                "rotate" -> callBridge(cfg, "accounts_rotate")
+                else -> callBridge(cfg, "accounts_action", JSONObject().put("operation", operation).put("id", accountId ?: ""))
             }
         }
-
-    suspend fun selectInstagramAccount(cfg: ConnConfig, directUrl: String?, igUserId: String) = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("igUserId", igUserId)
-        if (directUrl != null) {
-            httpRequest("$directUrl/api/instagram/accounts/select", method = "POST", token = cfg.token, jsonBody = body)
-        } else {
-            callBridge(cfg, "ig_select", body)
-        }
     }
+
+    suspend fun selectInstagramAccount(cfg: ConnConfig, directUrl: String?, igUserId: String, cloudDirect: Boolean = false) =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().put("igUserId", igUserId)
+            val base = directOrCloudBase(cfg, directUrl, cloudDirect)
+            if (base != null) {
+                httpRequest("$base/api/instagram/accounts/select", method = "POST", token = cfg.token, jsonBody = body)
+            } else {
+                callBridge(cfg, "ig_select", body)
+            }
+        }
 
     suspend fun connectInstagramAccount(directUrl: String, token: String, igToken: String, igUserIdHint: String = ""): String =
         withContext(Dispatchers.IO) {

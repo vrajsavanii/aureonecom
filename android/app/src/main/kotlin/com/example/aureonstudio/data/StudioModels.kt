@@ -4,6 +4,7 @@ enum class RouteMode(val label: String) {
     DIRECT_LAN("Wi-Fi Direct"),
     DIRECT_TUNNEL("Cloudflare Tunnel"),
     CLOUD_BRIDGE("Cloudflare Bridge"),
+    CLOUD_STUDIO("Cloud Mode · No PC"),
     CLOUD_ONLY("PC Offline · Cloud Only"),
     DISCONNECTED("Not Paired"),
 }
@@ -172,6 +173,8 @@ data class UpdateDownloadState(
 
 data class StudioOverview(
     val pcOnline: Boolean = false,
+    val cloudStudioEnabled: Boolean = false,
+    val hasGithubRunner: Boolean = false,
     val routeMode: RouteMode = RouteMode.DISCONNECTED,
     val activePcUrl: String? = null,
     val igUsername: String? = null,
@@ -191,4 +194,7 @@ data class StudioOverview(
     val serverLogs: List<ServerLogItem> = emptyList(),
     val cloud: CloudHealthSummary = CloudHealthSummary(),
     val latestAppVersion: AppVersionInfo? = null,
-)
+) {
+    val canOperateStudio: Boolean
+        get() = pcOnline || cloudStudioEnabled
+}

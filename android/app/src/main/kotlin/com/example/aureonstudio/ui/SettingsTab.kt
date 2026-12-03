@@ -74,8 +74,8 @@ fun SettingsTab(ui: AppUiState, vm: MainViewModel) {
             SettingsMenuRow(
                 title = "Connection & Pairing",
                 subtitle = "Route: ${ui.overview.routeMode.label}",
-                badge = if (ui.config.token.isNotBlank()) "Paired" else "Pair PC",
-                highlighted = ui.overview.pcOnline,
+                badge = if (ui.config.token.isNotBlank()) "Paired" else "Pair Studio",
+                highlighted = ui.overview.canOperateStudio,
                 onClick = { activeModal = SettingsModal.CONNECTION },
             )
         }
@@ -180,7 +180,7 @@ private fun PixiiPoolModal(ui: AppUiState, vm: MainViewModel, onDismiss: () -> U
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = if (ui.overview.pcOnline) "No accounts in this view." else "Connect to PC to load full account pool.",
+                    text = if (ui.overview.canOperateStudio) "No accounts in this view." else "Connect to Cloudflare or PC to load account pool.",
                     color = AureonMuted,
                     fontSize = 12.5.sp,
                     modifier = Modifier.padding(14.dp),
@@ -242,21 +242,21 @@ private fun PixiiPoolModal(ui: AppUiState, vm: MainViewModel, onDismiss: () -> U
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = { showBulkAdd = true },
-                enabled = ui.overview.pcOnline,
+                enabled = ui.overview.canOperateStudio,
                 colors = ButtonDefaults.buttonColors(containerColor = AureonPrimary, contentColor = Color.White),
                 modifier = Modifier.weight(1f),
             ) { Text("+ Add Mails", fontSize = 12.5.sp) }
 
             OutlinedButton(
                 onClick = { vm.pixiiAction("rotate", labelNotice = "Rotated to next Pixii account") },
-                enabled = ui.overview.pcOnline,
+                enabled = ui.overview.canOperateStudio,
                 border = BorderStroke(1.dp, AureonLine),
             ) { Text("Rotate", color = AureonPrimary, fontSize = 12.5.sp) }
 
             if (usedList.isNotEmpty()) {
                 OutlinedButton(
                     onClick = { vm.pixiiAction("remove_used", labelNotice = "Removed used Pixii accounts") },
-                    enabled = ui.overview.pcOnline,
+                    enabled = ui.overview.canOperateStudio,
                     border = BorderStroke(1.dp, AureonLine),
                 ) { Text("Clean Used", color = AureonPrimary, fontSize = 12.5.sp) }
             }
@@ -378,6 +378,7 @@ private fun InstagramAccountsModal(ui: AppUiState, vm: MainViewModel, onDismiss:
             emptyList()
         }
 
+        val canDirectOrCloudIg = ui.overview.activePcUrl != null || (!ui.overview.pcOnline && ui.overview.cloudStudioEnabled)
         if (list.isEmpty()) {
             Text("No Instagram accounts connected yet.", color = AureonMuted, fontSize = 13.sp)
         } else {
@@ -389,7 +390,7 @@ private fun InstagramAccountsModal(ui: AppUiState, vm: MainViewModel, onDismiss:
                         border = BorderStroke(1.dp, if (acc.active) AureonSecondary else AureonLine),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(enabled = ui.overview.pcOnline && !acc.active && acc.igUserId.isNotBlank()) {
+                            .clickable(enabled = ui.overview.canOperateStudio && !acc.active && acc.igUserId.isNotBlank()) {
                                 vm.selectInstagramAccount(acc.igUserId, acc.username)
                             },
                     ) {
@@ -407,7 +408,7 @@ private fun InstagramAccountsModal(ui: AppUiState, vm: MainViewModel, onDismiss:
                                 )
                             }
                             if (acc.active) StatusPill(text = "Active", highlighted = true)
-                            if (ui.overview.activePcUrl != null && acc.igUserId.isNotBlank()) {
+                            if (canDirectOrCloudIg && acc.igUserId.isNotBlank()) {
                                 IconButton(
                                     onClick = { vm.removeInstagramAccount(acc.igUserId, acc.username) },
                                     modifier = Modifier.size(32.dp),
@@ -423,12 +424,12 @@ private fun InstagramAccountsModal(ui: AppUiState, vm: MainViewModel, onDismiss:
 
         Button(
             onClick = { showAddToken = true },
-            enabled = ui.overview.activePcUrl != null,
+            enabled = canDirectOrCloudIg,
             colors = ButtonDefaults.buttonColors(containerColor = AureonPrimary, contentColor = Color.White),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(
-                if (ui.overview.activePcUrl != null) "+ Connect Instagram Token" else "Connect via Wi-Fi or Tunnel to Link Account",
+                if (canDirectOrCloudIg) "+ Connect Instagram Token" else "Connect via Cloud Mode, Wi-Fi, or Tunnel",
                 fontSize = 13.sp,
             )
         }

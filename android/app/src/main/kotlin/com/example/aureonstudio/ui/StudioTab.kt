@@ -116,13 +116,17 @@ fun StudioTab(ui: AppUiState, vm: MainViewModel) {
                         vm.generateAsins(asinText, country, promptText, concurrency)
                         asinText = ""
                     },
-                    enabled = ui.overview.pcOnline && ui.busyAction == null,
+                    enabled = ui.overview.canOperateStudio && ui.busyAction == null,
                     colors = ButtonDefaults.buttonColors(containerColor = AureonPrimary, contentColor = Color.White),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.fillMaxWidth().height(46.dp),
                 ) {
                     Text(
-                        if (ui.overview.pcOnline) "Start Real-Time Generation" else "PC Offline — Connect Studio First",
+                        when {
+                            ui.overview.pcOnline -> "Start Real-Time Generation"
+                            ui.overview.cloudStudioEnabled -> "Start Cloud Generation (No PC)"
+                            else -> "Offline — Connect Cloudflare in Settings"
+                        },
                         fontWeight = FontWeight.SemiBold,
                     )
                 }

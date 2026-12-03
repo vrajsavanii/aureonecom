@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.aureonstudio.data.MediaLoader
+import com.example.aureonstudio.data.StudioClient
 import com.example.aureonstudio.ui.theme.*
 
 object AppIcons {
@@ -243,10 +244,11 @@ fun RemoteMediaImage(
     contentScale: ContentScale = ContentScale.Crop,
     fallback: @Composable BoxScope.() -> Unit = {},
 ) {
+    val isAbsolute = !relUrl.isNullOrBlank() && (relUrl.trim().startsWith("http://") || relUrl.trim().startsWith("https://"))
     var bitmap by remember(pcUrl, relUrl, token) {
         mutableStateOf<Bitmap?>(
-            if (pcUrl != null && relUrl != null) {
-                MediaLoader.cachedBitmap("${pcUrl.trimEnd('/')}${if (relUrl.startsWith("/")) relUrl else "/$relUrl"}")
+            if (!relUrl.isNullOrBlank() && (isAbsolute || !pcUrl.isNullOrBlank())) {
+                MediaLoader.cachedBitmap(StudioClient.resolveMediaUrl(pcUrl, relUrl, token = null))
             } else {
                 null
             },
@@ -254,7 +256,7 @@ fun RemoteMediaImage(
     }
 
     LaunchedEffect(pcUrl, relUrl, token) {
-        if (bitmap == null && !pcUrl.isNullOrBlank() && !relUrl.isNullOrBlank()) {
+        if (bitmap == null && !relUrl.isNullOrBlank() && (isAbsolute || !pcUrl.isNullOrBlank())) {
             bitmap = MediaLoader.loadBitmap(pcUrl, relUrl, token)
         }
     }

@@ -1,0 +1,54 @@
+name: Aureon Cloud Generator
+
+on:
+  workflow_dispatch:
+    inputs:
+      asins:
+        description: "Comma-separated Amazon ASINs (e.g. B0HS9XKTQT)"
+        required: true
+      country:
+        description: "Amazon marketplace code (IN, US, UK...)"
+        required: false
+        default: "IN"
+      prompt:
+        description: "Optional custom prompt override"
+        required: false
+        default: ""
+      jobIds:
+        description: "Comma-separated Cloud Worker job IDs"
+        required: false
+        default: ""
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile || bun install
+
+      - name: Install Playwright Chromium & FFmpeg
+        run: |
+          bunx playwright install chromium --with-deps
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+
+      - name: Run Aureon Cloud ASIN Generator
+        env:
+          ASINS: ${{ github.event.inputs.asins }}
+          COUNTRY: ${{ github.event.inputs.country }}
+          PROMPT: ${{ github.event.inputs.prompt }}
+          GITHUB_JOB_IDS: ${{ github.event.inputs.jobIds }}
+          CLOUDFLARE_WORKER_URL: ${{ secrets.CLOUDFLARE_WORKER_URL }}
+          CLOUDFLARE_WORKER_ADMIN_KEY: ${{ secrets.CLOUDFLARE_WORKER_ADMIN_KEY }}
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: bun run src/cloud-runner.ts

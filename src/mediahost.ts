@@ -223,7 +223,12 @@ async function uploadMultipartHost(
 }
 
 /** Returns a public HTTPS URL for one file inside out/<folder>/. */
-export async function publicUrl(file: string, folder: string, outRoot: string): Promise<string> {
+export async function publicUrl(
+  file: string,
+  folder: string,
+  outRoot: string,
+  options: { permanent?: boolean } = {},
+): Promise<string> {
   const rel = path.relative(outRoot, file);
   const key =
     rel && !rel.startsWith("..") && !path.isAbsolute(rel)
@@ -247,42 +252,45 @@ export async function publicUrl(file: string, folder: string, outRoot: string): 
 
   const hit = cache[key];
   const notExpired = !hit?.expiresAt || hit.expiresAt > Date.now();
-  if (hit && hit.size === info.size && /^https:\/\//i.test(hit.url) && notExpired) return hit.url;
+  const matchesPermanent = !options.permanent || !hit?.expiresAt;
+  if (hit && hit.size === info.size && /^https:\/\//i.test(hit.url) && notExpired && matchesPermanent) return hit.url;
 
   const bytes = await readFile(file);
   const ext = path.extname(file).toLowerCase();
   const mime = IMAGE_MIME[ext] ?? VIDEO_MIME[ext] ?? "video/mp4";
-  const hosts: Array<() => Promise<Uploaded>> = [
-    () =>
-      uploadMultipartHost("https://uguu.se/upload", {}, "files[]", file, mime, bytes, info.size, (text, wantSize) => {
-        if (/^https?:\/\//i.test(text)) return { url: text };
-        const json = JSON.parse(text) as { success?: boolean; files?: Array<{ url?: string; size?: number }> };
-        const f = json?.files?.[0];
-        if (!json?.success || !f?.url || !/^https?:\/\//i.test(f.url)) return null;
-        if (typeof f.size === "number" && f.size !== wantSize) return null;
-        return { url: f.url, ttlMs: 2 * 3600_000 };
-      }),
-    () =>
-      uploadMultipartHost("https://tmpfiles.org/api/v1/upload", {}, "file", file, mime, bytes, info.size, (text) => {
-        if (/^https?:\/\//i.test(text)) return { url: text };
-        const json = JSON.parse(text) as { status?: string; data?: { url?: string } };
-        const rawUrl = json?.data?.url;
-        if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return null;
-        const direct = rawUrl.replace(/^https?:\/\/tmpfiles\.org\/(?!dl\/)/i, "https://tmpfiles.org/dl/");
-        return { url: direct, ttlMs: 45 * 60_000 };
-      }),
-    () =>
-      uploadMultipartHost(
-        "https://catbox.moe/user/api.php",
-        { reqtype: "fileupload" },
-        "fileToUpload",
-        file,
-        mime,
-        bytes,
-        info.size,
-        (text) => (/^https?:\/\//i.test(text) ? { url: text } : null),
-      ),
-  ];
+  const catboxHost = () =>
+    uploadMultipartHost(
+      "https://catbox.moe/user/api.php",
+      { reqtype: "fileupload" },
+      "fileToUpload",
+      file,
+      mime,
+      bytes,
+      info.size,
+      (text) => (/^https?:\/\//i.test(text) ? { url: text } : null),
+    );
+  const uguuHost = () =>
+    uploadMultipartHost("https://uguu.se/upload", {}, "files[]", file, mime, bytes, info.size, (text, wantSize) => {
+      if (/^https?:\/\//i.test(text)) return { url: text };
+      const json = JSON.parse(text) as { success?: boolean; files?: Array<{ url?: string; size?: number }> };
+      const f = json?.files?.[0];
+      if (!json?.success || !f?.url || !/^https?:\/\//i.test(f.url)) return null;
+      if (typeof f.size === "number" && f.size !== wantSize) return null;
+      return { url: f.url, ttlMs: 2 * 3600_000 };
+    });
+  const tmpfilesHost = () =>
+    uploadMultipartHost("https://tmpfiles.org/api/v1/upload", {}, "file", file, mime, bytes, info.size, (text) => {
+      if (/^https?:\/\//i.test(text)) return { url: text };
+      const json = JSON.parse(text) as { status?: string; data?: { url?: string } };
+      const rawUrl = json?.data?.url;
+      if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return null;
+      const direct = rawUrl.replace(/^https?:\/\/tmpfiles\.org\/(?!dl\/)/i, "https://tmpfiles.org/dl/");
+      return { url: direct, ttlMs: 45 * 60_000 };
+    });
+
+  const hosts: Array<() => Promise<Uploaded>> = options.permanent
+    ? [catboxHost, uguuHost, tmpfilesHost]
+    : [uguuHost, tmpfilesHost, catboxHost];
 
   const errors: string[] = [];
   let uploaded: Uploaded | null = null;

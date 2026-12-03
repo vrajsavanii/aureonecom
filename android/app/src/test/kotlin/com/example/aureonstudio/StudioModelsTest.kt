@@ -49,4 +49,17 @@ class StudioModelsTest {
         assertTrue(v.versionCode > 2)
         assertNull(StudioClient.parseAppVersion(null, "test"))
     }
+
+    @Test
+    fun resolvesAbsoluteAndRelativeMediaUrlsCorrectly() {
+        assertEquals("Cloud Mode · No PC", RouteMode.CLOUD_STUDIO.label)
+        assertEquals(
+            "https://files.catbox.moe/sample123.jpg",
+            StudioClient.resolveMediaUrl(null, "https://files.catbox.moe/sample123.jpg", "secret-token"),
+        )
+        assertEquals(
+            "https://pc.example.com/api/media?p=abc",
+            StudioClient.resolveMediaUrl("https://pc.example.com/", "/api/media?p=abc", null),
+        )
+    }
 }

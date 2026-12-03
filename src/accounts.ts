@@ -486,6 +486,53 @@ export async function extendContextCookies25Years(context: BrowserContext, profi
   }
 }
 
+/**
+ * Hydrates a fresh Playwright BrowserContext (e.g. inside GitHub Actions or a
+ * new cloud container) from `<profileDir>/session.json` cookies + localStorage.
+ */
+export async function hydrateContextFromSession(context: BrowserContext, profileDir?: string): Promise<number> {
+  if (!profileDir) return 0;
+  const sessionPath = path.join(profileDir, "session.json");
+  if (!existsSync(sessionPath)) return 0;
+  try {
+    const raw = JSON.parse(readFileSync(sessionPath, "utf8")) as {
+      cookies?: Parameters<BrowserContext["addCookies"]>[0];
+      origins?: Array<{ origin?: string; localStorage?: Array<{ name?: string; value?: string }> }>;
+    };
+    let count = 0;
+    if (Array.isArray(raw.cookies) && raw.cookies.length > 0) {
+      await context.addCookies(raw.cookies).catch(() => {});
+      count = raw.cookies.length;
+    }
+    if (Array.isArray(raw.origins) && raw.origins.length > 0) {
+      const originMap: Record<string, Array<{ name: string; value: string }>> = {};
+      for (const o of raw.origins) {
+        if (!o?.origin || !Array.isArray(o.localStorage)) continue;
+        originMap[o.origin] = o.localStorage
+          .filter((kv): kv is { name: string; value: string } => typeof kv?.name === "string" && typeof kv?.value === "string");
+      }
+      if (Object.keys(originMap).length > 0) {
+        await context.addInitScript((map: Record<string, Array<{ name: string; value: string }>>) => {
+          try {
+            const entries = map[window.location.origin];
+            if (!Array.isArray(entries)) return;
+            for (const kv of entries) {
+              if (!window.localStorage.getItem(kv.name)) {
+                window.localStorage.setItem(kv.name, kv.value);
+              }
+            }
+          } catch {
+            // ignore storage errors on restricted origins
+          }
+        }, originMap).catch(() => {});
+      }
+    }
+    return count;
+  } catch {
+    return 0;
+  }
+}
+
 export function poolSnapshot(pool = loadPool()): PublicPoolSnapshot {
   const next = pickAccount(pool);
   const accounts: PublicAccountView[] = pool.accounts.map((a) => ({

@@ -128,11 +128,20 @@ if (args.includes("--prepare-secrets")) {
       existing.ADMIN_API_KEY ||
       "").trim() || randomBytes(24).toString("hex");
 
+  const geminiKey = (process.env.GEMINI_API_KEY || envMap.GEMINI_API_KEY || existing.GEMINI_API_KEY || "").trim();
+  const groqKey = (process.env.GROQ_API_KEY || envMap.GROQ_API_KEY || existing.GROQ_API_KEY || "").trim();
+  const apifyToken = (process.env.APIFY_TOKEN || envMap.APIFY_TOKEN || existing.APIFY_TOKEN || "").trim();
+  const githubToken = (process.env.GITHUB_TOKEN || envMap.GITHUB_TOKEN || existing.GITHUB_TOKEN || "").trim();
+
   const secretsPayload: Record<string, string> = {
     META_ACCESS_TOKEN: metaToken,
     META_VERIFY_TOKEN: verifyToken,
     ADMIN_API_KEY: adminKey,
     ...(metaAppSecret ? { META_APP_SECRET: metaAppSecret } : {}),
+    ...(geminiKey ? { GEMINI_API_KEY: geminiKey } : {}),
+    ...(groqKey ? { GROQ_API_KEY: groqKey } : {}),
+    ...(apifyToken ? { APIFY_TOKEN: apifyToken } : {}),
+    ...(githubToken ? { GITHUB_TOKEN: githubToken } : {}),
   };
 
   writeFileSync(SECRETS_FILE, `${JSON.stringify(secretsPayload, null, 2)}\n`, "utf8");

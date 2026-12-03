@@ -25,6 +25,11 @@ const workerConfig = defineWorker({
     META_APP_SECRET: bindings.secret(),
     META_VERIFY_TOKEN: bindings.secret(),
     ADMIN_API_KEY: bindings.secret(),
+    GEMINI_API_KEY: bindings.secret(),
+    GROQ_API_KEY: bindings.secret(),
+    APIFY_TOKEN: bindings.secret(),
+    GITHUB_REPO: bindings.text("vrajsavanii/aureonecom"),
+    GITHUB_WORKFLOW_ID: bindings.text("generate.yml"),
   },
 });
 

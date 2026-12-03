@@ -91,6 +91,7 @@ import {
   upsertAutoDmRule,
 } from "./autodm";
 import { getLanUrls, startCloudflareTunnel, type TunnelHandle } from "./tunnel";
+import { syncLocalStateToCloud } from "./cloud-sync";
 
 const PORT = Number(process.env.PORT) > 0 ? Number(process.env.PORT) : 4173;
 const HOST = "127.0.0.1";
@@ -2232,6 +2233,7 @@ async function runWorkerJob(job: GenerationJob, initialClaim: Extract<ClaimResul
         broadcast("progress", currentProgress());
         broadcastState();
         broadcast("results");
+        triggerBackgroundCloudSync();
         return;
       } catch (err) {
         const msg = (err as Error).message;
@@ -3578,6 +3580,18 @@ async function syncMobileEndpointToCloud(pcOnline = true): Promise<void> {
   }
 }
 
+let cloudSyncTimer: NodeJS.Timeout | null = null;
+function triggerBackgroundCloudSync() {
+  const url = (process.env.CLOUDFLARE_WORKER_URL ?? "").trim();
+  const key = (process.env.CLOUDFLARE_WORKER_ADMIN_KEY || process.env.ADMIN_API_KEY || "").trim();
+  if (!url || !key) return;
+  if (cloudSyncTimer) clearTimeout(cloudSyncTimer);
+  cloudSyncTimer = setTimeout(() => {
+    cloudSyncTimer = null;
+    void syncLocalStateToCloud({ extractSessions: false, maxRuns: 10, silent: true }).catch(() => {});
+  }, 1_500);
+}
+
 async function handleBridgeCommand(job: { id: string; action: string; payload?: Record<string, any> }): Promise<unknown> {
   const p = job.payload ?? {};
   switch (job.action) {
@@ -3887,6 +3901,7 @@ const server = http.createServer(async (req, res) => {
       reelsCache = null;
       const ig = await igStatus(true);
       broadcastState();
+      triggerBackgroundCloudSync();
       return sendJson(res, 200, { ok: true, ig, igAccounts: await igAccountsSnapshot(ig) });
     }
 
@@ -3927,6 +3942,7 @@ const server = http.createServer(async (req, res) => {
       reelsCache = null;
       const ig = await igStatus(true);
       broadcastState();
+      triggerBackgroundCloudSync();
       log("ok", `Instagram connected as @${primary.username}${accounts.length > 1 ? ` (+${accounts.length - 1} more)` : ""}${days ? ` (${days}-day token)` : ""}`);
       return sendJson(res, 200, { ...ig, igAccounts: await igAccountsSnapshot(ig) });
     }
@@ -3956,6 +3972,7 @@ const server = http.createServer(async (req, res) => {
       reelsCache = null;
       const ig = await igStatus(true);
       broadcastState();
+      triggerBackgroundCloudSync();
       log("info", targetId ? `Removed Instagram account ${targetId}` : "Instagram disconnected");
       return sendJson(res, 200, { ...ig, igAccounts: await igAccountsSnapshot(ig) });
     }

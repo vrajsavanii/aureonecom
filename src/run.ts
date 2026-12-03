@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { chromium, type BrowserContext, type Locator, type Page } from "playwright";
-import type { PixiiAccount } from "./accounts";
+import { hydrateContextFromSession, type PixiiAccount } from "./accounts";
 import { DEFAULT_VIDEO_PROMPT, type SiteConfig } from "./config";
 
 /** Persistent profile: log in once, every later run reuses the session. */
@@ -45,17 +45,22 @@ export type ProgressEvent =
 
 export type ProgressFn = (event: ProgressEvent) => void;
 
-export function launch(visible: boolean, width = 1440, height = 900, profileDir = PROFILE_DIR) {
+export async function launch(visible: boolean, width = 1440, height = 900, profileDir = PROFILE_DIR) {
   const noDisplayServer = process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
   const headless = !visible || noDisplayServer || process.env.HEADLESS === "1";
   const linuxArgs =
     process.platform === "linux" ? ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"] : [];
-  return chromium.launchPersistentContext(profileDir, {
+  const ctx = await chromium.launchPersistentContext(profileDir, {
     headless,
     acceptDownloads: true,
     viewport: { width, height },
     args: ["--disable-blink-features=AutomationControlled", ...linuxArgs],
   });
+  const currentCookies = await ctx.cookies().catch(() => []);
+  if (currentCookies.length === 0) {
+    await hydrateContextFromSession(ctx, profileDir);
+  }
+  return ctx;
 }
 
 /** Sign in to Pixii automatically if redirected to `/login` and credentials are configured. */

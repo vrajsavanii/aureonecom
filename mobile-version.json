@@ -1,7 +1,7 @@
 {
-  "versionCode": 2,
-  "versionName": "2.0",
-  "notes": "White + 2-color redesign, ChatGPT Home with local multi-chat history, real-time Studio generation monitor, Gallery Posts/Reels modals with 1-button account-select publishing, and live in-app updates.",
+  "versionCode": 3,
+  "versionName": "3.0",
+  "notes": "Zero-PC Cloud Mode: chat, AI captions, ASIN generation via GitHub Runner, Gallery HTTPS image/reel playback & 1-tap IG publishing, and Pixii/IG management directly on Cloudflare.",
   "apkUrl": "https://github.com/vrajsavanii/aureonecom/raw/main/Aureon-Studio.apk",
   "minSupportedVersion": 1
 }

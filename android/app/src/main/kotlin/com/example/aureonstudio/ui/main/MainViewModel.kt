@@ -36,8 +36,8 @@ data class AppUiState(
     val notice: String? = null,
     val error: String? = null,
     val captionsByRun: Map<String, String> = emptyMap(),
-    val installedVersionCode: Int = 2,
-    val installedVersionName: String = "2.0",
+    val installedVersionCode: Int = 3,
+    val installedVersionName: String = "3.0",
     val availableUpdate: AppVersionInfo? = null,
     val updateDismissedForCode: Int? = null,
     val updateProgress: UpdateDownloadState = UpdateDownloadState(),
@@ -157,6 +157,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 var activeCfg = cfg0
                 var cloudHealth = CloudHealthSummary()
                 var cloudOnline = false
+                var cloudStudioEnabled = false
                 var bridgeFallback: StudioOverview? = null
 
                 if (cfg0.cloudUrl.isNotBlank() && cfg0.token.isNotBlank()) {
@@ -166,6 +167,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         if (activeCfg != cfg0) store.save(activeCfg)
                         cloudHealth = probed.cloudHealth
                         cloudOnline = probed.pcOnlineFromCloud
+                        cloudStudioEnabled = probed.cloudStudioEnabled
                         bridgeFallback = probed.fallbackSnapshot
                     }
                 }
@@ -176,6 +178,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     client.fetchDirectOverview(pcUrl, mode, activeCfg.token, cloudHealth)
                 } else if (cloudOnline && bridgeFallback != null) {
                     bridgeFallback
+                } else if (cloudStudioEnabled && activeCfg.cloudUrl.isNotBlank() && activeCfg.token.isNotBlank()) {
+                    runCatching { client.fetchCloudOverview(activeCfg, cloudHealth) }.getOrElse {
+                        StudioOverview(
+                            pcOnline = false,
+                            cloudStudioEnabled = true,
+                            routeMode = RouteMode.CLOUD_STUDIO,
+                            cloud = cloudHealth,
+                        )
+                    }
                 } else {
                     StudioOverview(
                         pcOnline = false,
@@ -212,6 +223,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun isCloudDirect(ov: StudioOverview = _ui.value.overview): Boolean =
+        !ov.pcOnline && ov.cloudStudioEnabled
+
     // -------------------------------- Local Multi-Chat Management (Home Tab)
 
     fun createNewChat() {
@@ -222,7 +236,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             state.copy(chatThreads = cleaned, activeThreadId = fresh.id, error = null)
         }
         viewModelScope.launch {
-            client.resetServerChat(_ui.value.config, _ui.value.overview.activePcUrl)
+            val s = _ui.value
+            client.resetServerChat(s.config, s.overview.activePcUrl, cloudDirect = isCloudDirect(s.overview))
         }
     }
 
@@ -276,7 +291,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _ui.update { it.copy(chatBusy = true, error = null, notice = null) }
             try {
                 val s = _ui.value
-                val reply = client.sendChat(s.config, s.overview.activePcUrl, clean)
+                val reply = client.sendChat(s.config, s.overview.activePcUrl, clean, cloudDirect = isCloudDirect(s.overview))
                 appendToThread(threadId, reply)
                 _ui.update { it.copy(chatBusy = false) }
                 refresh(silent = true)
@@ -284,7 +299,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val errMsg = ChatMsg(
                     id = "e_${System.currentTimeMillis()}",
                     role = "assistant",
-                    text = "Request failed: ${err.message ?: "Check PC connection"}",
+                    text = "Request failed: ${err.message ?: "Check Studio connection"}",
                     createdAt = "",
                 )
                 appendToThread(threadId, errMsg)
@@ -302,10 +317,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         viewModelScope.launch {
-            _ui.update { it.copy(busyAction = "Starting generation on PC…", error = null, notice = null) }
+            val s0 = _ui.value
+            val cloudMode = isCloudDirect(s0.overview)
+            _ui.update {
+                it.copy(
+                    busyAction = if (cloudMode) "Dispatching GitHub Cloud Runner…" else "Starting generation on PC…",
+                    error = null,
+                    notice = null,
+                )
+            }
             try {
-                val s = _ui.value
-                val msg = client.startGenerate(s.config, s.overview.activePcUrl, tokens, country, prompt, concurrency)
+                val msg = client.startGenerate(
+                    s0.config,
+                    s0.overview.activePcUrl,
+                    tokens,
+                    country,
+                    prompt,
+                    concurrency,
+                    cloudDirect = cloudMode,
+                )
                 _ui.update { it.copy(busyAction = null, notice = msg) }
                 refresh(silent = true)
             } catch (err: Exception) {
@@ -342,6 +372,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     targetUsername = targetUsername,
                     musicPresetId = musicPresetId,
                     customCaption = customCaption,
+                    cloudDirect = isCloudDirect(s.overview),
                 )
                 _ui.update { it.copy(busyAction = null, notice = msg) }
                 refresh(silent = true)
@@ -359,7 +390,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _ui.update { it.copy(busyAction = "Adding Pixii accounts…", error = null) }
             try {
                 val s = _ui.value
-                val res = client.addAccountsBulk(s.config, s.overview.activePcUrl, raw)
+                val res = client.addAccountsBulk(s.config, s.overview.activePcUrl, raw, cloudDirect = isCloudDirect(s.overview))
                 _ui.update { it.copy(busyAction = null, notice = res) }
                 refresh(silent = true)
             } catch (err: Exception) {
@@ -373,7 +404,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _ui.update { it.copy(busyAction = labelNotice, error = null) }
             try {
                 val s = _ui.value
-                client.pixiiAccountAction(s.config, s.overview.activePcUrl, operation, accountId)
+                client.pixiiAccountAction(s.config, s.overview.activePcUrl, operation, accountId, cloudDirect = isCloudDirect(s.overview))
                 _ui.update { it.copy(busyAction = null, notice = labelNotice) }
                 refresh(silent = true)
             } catch (err: Exception) {
@@ -387,7 +418,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _ui.update { it.copy(busyAction = "Switching Instagram to @$username…", error = null) }
             try {
                 val s = _ui.value
-                client.selectInstagramAccount(s.config, s.overview.activePcUrl, igUserId)
+                client.selectInstagramAccount(s.config, s.overview.activePcUrl, igUserId, cloudDirect = isCloudDirect(s.overview))
                 _ui.update { it.copy(busyAction = null, notice = "Active Instagram: @$username") }
                 refresh(silent = true)
             } catch (err: Exception) {
@@ -397,15 +428,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun connectInstagramAccount(igToken: String, igUserIdHint: String) {
-        val direct = _ui.value.overview.activePcUrl
-        if (direct == null) {
-            _ui.update { it.copy(error = "Direct Wi-Fi or Cloudflare Tunnel connection required to link new IG token.") }
+        val s = _ui.value
+        val directOrCloud = s.overview.activePcUrl
+            ?: if (isCloudDirect(s.overview) && s.config.cloudUrl.isNotBlank()) s.config.cloudUrl.trimEnd('/') else null
+        if (directOrCloud == null) {
+            _ui.update { it.copy(error = "Connect via Wi-Fi, Tunnel, or Cloud Mode to link an IG account.") }
             return
         }
         viewModelScope.launch {
             _ui.update { it.copy(busyAction = "Connecting Instagram account…", error = null) }
             try {
-                val msg = client.connectInstagramAccount(direct, _ui.value.config.token, igToken, igUserIdHint)
+                val msg = client.connectInstagramAccount(directOrCloud, s.config.token, igToken, igUserIdHint)
                 _ui.update { it.copy(busyAction = null, notice = msg) }
                 refresh(silent = true)
             } catch (err: Exception) {
@@ -415,11 +448,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun removeInstagramAccount(igUserId: String, username: String) {
-        val direct = _ui.value.overview.activePcUrl ?: return
+        val s = _ui.value
+        val directOrCloud = s.overview.activePcUrl
+            ?: if (isCloudDirect(s.overview) && s.config.cloudUrl.isNotBlank()) s.config.cloudUrl.trimEnd('/') else null
+        if (directOrCloud == null) return
         viewModelScope.launch {
             _ui.update { it.copy(busyAction = "Removing @$username…", error = null) }
             try {
-                client.removeInstagramAccount(direct, _ui.value.config.token, igUserId)
+                client.removeInstagramAccount(directOrCloud, s.config.token, igUserId)
                 _ui.update { it.copy(busyAction = null, notice = "Removed @$username") }
                 refresh(silent = true)
             } catch (err: Exception) {

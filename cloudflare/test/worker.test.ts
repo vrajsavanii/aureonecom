@@ -30,8 +30,10 @@ function makeEnv(kv: MemoryKv, overrides: Partial<Env> = {}): Env {
     META_APP_SECRET: "app_secret_123",
     META_VERIFY_TOKEN: "verify_secret_123",
     ADMIN_API_KEY: "admin_secret_123",
+    GITHUB_REPO: "vrajsavanii/aureonecom",
+    GITHUB_WORKFLOW_ID: "generate.yml",
     ...overrides,
-  };
+  } as Env;
 }
 
 function makeCtx(): ExecutionContext {
@@ -715,5 +717,129 @@ describe("Cloudflare 24/7 Auto-DM Worker", () => {
     ).json()) as { job: { status: string; result: { queued: number } } };
     expect(jobJson.job.status).toBe("done");
     expect(jobJson.job.result.queued).toBe(1);
+  });
+
+  test("powers Zero-PC Cloud Studio: dispatches GitHub Actions, runs Chat, and finishes async IG Reel publish via DO", async () => {
+    const kv = new MemoryKv();
+    const env = makeEnv(kv, { GITHUB_TOKEN: "ghp_mock_secret" } as any);
+
+    const ghDispatches: any[] = [];
+    const igPublished: string[] = [];
+
+    globalThis.fetch = (async (input, init) => {
+      const u = String(input);
+      if (u.includes("api.github.com/repos/") && u.includes("/dispatches")) {
+        ghDispatches.push(JSON.parse(String(init?.body ?? "{}")));
+        return new Response(null, { status: 204 });
+      }
+      if (u.includes("graph.facebook.com") && u.includes("/media_publish")) {
+        igPublished.push(u);
+        return new Response(JSON.stringify({ id: "pub_reel_cloud_1" }), { status: 200 });
+      }
+      if (u.includes("graph.facebook.com") && u.includes("/media")) {
+        return new Response(JSON.stringify({ id: "cont_reel_1" }), { status: 200 });
+      }
+      if (u.includes("status_code")) {
+        return new Response(JSON.stringify({ status_code: "FINISHED" }), { status: 200 });
+      }
+      if (u.includes("fields=permalink")) {
+        return new Response(JSON.stringify({ permalink: "https://instagram.com/reel/cloud1/" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    }) as typeof fetch;
+
+    // 1. Seed a synced Cloud run + Pixii pool
+    const syncRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/cloud/sync-state", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({
+          runs: [
+            {
+              id: "B0CLOUDA01/20261203-100000",
+              asin: "B0CLOUDA01",
+              generationId: "20261203-100000",
+              item: "Cloud Garlic Tool",
+              savedAt: "2026-12-03T10:00:00.000Z",
+              carousels: [{ name: "carousels/01.jpg", label: "01.jpg", url: "https://files.catbox.moe/abc.jpg", size: 1000, kind: "image" }],
+              reels: [{ name: "reels/reel1.mp4", label: "reel1.mp4", url: "https://files.catbox.moe/reel1.mp4", size: 2000, kind: "video" }],
+              published: [],
+            },
+          ],
+          pixiiPool: {
+            rotateAfterNewGeneration: true,
+            cursor: 0,
+            accounts: [{ id: "px1", label: "c1", email: "c1@example.com", enabled: true, status: "ready", generations: 0, lastUsedAt: null, lastError: null, sessionExists: true }],
+          },
+        }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(syncRes.status).toBe(200);
+
+    // 2. Dispatch GitHub Actions generation from phone API
+    const genRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/cloud/generate", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ asins: ["B0CLOUDA02"], country: "IN" }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(genRes.status).toBe(200);
+    expect(ghDispatches.length).toBe(1);
+    expect(ghDispatches[0].inputs.asins).toBe("B0CLOUDA02");
+
+    // 3. Publish Reel via Cloud Worker -> finishes in DO alarm -> updates published & Auto-DM
+    const pubRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/instagram/publish", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ runId: "B0CLOUDA01/20261203-100000", asin: "B0CLOUDA01", mode: "reel", autoCaption: true }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(pubRes.status).toBe(202);
+
+    const alarms: Array<number | null> = [];
+    const doState = {
+      storage: {
+        getAlarm: async () => null,
+        setAlarm: async (ts: number) => {
+          alarms.push(ts);
+        },
+        deleteAlarm: async () => {},
+      },
+    } as unknown as DurableObjectState;
+    const poller = new AutoDmPoller(doState, env);
+    await poller.alarm();
+
+    expect(igPublished.length).toBe(1);
+    const ov = (await (
+      await worker.fetch(
+        new Request("https://example.workers.dev/api/mobile/overview", { headers: { authorization: "Bearer admin_secret_123" } }),
+        env,
+        makeCtx(),
+      )
+    ).json()) as any;
+    expect(ov.cloudStudioEnabled).toBe(true);
+    expect(ov.runs[0].published.length).toBe(1);
+    expect(ov.runs[0].published[0].permalink).toBe("https://instagram.com/reel/cloud1/");
+
+    // 4. Cloud Chat handles status & ASIN commands directly
+    const chatRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/chat", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ message: "Generate B0CLOUDA03" }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(chatRes.status).toBe(200);
+    expect(ghDispatches.length).toBe(2);
   });
 });

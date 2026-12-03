@@ -263,7 +263,7 @@ private fun MainContentArea(
 @Composable
 private fun TopStatusHeader(ui: AppUiState, onRefresh: () -> Unit) {
     val ov = ui.overview
-    val online = ov.routeMode == RouteMode.DIRECT_LAN || ov.routeMode == RouteMode.DIRECT_TUNNEL || ov.routeMode == RouteMode.CLOUD_BRIDGE
+    val online = ov.canOperateStudio
     Surface(
         color = AureonSurface,
         modifier = Modifier.fillMaxWidth().statusBarsPadding(),

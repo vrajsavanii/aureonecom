@@ -463,7 +463,9 @@ private fun GalleryPreviewModal(
                     val safeIdx = selectedReelIdx.coerceIn(0, (reels.size - 1).coerceAtLeast(0))
                     val activeReel = reels.getOrNull(safeIdx)
                     val streamUrl = remember(pcUrl, activeReel?.url, token) {
-                        if (pcUrl != null && activeReel != null) StudioClient.resolveMediaUrl(pcUrl, activeReel.url, token) else null
+                        val u = activeReel?.url
+                        val isAbs = u != null && (u.trim().startsWith("http://") || u.trim().startsWith("https://"))
+                        if (u != null && (isAbs || pcUrl != null)) StudioClient.resolveMediaUrl(pcUrl, u, token) else null
                     }
                     var videoError by remember(streamUrl) { mutableStateOf<String?>(null) }
 
@@ -477,7 +479,7 @@ private fun GalleryPreviewModal(
                     ) {
                         if (streamUrl == null) {
                             Text(
-                                text = "Direct Wi-Fi or Tunnel needed to stream video.\nYou can still post this Reel directly over Cloud Bridge.",
+                                text = "Preview stream unavailable (sync media to Cloud Gallery or connect to PC).",
                                 color = Color.White,
                                 fontSize = 12.5.sp,
                                 modifier = Modifier.padding(16.dp),
@@ -564,7 +566,7 @@ private fun GalleryPreviewModal(
                 // 1 Main Action Button: Auto-writes caption & asks which IG account before posting
                 Button(
                     onClick = { showAccountChooser = true },
-                    enabled = ui.overview.pcOnline && ui.busyAction == null,
+                    enabled = ui.overview.canOperateStudio && ui.busyAction == null,
                     colors = ButtonDefaults.buttonColors(containerColor = AureonPrimary, contentColor = Color.White),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth().height(48.dp),

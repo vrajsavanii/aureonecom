@@ -103,10 +103,13 @@ fun HomeTab(ui: AppUiState, vm: MainViewModel) {
         HorizontalDivider(color = AureonLine, thickness = 1.dp)
 
         // Conversation feed or empty welcome screen
+        val canOperate = ui.overview.canOperateStudio
+        val cloudOnlyMode = !ui.overview.pcOnline && ui.overview.cloudStudioEnabled
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (messages.isEmpty() && !ui.chatBusy) {
                 HomeEmptyState(
-                    pcOnline = ui.overview.pcOnline,
+                    canOperate = canOperate,
+                    cloudMode = cloudOnlyMode,
                     onPickPrompt = { input = it },
                 )
             } else {
@@ -131,7 +134,11 @@ fun HomeTab(ui: AppUiState, vm: MainViewModel) {
                                     strokeWidth = 2.dp,
                                     color = AureonSecondary,
                                 )
-                                Text("Assistant is working on PC…", color = AureonMuted, fontSize = 13.sp)
+                                Text(
+                                    text = if (cloudOnlyMode) "Assistant is working in Cloud…" else "Assistant is working on PC…",
+                                    color = AureonMuted,
+                                    fontSize = 13.sp,
+                                )
                             }
                         }
                     }
@@ -160,7 +167,11 @@ fun HomeTab(ui: AppUiState, vm: MainViewModel) {
                 ) {
                     if (input.isEmpty()) {
                         Text(
-                            text = if (ui.overview.pcOnline) "Message Studio Assistant…" else "PC offline — check Settings to connect",
+                            text = when {
+                                ui.overview.pcOnline -> "Message Studio Assistant…"
+                                ui.overview.cloudStudioEnabled -> "Message Cloud Assistant (No PC)…"
+                                else -> "Offline — check Settings to connect"
+                            },
                             color = AureonMuted,
                             fontSize = 14.5.sp,
                         )
@@ -175,7 +186,7 @@ fun HomeTab(ui: AppUiState, vm: MainViewModel) {
                     )
                 }
 
-                val canSend = ui.overview.pcOnline && !ui.chatBusy && input.isNotBlank()
+                val canSend = canOperate && !ui.chatBusy && input.isNotBlank()
                 Surface(
                     color = if (canSend) AureonPrimary else AureonSurfaceAlt,
                     shape = CircleShape,
@@ -218,7 +229,7 @@ fun HomeTab(ui: AppUiState, vm: MainViewModel) {
 }
 
 @Composable
-private fun HomeEmptyState(pcOnline: Boolean, onPickPrompt: (String) -> Unit) {
+private fun HomeEmptyState(canOperate: Boolean, cloudMode: Boolean, onPickPrompt: (String) -> Unit) {
     val prompts = listOf(
         "Status check" to "What is the current status of Pixii accounts, active runs, and Instagram?",
         "Generate ASIN" to "Generate visuals and Hindi reel for ",
@@ -251,7 +262,11 @@ private fun HomeEmptyState(pcOnline: Boolean, onPickPrompt: (String) -> Unit) {
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = if (pcOnline) "Chat history is saved locally on your phone." else "Connect to your PC in Settings to execute commands.",
+            text = when {
+                cloudMode -> "Cloud Mode active (No PC) · History saved on device."
+                canOperate -> "Chat history is saved locally on your phone."
+                else -> "Pair with Cloudflare or PC in Settings to run commands."
+            },
             color = AureonMuted,
             fontSize = 13.sp,
         )

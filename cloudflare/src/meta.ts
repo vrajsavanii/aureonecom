@@ -120,7 +120,7 @@ async function graphWithMeta(
   };
 }
 
-async function graph(
+export async function graph(
   token: string,
   version: string,
   endpoint: string,
@@ -324,4 +324,97 @@ export async function replyToComment(
   if (!message) throw new Error("Comment reply text cannot be empty");
   const res = await graph(token, input.version, `${encodeURIComponent(cleanId)}/replies`, { message }, "POST");
   return { id: typeof res.id === "string" ? res.id : null };
+}
+
+export type ResolvedIgAccount = {
+  igUserId: string;
+  username: string;
+  loginType: "facebook" | "instagram";
+};
+
+/** Discovers Instagram Professional account(s) connected to a Meta/IG access token. */
+export async function resolveIgAccountsForToken(
+  token: string,
+  version: string,
+  hintId?: string,
+): Promise<ResolvedIgAccount[]> {
+  const clean = token.trim();
+  if (!clean) throw new Error("Missing Meta/Instagram access token");
+  const loginType: "facebook" | "instagram" = clean.startsWith("IG") ? "instagram" : "facebook";
+
+  const explicit = (hintId ?? "").trim();
+  if (explicit) {
+    const acct = await graph(clean, version, explicit, { fields: "username" });
+    if (!acct.username) throw new Error("That Instagram id returned no username — verify token");
+    return [{ igUserId: explicit, username: String(acct.username), loginType }];
+  }
+
+  if (loginType === "instagram") {
+    const me = await graph(clean, version, "me", { fields: "user_id,username" });
+    const id = String(me.user_id ?? me.id ?? "").trim();
+    if (!id) throw new Error("Could not read Instagram account from IG token");
+    return [{ igUserId: id, username: String(me.username ?? "instagram"), loginType }];
+  }
+
+  const pages = await graph(clean, version, "me/accounts", {
+    fields: "id,name,instagram_business_account{id,username}",
+  });
+  const out: ResolvedIgAccount[] = [];
+  const seen = new Set<string>();
+  for (const page of (Array.isArray(pages.data) ? pages.data : []) as Json[]) {
+    const linked = page.instagram_business_account as Json | undefined;
+    const id = String(linked?.id ?? "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ igUserId: id, username: String(linked?.username ?? "instagram"), loginType });
+  }
+  if (out.length === 0) {
+    throw new Error("No linked Instagram Professional account found on this Meta token.");
+  }
+  return out;
+}
+
+export async function createIgMediaContainer(
+  token: string,
+  version: string,
+  igUserId: string,
+  params: Record<string, string | undefined>,
+): Promise<string> {
+  const created = await graph(token, version, `${encodeURIComponent(igUserId)}/media`, params, "POST");
+  const id = String(created.id ?? "").trim();
+  if (!id) throw new Error("Instagram did not return a container id");
+  return id;
+}
+
+export async function getIgContainerStatus(
+  token: string,
+  version: string,
+  containerId: string,
+): Promise<{ statusCode: string; status: string }> {
+  const res = await graph(token, version, encodeURIComponent(containerId), { fields: "status_code,status" });
+  return {
+    statusCode: String(res.status_code ?? ""),
+    status: String(res.status ?? ""),
+  };
+}
+
+export async function publishIgContainer(
+  token: string,
+  version: string,
+  igUserId: string,
+  creationId: string,
+): Promise<string> {
+  const pub = await graph(token, version, `${encodeURIComponent(igUserId)}/media_publish`, { creation_id: creationId }, "POST");
+  const id = String(pub.id ?? "").trim();
+  if (!id) throw new Error("Instagram did not return a published media id");
+  return id;
+}
+
+export async function fetchIgPermalink(
+  token: string,
+  version: string,
+  mediaId: string,
+): Promise<string | null> {
+  const info = await graph(token, version, encodeURIComponent(mediaId), { fields: "permalink" }).catch(() => null);
+  return typeof info?.permalink === "string" ? info.permalink : null;
 }

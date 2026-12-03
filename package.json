@@ -9,6 +9,8 @@
     "accounts": "bun run src/index.ts accounts",
     "organize": "bun run src/index.ts organize",
     "ui": "bun run src/server.ts",
+    "cloud:sync": "bun run src/cloud-sync.ts",
+    "cloud:runner": "bun run src/cloud-runner.ts",
     "test": "bun test tests"
   },
   "dependencies": {

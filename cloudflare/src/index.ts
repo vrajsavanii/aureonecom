@@ -8,6 +8,25 @@
  */
 import type { Env } from "../cloudflare.config";
 import {
+  advanceCloudPublishJobs,
+  applyCloudJobUpdate,
+  buildCloudOverviewPayload,
+  connectCloudIgToken,
+  dispatchGithubGeneration,
+  executeCloudChatTurn,
+  loadCloudPixiiPool,
+  mutateCloudPixiiPool,
+  publicIgAccountsSnapshot,
+  publicPixiiPoolSnapshot,
+  removeCloudIgAccount,
+  selectCloudIgAccount,
+  startCloudPublishJob,
+  upsertCloudRuns,
+  type CloudEnv,
+  type CloudPixiiPool,
+  type CloudRunRecord,
+} from "./cloud-studio";
+import {
   clearWorkerHistory,
   computeAdaptivePollIntervalMs,
   handleWebhookComment,
@@ -31,6 +50,7 @@ export class AutoDmPoller {
   private nextIntervalMs = 3_000;
   private lastUsagePct = 0;
   private lastFastPollAt: string | null = null;
+  private hasPendingPublish = false;
 
   constructor(
     private readonly ctx: DurableObjectState,
@@ -54,8 +74,17 @@ export class AutoDmPoller {
   async alarm(): Promise<void> {
     const token = (this.env.META_ACCESS_TOKEN ?? "").trim();
     const version = this.env.META_GRAPH_VERSION || "v23.0";
+
+    const pubState = await advanceCloudPublishJobs(this.env.AUTODM_KV, this.env as CloudEnv).catch(() => ({ activeRemaining: 0 }));
+    this.hasPendingPublish = pubState.activeRemaining > 0;
+
     const state = await this.getState(false);
-    if (!state.pollingEnabled || !token) return;
+    if (!state.pollingEnabled || !token) {
+      if (this.hasPendingPublish) {
+        await this.ctx.storage.setAlarm(Date.now() + 3_000);
+      }
+      return;
+    }
 
     try {
       const report = await runWorkerPollCycle({
@@ -90,7 +119,9 @@ export class AutoDmPoller {
       console.error(JSON.stringify({ event: "fast_poll_error", error: err instanceof Error ? err.message : String(err) }));
     } finally {
       const latest = await this.getState(false).catch(() => null);
-      if (latest?.pollingEnabled && token) {
+      if (this.hasPendingPublish) {
+        await this.ctx.storage.setAlarm(Date.now() + Math.min(3_000, this.nextIntervalMs));
+      } else if (latest?.pollingEnabled && token) {
         await this.ctx.storage.setAlarm(Date.now() + this.nextIntervalMs);
       }
     }
@@ -100,9 +131,17 @@ export class AutoDmPoller {
     const url = new URL(request.url);
     const token = (this.env.META_ACCESS_TOKEN ?? "").trim();
 
+    if (request.method === "POST" && url.pathname === "/ensure-publish") {
+      this.hasPendingPublish = true;
+      await this.ctx.storage.setAlarm(Date.now() + 1_800);
+      return Response.json({ ok: true, scheduled: true });
+    }
+
     if (request.method === "POST" && (url.pathname === "/sync" || url.pathname === "/ensure")) {
       const state = await this.getState(url.pathname === "/sync");
-      if (!state.pollingEnabled || !token) {
+      if (this.hasPendingPublish) {
+        await this.ctx.storage.setAlarm(Date.now() + 1_500);
+      } else if (!state.pollingEnabled || !token) {
         await this.ctx.storage.deleteAlarm();
       } else {
         const existingAlarm = await this.ctx.storage.getAlarm();
@@ -477,6 +516,8 @@ export default {
           const endpoint = rawEndpoint ? { ...rawEndpoint, pcOnline: Boolean(rawEndpoint.pcOnline && !stale) } : { pcOnline: false };
           return Response.json({
             endpoint,
+            cloudStudioEnabled: true,
+            hasGithubRunner: Boolean(((env as CloudEnv).GITHUB_TOKEN ?? "").trim()),
             health: {
               ok: true,
               pollingEnabled: state.pollingEnabled,
@@ -492,9 +533,146 @@ export default {
           });
         }
 
+        if (request.method === "GET" && url.pathname === "/api/mobile/overview") {
+          const rawEndpoint = await env.AUTODM_KV.get<Record<string, any>>("mobile:endpoint", "json").catch(() => null);
+          const updatedMs = rawEndpoint?.updatedAt ? Date.parse(String(rawEndpoint.updatedAt)) : 0;
+          const stale = !updatedMs || Date.now() - updatedMs > 180_000;
+          const endpoint = rawEndpoint ? { ...rawEndpoint, pcOnline: Boolean(rawEndpoint.pcOnline && !stale) } : null;
+          return Response.json(await buildCloudOverviewPayload(env.AUTODM_KV, env as CloudEnv, endpoint));
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/cloud/generate") {
+          const body = (await request.json().catch(() => ({}))) as { asins?: string[]; country?: string; prompt?: string };
+          const out = await dispatchGithubGeneration(env.AUTODM_KV, env as CloudEnv, {
+            asins: Array.isArray(body.asins) ? body.asins : [],
+            country: body.country,
+            prompt: body.prompt,
+          });
+          return Response.json(out);
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/cloud/job-update") {
+          const body = (await request.json().catch(() => ({}))) as Record<string, any>;
+          const updated = await applyCloudJobUpdate(env.AUTODM_KV, body);
+          return Response.json({ ok: Boolean(updated), job: updated });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/cloud/sync-state") {
+          const body = (await request.json().catch(() => ({}))) as {
+            runs?: CloudRunRecord[];
+            pixiiPool?: CloudPixiiPool;
+            igAccounts?: { activeIgUserId: string | null; accounts: any[] };
+            appVersion?: Record<string, unknown>;
+          };
+          let syncedRuns = 0;
+          if (Array.isArray(body.runs)) {
+            const merged = await upsertCloudRuns(env.AUTODM_KV, body.runs);
+            syncedRuns = merged.length;
+          }
+          if (body.pixiiPool && Array.isArray(body.pixiiPool.accounts)) {
+            await env.AUTODM_KV.put("cloud:pixii:pool", JSON.stringify(body.pixiiPool));
+          }
+          if (body.igAccounts && Array.isArray(body.igAccounts.accounts)) {
+            const valid = body.igAccounts.accounts.filter((a) => a && a.igUserId && a.token);
+            if (valid.length > 0) {
+              await env.AUTODM_KV.put(
+                "cloud:ig:accounts",
+                JSON.stringify({ activeIgUserId: body.igAccounts.activeIgUserId ?? valid[0].igUserId, accounts: valid }),
+              );
+            }
+          }
+          if (body.appVersion && typeof body.appVersion === "object") {
+            const prev = (await env.AUTODM_KV.get<Record<string, unknown>>("mobile:endpoint", "json").catch(() => null)) ?? {};
+            await env.AUTODM_KV.put("mobile:endpoint", JSON.stringify({ ...prev, appVersion: body.appVersion }));
+          }
+          return Response.json({ ok: true, syncedRuns });
+        }
+
+        if (request.method === "GET" && url.pathname === "/api/cloud/runner-bundle") {
+          const pixiiPool = await loadCloudPixiiPool(env.AUTODM_KV);
+          return Response.json({ pixiiPool });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/chat") {
+          const body = (await request.json().catch(() => ({}))) as { message?: string };
+          const msg = String(body.message ?? "").trim();
+          if (!msg) return Response.json({ error: "Empty message" }, { status: 400 });
+          const ensurePublishAlarm = async () => {
+            const poller = getPollerStub(env);
+            if (poller) await poller.fetch("https://poller/ensure-publish", { method: "POST" }).catch(() => {});
+          };
+          return Response.json(await executeCloudChatTurn(env.AUTODM_KV, env as CloudEnv, msg, ensurePublishAlarm));
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/chat/reset") {
+          await env.AUTODM_KV.put("cloud:chat", "[]");
+          return Response.json({ reset: true });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/instagram/publish") {
+          const body = (await request.json().catch(() => ({}))) as Record<string, any>;
+          const job = await startCloudPublishJob(env.AUTODM_KV, env as CloudEnv, body);
+          const poller = getPollerStub(env);
+          if (poller) {
+            ctx.waitUntil(poller.fetch("https://poller/ensure-publish", { method: "POST" }).catch(() => {}));
+          }
+          return Response.json({ queued: true, job }, { status: 202 });
+        }
+
+        if (request.method === "GET" && url.pathname === "/api/instagram/accounts") {
+          return Response.json(await publicIgAccountsSnapshot(env.AUTODM_KV, env as CloudEnv));
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/instagram/connect") {
+          const body = (await request.json().catch(() => ({}))) as { token?: string; igUserId?: string };
+          const res = await connectCloudIgToken(env.AUTODM_KV, env as CloudEnv, {
+            token: String(body.token ?? ""),
+            igUserId: body.igUserId,
+          });
+          return Response.json(res);
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/instagram/accounts/select") {
+          const body = (await request.json().catch(() => ({}))) as { igUserId?: string };
+          return Response.json(await selectCloudIgAccount(env.AUTODM_KV, env as CloudEnv, String(body.igUserId ?? "")));
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/instagram/disconnect") {
+          const body = (await request.json().catch(() => ({}))) as { igUserId?: string };
+          return Response.json({ igAccounts: await removeCloudIgAccount(env.AUTODM_KV, env as CloudEnv, body.igUserId) });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/accounts") {
+          const body = (await request.json().catch(() => ({}))) as { bulk?: string };
+          return Response.json(await mutateCloudPixiiPool(env.AUTODM_KV, "add_bulk", { text: String(body.bulk ?? "") }));
+        }
+        if (request.method === "POST" && url.pathname === "/api/accounts/rotate") {
+          return Response.json(await mutateCloudPixiiPool(env.AUTODM_KV, "rotate"));
+        }
+        if (request.method === "POST" && url.pathname === "/api/accounts/delete-used") {
+          return Response.json(await mutateCloudPixiiPool(env.AUTODM_KV, "remove_used"));
+        }
+        if (request.method === "POST" && url.pathname === "/api/accounts/delete") {
+          const body = (await request.json().catch(() => ({}))) as { id?: string };
+          return Response.json(await mutateCloudPixiiPool(env.AUTODM_KV, "delete", { id: String(body.id ?? "") }));
+        }
+        if (request.method === "POST" && url.pathname === "/api/accounts/update") {
+          const body = (await request.json().catch(() => ({}))) as { id?: string; status?: string };
+          const op = body.status === "used" ? "mark_used" : "mark_unused";
+          return Response.json(await mutateCloudPixiiPool(env.AUTODM_KV, op, { id: String(body.id ?? "") }));
+        }
+
         if (request.method === "GET" && url.pathname === "/api/mobile/version") {
           const ep = await env.AUTODM_KV.get<Record<string, any>>("mobile:endpoint", "json").catch(() => null);
-          return Response.json(ep?.appVersion ?? { versionCode: 0, versionName: "0.0" });
+          const bundled = {
+            versionCode: 3,
+            versionName: "3.0",
+            notes:
+              "Zero-PC Cloud Mode: chat, AI captions, ASIN generation via GitHub Runner, Gallery HTTPS image/reel playback & 1-tap IG publishing, and Pixii/IG management directly on Cloudflare.",
+            apkUrl: "https://github.com/vrajsavanii/aureonecom/raw/main/Aureon-Studio.apk",
+          };
+          const stored = ep?.appVersion as { versionCode?: number } | undefined;
+          return Response.json(stored?.versionCode ? stored : bundled);
         }
 
         if (request.method === "POST" && url.pathname === "/api/bridge/request") {
@@ -565,6 +743,9 @@ export default {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(JSON.stringify({ event: "fetch_error", path: url.pathname, error: msg }));
+      if (url.pathname.startsWith("/api/") && (await isAuthorizedAdmin(request, env))) {
+        return Response.json({ error: msg }, { status: 400 });
+      }
       return Response.json({ error: "Internal server error" }, { status: 500 });
     }
   },
