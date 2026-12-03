@@ -79,6 +79,22 @@ fun SettingsTab(ui: AppUiState, vm: MainViewModel) {
                 onClick = { activeModal = SettingsModal.CONNECTION },
             )
         }
+
+        item {
+            val upd = ui.availableUpdate
+            val hasNew = upd != null && upd.versionCode > ui.installedVersionCode
+            SettingsMenuRow(
+                title = "App Version & Updates",
+                subtitle = if (hasNew) {
+                    "New v${upd.versionName} ready — tap to check/install"
+                } else {
+                    "Installed v${ui.installedVersionName} (Build ${ui.installedVersionCode}) · Tap to check"
+                },
+                badge = if (hasNew) "Update v${upd.versionName}" else "v${ui.installedVersionName}",
+                highlighted = hasNew,
+                onClick = { vm.checkForUpdates(manual = true) },
+            )
+        }
     }
 
     when (activeModal) {

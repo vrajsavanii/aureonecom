@@ -1,10 +1,15 @@
 package com.example.aureonstudio.data
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.util.LruCache
+import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -12,6 +17,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -168,6 +174,9 @@ data class CloudProbeResult(
 class StudioClient {
 
     companion object {
+        const val GITHUB_VERSION_URL = "https://raw.githubusercontent.com/vrajsavanii/aureonecom/main/mobile-version.json"
+        const val GITHUB_APK_URL = "https://github.com/vrajsavanii/aureonecom/raw/main/Aureon-Studio.apk"
+
         internal fun resolvePoolCounts(
             readyCount: Int?,
             total: Int?,
@@ -180,6 +189,30 @@ class StudioClient {
             legacyTotal ?: total ?: 0,
             legacyUsed ?: usedCount ?: 0,
         )
+
+        internal fun parseAppVersion(obj: JSONObject?, source: String): AppVersionInfo? {
+            if (obj == null) return null
+            val code = obj.optInt("versionCode", 0)
+            if (code <= 0) return null
+            return AppVersionInfo(
+                versionCode = code,
+                versionName = obj.optString("versionName", "$code.0").ifBlank { "$code.0" },
+                notes = obj.optString("notes", "").takeIf { it != "null" }.orEmpty(),
+                apkUrl = obj.optString("apkUrl", GITHUB_APK_URL).ifBlank { GITHUB_APK_URL },
+                sizeBytes = obj.optLong("sizeBytes", 0L),
+                source = source,
+            )
+        }
+
+        fun getInstalledAppVersion(context: Context): Pair<Int, String> {
+            return runCatching {
+                @Suppress("DEPRECATION")
+                val info = context.packageManager.getPackageInfo(context.packageName, 0)
+                val code = PackageInfoCompat.getLongVersionCode(info).toInt()
+                val name = info.versionName ?: "$code.0"
+                code to name
+            }.getOrDefault(1 to "1.0")
+        }
 
         internal fun resolveMediaUrl(pcUrl: String, relUrl: String, token: String?): String {
             val base = pcUrl.trim().trimEnd('/')
@@ -348,6 +381,7 @@ class StudioClient {
             logs = parsedLogs,
         )
 
+        val cloudVer = parseAppVersion(ep?.optJSONObject("appVersion"), source = "Cloudflare")
         val snapObj = ep?.optJSONObject("snapshot")
         val fallback = if (pcOnline && snapObj != null) {
             val poolObj = snapObj.optJSONObject("pool")
@@ -370,6 +404,7 @@ class StudioClient {
                 serverChat = parseChat(snapObj.optJSONArray("chat")),
                 serverLogs = parseServerLogs(snapObj.optJSONArray("logs")),
                 cloud = summary,
+                latestAppVersion = cloudVer,
             )
         } else {
             null
@@ -433,6 +468,7 @@ class StudioClient {
                 chatBusy = chatObj?.optBoolean("busy", false) ?: false,
                 serverLogs = parseServerLogs(j.optJSONArray("logs")),
                 cloud = cloud,
+                latestAppVersion = parseAppVersion(j.optJSONObject("appVersion"), source = mode.label),
             )
         }
 
@@ -608,6 +644,127 @@ class StudioClient {
 
     suspend fun clearCloudAutoDmHistory(cfg: ConnConfig) = withContext(Dispatchers.IO) {
         httpRequest("${cfg.cloudUrl.trimEnd('/')}/api/history/clear", method = "POST", token = cfg.token, jsonBody = JSONObject())
+    }
+
+    suspend fun checkLatestAppVersion(
+        cfg: ConnConfig,
+        directUrl: String?,
+        knownOverviewVersion: AppVersionInfo?,
+    ): AppVersionInfo? = withContext(Dispatchers.IO) {
+        val candidates = mutableListOf<AppVersionInfo>()
+        if (knownOverviewVersion != null) candidates.add(knownOverviewVersion)
+
+        if (directUrl != null) {
+            runCatching {
+                val j = httpRequest("$directUrl/api/mobile/version", token = cfg.token, connectTimeoutMs = 3_000, readTimeoutMs = 5_000)
+                parseAppVersion(j, source = "PC Studio")?.let { info ->
+                    val resolvedUrl = if (j.optBoolean("apkAvailable", false)) "$directUrl/api/mobile/apk" else info.apkUrl
+                    candidates.add(info.copy(apkUrl = resolvedUrl))
+                }
+            }
+        }
+
+        if (cfg.cloudUrl.isNotBlank() && cfg.token.isNotBlank()) {
+            runCatching {
+                val j = httpRequest("${cfg.cloudUrl.trimEnd('/')}/api/mobile/version", token = cfg.token, connectTimeoutMs = 4_000, readTimeoutMs = 6_000)
+                parseAppVersion(j, source = "Cloudflare")?.let { candidates.add(it) }
+            }
+        }
+
+        runCatching {
+            val j = httpRequest(GITHUB_VERSION_URL, connectTimeoutMs = 5_000, readTimeoutMs = 7_000)
+            parseAppVersion(j, source = "GitHub")?.let { candidates.add(it) }
+        }
+
+        candidates.maxByOrNull { it.versionCode }
+    }
+
+    suspend fun downloadApkUpdate(
+        context: Context,
+        cfg: ConnConfig,
+        directUrl: String?,
+        info: AppVersionInfo,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+    ): File = withContext(Dispatchers.IO) {
+        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val tmpFile = File(dir, "Aureon-Studio-update.tmp")
+        val targetFile = File(dir, "Aureon-Studio-update.apk")
+
+        val urls = buildList {
+            if (directUrl != null) add("$directUrl/api/mobile/apk" to true)
+            if (info.apkUrl.isNotBlank()) add(info.apkUrl to (directUrl != null && info.apkUrl.startsWith(directUrl)))
+            add(GITHUB_APK_URL to false)
+        }.distinctBy { it.first }
+
+        var lastError: Exception? = null
+        for ((downloadUrl, useBearer) in urls) {
+            try {
+                val conn = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    connectTimeout = 8_000
+                    readTimeout = 45_000
+                    if (useBearer && cfg.token.isNotBlank()) {
+                        setRequestProperty("Authorization", "Bearer ${cfg.token}")
+                    }
+                }
+                try {
+                    val code = conn.responseCode
+                    if (code !in 200..299) throw IllegalStateException("HTTP $code downloading update")
+                    val total = conn.contentLengthLong.takeIf { it > 0L } ?: info.sizeBytes
+                    var downloaded = 0L
+                    val buf = ByteArray(16 * 1024)
+                    conn.inputStream.use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                output.write(buf, 0, n)
+                                downloaded += n
+                                onProgress(downloaded, total)
+                            }
+                        }
+                    }
+                    // Verify APK is a valid ZIP container ("PK") rather than an HTML error response
+                    val magic = tmpFile.inputStream().use { s -> ByteArray(2).also { s.read(it) } }
+                    if (tmpFile.length() < 100_000L || magic[0] != 0x50.toByte() || magic[1] != 0x4B.toByte()) {
+                        tmpFile.delete()
+                        throw IllegalStateException("Downloaded file is not a valid APK package")
+                    }
+                    if (targetFile.exists()) targetFile.delete()
+                    if (!tmpFile.renameTo(targetFile)) {
+                        tmpFile.copyTo(targetFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+                    return@withContext targetFile
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (e: Exception) {
+                lastError = e
+                tmpFile.delete()
+            }
+        }
+        throw (lastError ?: IllegalStateException("Could not download APK update"))
+    }
+
+    fun installDownloadedApk(context: Context, apkFile: File): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+            val permIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                data = Uri.parse("package:${context.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(permIntent)
+            return false
+        }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        return true
     }
 
     private fun parseJobs(arr: JSONArray?): List<JobItem> {

@@ -3,6 +3,7 @@ package com.example.aureonstudio.ui.main
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.aureonstudio.data.AppVersionInfo
 import com.example.aureonstudio.data.ChatMsg
 import com.example.aureonstudio.data.CloudHealthSummary
 import com.example.aureonstudio.data.ConfigStore
@@ -13,6 +14,7 @@ import com.example.aureonstudio.data.RouteMode
 import com.example.aureonstudio.data.RunItem
 import com.example.aureonstudio.data.StudioClient
 import com.example.aureonstudio.data.StudioOverview
+import com.example.aureonstudio.data.UpdateDownloadState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,6 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 
 data class AppUiState(
     val config: ConnConfig = ConnConfig(),
@@ -33,6 +36,11 @@ data class AppUiState(
     val notice: String? = null,
     val error: String? = null,
     val captionsByRun: Map<String, String> = emptyMap(),
+    val installedVersionCode: Int = 2,
+    val installedVersionName: String = "2.0",
+    val availableUpdate: AppVersionInfo? = null,
+    val updateDismissedForCode: Int? = null,
+    val updateProgress: UpdateDownloadState = UpdateDownloadState(),
 ) {
     val activeThread: LocalChatThread?
         get() = chatThreads.firstOrNull { it.id == activeThreadId } ?: chatThreads.firstOrNull()
@@ -54,15 +62,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun initState(): AppUiState {
         val threads = chatStore.loadThreads()
+        val (vCode, vName) = StudioClient.getInstalledAppVersion(getApplication())
         return AppUiState(
             config = store.load(),
             chatThreads = threads,
             activeThreadId = threads.firstOrNull()?.id.orEmpty(),
+            installedVersionCode = vCode,
+            installedVersionName = vName,
         )
     }
 
     init {
         refresh()
+        checkForUpdates(manual = false)
         viewModelScope.launch {
             while (true) {
                 val hasActiveWork = _ui.value.overview.jobs.any { it.phase == "running" || it.phase == "queued" } ||
@@ -186,6 +198,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         overview = overview,
                         loading = false,
                         captionsByRun = mergedCaptions,
+                        availableUpdate = overview.latestAppVersion?.takeIf { it.versionCode > state.installedVersionCode }
+                            ?: state.availableUpdate,
                     )
                 }
             } catch (err: Exception) {
@@ -436,6 +450,122 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 refresh(silent = true)
             } catch (err: Exception) {
                 _ui.update { it.copy(busyAction = null, error = err.message ?: "Failed to clear history") }
+            }
+        }
+    }
+
+    // -------------------------------- Live In-App App Updates
+
+    fun checkForUpdates(manual: Boolean = false) {
+        viewModelScope.launch {
+            if (manual) {
+                _ui.update { it.copy(busyAction = "Checking for app updates…", error = null) }
+            }
+            val s = _ui.value
+            val latest = client.checkLatestAppVersion(
+                cfg = s.config,
+                directUrl = s.overview.activePcUrl,
+                knownOverviewVersion = s.overview.latestAppVersion,
+            )
+            if (latest != null && latest.versionCode > s.installedVersionCode) {
+                _ui.update {
+                    it.copy(
+                        busyAction = if (manual) null else it.busyAction,
+                        availableUpdate = latest,
+                        updateDismissedForCode = if (manual) null else it.updateDismissedForCode,
+                    )
+                }
+            } else if (manual) {
+                _ui.update {
+                    it.copy(
+                        busyAction = null,
+                        notice = "You are on the latest version (v${s.installedVersionName})",
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissUpdatePopup() {
+        _ui.update {
+            it.copy(
+                updateDismissedForCode = it.availableUpdate?.versionCode ?: it.updateDismissedForCode,
+                updateProgress = it.updateProgress.copy(error = null),
+            )
+        }
+    }
+
+    fun startUpdateInstall() {
+        val state = _ui.value
+        val info = state.availableUpdate ?: return
+        val existingPath = state.updateProgress.readyFilePath
+        if (existingPath != null && File(existingPath).exists() && !state.updateProgress.downloading) {
+            val launched = client.installDownloadedApk(getApplication(), File(existingPath))
+            if (!launched) {
+                _ui.update {
+                    it.copy(
+                        updateProgress = it.updateProgress.copy(
+                            needsPermission = true,
+                            error = "Enable 'Allow from this source' in Android Settings, then tap Install Update again.",
+                        ),
+                    )
+                }
+            } else {
+                _ui.update { it.copy(updateProgress = it.updateProgress.copy(needsPermission = false, error = null)) }
+            }
+            return
+        }
+
+        if (state.updateProgress.downloading) return
+
+        viewModelScope.launch {
+            _ui.update {
+                it.copy(
+                    updateProgress = UpdateDownloadState(downloading = true, percent = 0),
+                )
+            }
+            try {
+                val apkFile = client.downloadApkUpdate(
+                    context = getApplication(),
+                    cfg = state.config,
+                    directUrl = state.overview.activePcUrl,
+                    info = info,
+                ) { downloaded, total ->
+                    val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 99) else 0
+                    _ui.update { st ->
+                        st.copy(
+                            updateProgress = st.updateProgress.copy(
+                                downloading = true,
+                                percent = pct,
+                                downloadedBytes = downloaded,
+                                totalBytes = total,
+                            ),
+                        )
+                    }
+                }
+                val launched = client.installDownloadedApk(getApplication(), apkFile)
+                _ui.update { st ->
+                    st.copy(
+                        updateProgress = UpdateDownloadState(
+                            downloading = false,
+                            percent = 100,
+                            downloadedBytes = apkFile.length(),
+                            totalBytes = apkFile.length(),
+                            readyFilePath = apkFile.absolutePath,
+                            needsPermission = !launched,
+                            error = if (!launched) "Enable 'Allow from this source' in Android Settings, then tap Install Update again." else null,
+                        ),
+                    )
+                }
+            } catch (err: Exception) {
+                _ui.update { st ->
+                    st.copy(
+                        updateProgress = UpdateDownloadState(
+                            downloading = false,
+                            error = err.message ?: "Download failed",
+                        ),
+                    )
+                }
             }
         }
     }

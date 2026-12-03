@@ -151,6 +151,25 @@ data class CloudHealthSummary(
     val logs: List<AutoDmLogItem> = emptyList(),
 )
 
+data class AppVersionInfo(
+    val versionCode: Int,
+    val versionName: String,
+    val notes: String,
+    val apkUrl: String,
+    val sizeBytes: Long = 0L,
+    val source: String = "",
+)
+
+data class UpdateDownloadState(
+    val downloading: Boolean = false,
+    val percent: Int = 0,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val readyFilePath: String? = null,
+    val needsPermission: Boolean = false,
+    val error: String? = null,
+)
+
 data class StudioOverview(
     val pcOnline: Boolean = false,
     val routeMode: RouteMode = RouteMode.DISCONNECTED,
@@ -171,4 +190,5 @@ data class StudioOverview(
     val chatBusy: Boolean = false,
     val serverLogs: List<ServerLogItem> = emptyList(),
     val cloud: CloudHealthSummary = CloudHealthSummary(),
+    val latestAppVersion: AppVersionInfo? = null,
 )

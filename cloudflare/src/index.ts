@@ -456,6 +456,7 @@ export default {
             poolAvailable: typeof body.poolAvailable === "number" ? body.poolAvailable : prev.poolAvailable ?? 0,
             poolTotal: typeof body.poolTotal === "number" ? body.poolTotal : prev.poolTotal ?? 0,
             activeJobs: typeof body.activeJobs === "number" ? body.activeJobs : prev.activeJobs ?? 0,
+            appVersion: body.appVersion && typeof body.appVersion === "object" ? body.appVersion : prev.appVersion ?? null,
             snapshot: body.snapshot !== undefined ? body.snapshot : prev.snapshot ?? null,
             updatedAt: new Date().toISOString(),
           };
@@ -489,6 +490,11 @@ export default {
             },
             logs: logs.slice(-20),
           });
+        }
+
+        if (request.method === "GET" && url.pathname === "/api/mobile/version") {
+          const ep = await env.AUTODM_KV.get<Record<string, any>>("mobile:endpoint", "json").catch(() => null);
+          return Response.json(ep?.appVersion ?? { versionCode: 0, versionName: "0.0" });
         }
 
         if (request.method === "POST" && url.pathname === "/api/bridge/request") {

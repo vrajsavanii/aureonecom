@@ -1,10 +1,13 @@
 package com.example.aureonstudio
 
+import com.example.aureonstudio.data.AppVersionInfo
 import com.example.aureonstudio.data.ConnConfig
 import com.example.aureonstudio.data.LocalChatStore
 import com.example.aureonstudio.data.RouteMode
 import com.example.aureonstudio.data.StudioClient
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StudioModelsTest {
@@ -38,5 +41,12 @@ class StudioModelsTest {
     fun derivesChatThreadTitlesCleanly() {
         assertEquals("generate B0HS9XKTQT", LocalChatStore.deriveTitle("  generate   B0HS9XKTQT "))
         assertEquals("Generate and post reel for B0HS…", LocalChatStore.deriveTitle("Generate and post reel for B0HS9XKTQT onto @aurnecom"))
+    }
+
+    @Test
+    fun appVersionInfoTracksUpgradeCheck() {
+        val v = AppVersionInfo(versionCode = 3, versionName = "3.0", notes = "New features", apkUrl = StudioClient.GITHUB_APK_URL)
+        assertTrue(v.versionCode > 2)
+        assertNull(StudioClient.parseAppVersion(null, "test"))
     }
 }

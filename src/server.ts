@@ -10,7 +10,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import path from "node:path";
 import { mkdir, readFile, readdir, rm, stat, unlink, writeFile } from "node:fs/promises";
-import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { BrowserContext } from "playwright";
 import {
@@ -3445,6 +3445,35 @@ function findBuiltApkPath(): string | null {
   return null;
 }
 
+function readMobileAppVersion() {
+  const manifestPath = path.join(ROOT, "mobile-version.json");
+  const apkPath = findBuiltApkPath();
+  const sizeBytes = apkPath ? statSync(apkPath).size : 0;
+  let versionCode = 1;
+  let versionName = "1.0";
+  let notes = "";
+  let apkUrl = "https://github.com/vrajsavanii/aureonecom/raw/main/Aureon-Studio.apk";
+
+  try {
+    if (existsSync(manifestPath)) {
+      const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+      if (typeof parsed.versionCode === "number" && parsed.versionCode > 0) versionCode = Math.floor(parsed.versionCode);
+      if (typeof parsed.versionName === "string" && parsed.versionName.trim()) versionName = parsed.versionName.trim();
+      if (typeof parsed.notes === "string") notes = parsed.notes.trim();
+      if (typeof parsed.apkUrl === "string" && parsed.apkUrl.trim()) apkUrl = parsed.apkUrl.trim();
+    }
+  } catch {}
+
+  return {
+    versionCode,
+    versionName,
+    notes,
+    apkUrl,
+    sizeBytes,
+    apkAvailable: Boolean(apkPath),
+  };
+}
+
 async function mobileOverviewPayload(includeToken = false) {
   const [runs, scrapes, ig] = await Promise.all([
     listRuns().catch(() => []),
@@ -3457,13 +3486,15 @@ async function mobileOverviewPayload(includeToken = false) {
   const lanUrls = getLanUrls(currentPort);
   const cloudUrl = (process.env.CLOUDFLARE_WORKER_URL ?? "").trim().replace(/\/+$/, "") || null;
   const secret = remoteAccessSecret();
+  const appVersion = readMobileAppVersion();
   return {
     pcOnline: true,
     cloudUrl,
     tunnelUrl: currentTunnelUrl,
     lanUrl: lanUrls[0] ?? null,
     lanUrls,
-    apkAvailable: Boolean(findBuiltApkPath()),
+    apkAvailable: appVersion.apkAvailable,
+    appVersion,
     ...(includeToken && secret ? { accessToken: secret } : {}),
     snapshot: snap,
     pool,
@@ -3521,6 +3552,7 @@ async function syncMobileEndpointToCloud(pcOnline = true): Promise<void> {
         poolAvailable: pool.readyCount,
         poolTotal: pool.total,
         activeJobs,
+        appVersion: readMobileAppVersion(),
         snapshot: pcOnline
           ? {
               activeJobs,
@@ -3695,8 +3727,12 @@ const server = http.createServer(async (req, res) => {
         lanUrls: info.lanUrls,
         tunnelUrl: info.tunnelUrl,
         apkAvailable: info.apkAvailable,
+        appVersion: info.appVersion,
         ...("accessToken" in info ? { accessToken: info.accessToken } : {}),
       });
+    }
+    if (route === "GET /api/mobile/version") {
+      return sendJson(res, 200, readMobileAppVersion());
     }
     if (route === "GET /api/mobile/overview") {
       return sendJson(res, 200, await mobileOverviewPayload(false));

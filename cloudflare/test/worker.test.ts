@@ -642,12 +642,23 @@ describe("Cloudflare 24/7 Auto-DM Worker", () => {
           pcOnline: true,
           poolAvailable: 5,
           poolTotal: 15,
+          appVersion: { versionCode: 2, versionName: "2.0" },
         }),
       }),
       env,
       makeCtx(),
     );
     expect(epRes.status).toBe(200);
+
+    const verJson = (await (
+      await worker.fetch(
+        new Request("https://example.workers.dev/api/mobile/version", { headers: { authorization: "Bearer admin_secret_123" } }),
+        env,
+        makeCtx(),
+      )
+    ).json()) as { versionCode: number; versionName: string };
+    expect(verJson.versionCode).toBe(2);
+    expect(verJson.versionName).toBe("2.0");
 
     const statusJson = (await (
       await worker.fetch(

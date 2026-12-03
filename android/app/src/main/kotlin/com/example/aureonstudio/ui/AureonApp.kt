@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -16,6 +17,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.aureonstudio.data.AppVersionInfo
 import com.example.aureonstudio.data.RouteMode
 import com.example.aureonstudio.ui.main.AppUiState
 import com.example.aureonstudio.ui.main.MainViewModel
@@ -115,6 +117,110 @@ fun AureonApp(vm: MainViewModel = viewModel()) {
             }
         }
     }
+
+    val updateInfo = ui.availableUpdate
+    if (updateInfo != null &&
+        updateInfo.versionCode > ui.installedVersionCode &&
+        ui.updateDismissedForCode != updateInfo.versionCode
+    ) {
+        AppUpdateDialog(
+            info = updateInfo,
+            ui = ui,
+            onUpdate = { vm.startUpdateInstall() },
+            onDismiss = { vm.dismissUpdatePopup() },
+        )
+    }
+}
+
+@Composable
+private fun AppUpdateDialog(
+    info: AppVersionInfo,
+    ui: AppUiState,
+    onUpdate: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val prog = ui.updateProgress
+    val sizeMb = if (info.sizeBytes > 0L) String.format("%.1f MB", info.sizeBytes / (1024f * 1024f)) else null
+    val hasDownloaded = prog.readyFilePath != null && prog.percent == 100 && !prog.downloading
+
+    AlertDialog(
+        onDismissRequest = { if (!prog.downloading) onDismiss() },
+        containerColor = AureonSurface,
+        titleContentColor = AureonText,
+        textContentColor = AureonText,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("Update Available", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                StatusPill(text = "v${info.versionName}", highlighted = true)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Installed: v${ui.installedVersionName}  →  New: v${info.versionName}" +
+                        (sizeMb?.let { " ($it)" } ?: ""),
+                    color = AureonSecondary,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 13.sp,
+                )
+                if (info.notes.isNotBlank()) {
+                    Text(info.notes, color = AureonText, fontSize = 13.sp, lineHeight = 19.sp)
+                }
+                if (prog.downloading) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        LinearProgressIndicator(
+                            progress = { if (prog.totalBytes > 0L) prog.percent / 100f else 0.35f },
+                            color = AureonSecondary,
+                            trackColor = AureonSurfaceAlt,
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                        )
+                        Text(
+                            text = if (prog.totalBytes > 0L) "Downloading update… ${prog.percent}%" else "Downloading update…",
+                            color = AureonMuted,
+                            fontSize = 12.sp,
+                        )
+                    }
+                } else if (hasDownloaded && !prog.needsPermission) {
+                    Text("APK downloaded — launching Android installer…", color = AureonSecondary, fontSize = 12.5.sp)
+                }
+                if (!prog.error.isNullOrBlank()) {
+                    Surface(
+                        color = AureonPrimarySoft,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, AureonLine),
+                    ) {
+                        Text(prog.error, color = AureonPrimary, fontSize = 12.sp, modifier = Modifier.padding(10.dp))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onUpdate,
+                enabled = !prog.downloading,
+                colors = ButtonDefaults.buttonColors(containerColor = AureonPrimary, contentColor = Color.White),
+            ) {
+                Text(
+                    text = when {
+                        prog.downloading -> "Downloading…"
+                        hasDownloaded -> "Install Update"
+                        else -> "Update Now"
+                    },
+                )
+            }
+        },
+        dismissButton = {
+            if (!prog.downloading) {
+                TextButton(onClick = onDismiss) {
+                    Text("Later", color = AureonMuted)
+                }
+            }
+        },
+    )
 }
 
 @Composable

@@ -1759,11 +1759,16 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
       await page.click("#dmClearLogsBtn");
       await page.waitForFunction(() => document.getElementById("dmLogCount")?.textContent === "0");
 
-      // 5. Mobile APK discovery, IG accounts endpoint, & remote proxy security check
+      // 5. Mobile APK discovery, version check, IG accounts endpoint, & remote proxy security check
       const mobInfoRes = await fetch(`${base}/api/mobile/info`);
       expect(mobInfoRes.status).toBe(200);
       const mobInfo = await mobInfoRes.json();
       expect(mobInfo.pcOnline).toBe(true);
+      expect(typeof mobInfo.appVersion?.versionCode).toBe("number");
+      const mobVerRes = await fetch(`${base}/api/mobile/version`);
+      expect(mobVerRes.status).toBe(200);
+      const mobVer = await mobVerRes.json();
+      expect(mobVer.versionCode).toBeGreaterThanOrEqual(1);
       const mobOverRes = await fetch(`${base}/api/mobile/overview`);
       expect(mobOverRes.status).toBe(200);
       const mobOver = await mobOverRes.json();
