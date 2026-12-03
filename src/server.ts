@@ -3709,6 +3709,9 @@ const server = http.createServer(async (req, res) => {
       res.end();
       return;
     }
+    if (route === "GET /api/health") {
+      return sendJson(res, 200, { ok: true, uptimeSec: Math.round(process.uptime()) });
+    }
 
     const auth = authorizeRequest(req, url);
     if (!auth.ok) {
@@ -4507,14 +4510,20 @@ server.listen(PORT, LISTEN_HOST, () => {
   }
 
   if (hasCloudSync) {
+    const publicUrlOverride = (process.env.PUBLIC_STUDIO_URL ?? "").trim().replace(/\/+$/, "") || undefined;
+    const namedTunnelToken = (process.env.CLOUDFLARED_TUNNEL_TOKEN ?? "").trim() || undefined;
     if (process.env.DISABLE_TUNNEL !== "1") {
       tunnelHandle = startCloudflareTunnel(actualPort, {
+        publicUrl: publicUrlOverride,
+        tunnelToken: namedTunnelToken,
         onUrl: (tunnelUrl) => {
           currentTunnelUrl = tunnelUrl;
           void syncMobileEndpointToCloud(true);
         },
         onLog: (level, text) => log(level, text),
       });
+    } else if (publicUrlOverride) {
+      currentTunnelUrl = publicUrlOverride;
     }
     void syncMobileEndpointToCloud(true);
     setInterval(() => void syncMobileEndpointToCloud(true), 45_000).unref();

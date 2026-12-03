@@ -1783,6 +1783,10 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
       expect(igSelBad.status).toBe(400);
       const proxiedDenied = await fetch(`${base}/api/mobile/overview`, { headers: { "cf-connecting-ip": "8.8.8.8" } });
       expect(proxiedDenied.status).toBe(401);
+      const healthRes = await fetch(`${base}/api/health`, { headers: { "cf-connecting-ip": "8.8.8.8" } });
+      expect(healthRes.status).toBe(200);
+      const healthJson = await healthRes.json();
+      expect(healthJson.ok).toBe(true);
     } finally {
       await browser.close();
       proc.kill();

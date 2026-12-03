@@ -46,11 +46,15 @@ export type ProgressEvent =
 export type ProgressFn = (event: ProgressEvent) => void;
 
 export function launch(visible: boolean, width = 1440, height = 900, profileDir = PROFILE_DIR) {
+  const noDisplayServer = process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
+  const headless = !visible || noDisplayServer || process.env.HEADLESS === "1";
+  const linuxArgs =
+    process.platform === "linux" ? ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"] : [];
   return chromium.launchPersistentContext(profileDir, {
-    headless: !visible,
+    headless,
     acceptDownloads: true,
     viewport: { width, height },
-    args: ["--disable-blink-features=AutomationControlled"],
+    args: ["--disable-blink-features=AutomationControlled", ...linuxArgs],
   });
 }
 

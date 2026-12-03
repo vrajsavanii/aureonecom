@@ -45,8 +45,10 @@ export function findCloudflaredBinary(): string | null {
     path.join(process.env.LOCALAPPDATA ?? "", "Aureon", "bin", "cloudflared.exe"),
     "C:\\Program Files (x86)\\cloudflared\\cloudflared.exe",
     "C:\\Program Files\\cloudflared\\cloudflared.exe",
+    "/usr/bin/cloudflared",
     "/usr/local/bin/cloudflared",
     "/opt/homebrew/bin/cloudflared",
+    path.join(os.homedir(), ".local", "bin", "cloudflared"),
   ].filter(Boolean);
   for (const p of candidates) {
     if (existsSync(p)) return p;
@@ -63,25 +65,42 @@ export function findCloudflaredBinary(): string | null {
   return null;
 }
 
-/** Starts a managed `cloudflared tunnel --url` process and keeps it alive until `.stop()`. */
+/** Starts a managed `cloudflared` tunnel (Quick Tunnel or Named Tunnel token) or uses static `publicUrl`. */
 export function startCloudflareTunnel(
   port: number,
   options: {
+    publicUrl?: string;
+    tunnelToken?: string;
     onUrl: (url: string | null) => void;
     onLog?: (level: "info" | "warn", text: string) => void;
   },
 ): TunnelHandle {
+  const staticUrl = (options.publicUrl ?? "").trim().replace(/\/+$/, "") || null;
+  const namedToken = (options.tunnelToken ?? "").trim() || null;
+
+  if (staticUrl && !namedToken) {
+    options.onLog?.("info", `Mobile remote endpoint active (static URL): ${staticUrl}`);
+    options.onUrl(staticUrl);
+    return { getUrl: () => staticUrl, stop: () => {} };
+  }
+
   const bin = findCloudflaredBinary();
   if (!bin) {
-    return { getUrl: () => null, stop: () => {} };
+    if (staticUrl) options.onUrl(staticUrl);
+    return { getUrl: () => staticUrl, stop: () => {} };
   }
 
   let stopped = false;
-  let currentUrl: string | null = null;
+  let currentUrl: string | null = staticUrl;
   let pendingUrl: string | null = null;
   let child: ChildProcess | null = null;
   let retryMs = 3_000;
   let timer: NodeJS.Timeout | null = null;
+
+  if (staticUrl) {
+    options.onLog?.("info", `Mobile remote tunnel starting (named tunnel): ${staticUrl}`);
+    options.onUrl(staticUrl);
+  }
 
   const waitForDnsAndPublish = async (url: string) => {
     try {
@@ -113,8 +132,11 @@ export function startCloudflareTunnel(
 
   const spawnOnce = () => {
     if (stopped) return;
+    const args = namedToken
+      ? ["tunnel", "--no-autoupdate", "run", "--token", namedToken]
+      : ["tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${port}`];
     try {
-      child = spawn(bin, ["tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${port}`], {
+      child = spawn(bin, args, {
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });
@@ -124,6 +146,7 @@ export function startCloudflareTunnel(
     }
 
     const handleChunk = (chunk: Buffer) => {
+      if (namedToken) return;
       const text = chunk.toString("utf8");
       const m = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i.exec(text);
       if (m && m[0] !== currentUrl && m[0] !== pendingUrl) {
@@ -137,7 +160,7 @@ export function startCloudflareTunnel(
     child.on("exit", () => {
       child = null;
       pendingUrl = null;
-      if (currentUrl) {
+      if (!staticUrl && currentUrl) {
         currentUrl = null;
         options.onUrl(null);
       }

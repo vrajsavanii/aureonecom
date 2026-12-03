@@ -1760,6 +1760,16 @@ describe("src/audio.ts + parallel Instagram publish + agent batch publish", () =
       expect(Array.isArray(tunnelMod.getLanUrls(4173))).toBe(true);
       const bin = tunnelMod.findCloudflaredBinary();
       expect(bin === null || typeof bin === "string").toBe(true);
+      let seenPublicUrl: string | null = null;
+      const staticHandle = tunnelMod.startCloudflareTunnel(4173, {
+        publicUrl: "https://vm.aureon.test/",
+        onUrl: (u: string | null) => {
+          seenPublicUrl = u;
+        },
+      });
+      expect(seenPublicUrl).toBe("https://vm.aureon.test");
+      expect(staticHandle.getUrl()).toBe("https://vm.aureon.test");
+      staticHandle.stop();
     } finally {
       await rm(box, { recursive: true, force: true });
     }

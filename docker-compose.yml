@@ -1,0 +1,20 @@
+services:
+  aureon-studio:
+    build: .
+    container_name: aureon-studio
+    restart: unless-stopped
+    ports:
+      - "4173:4173"
+    env_file:
+      - .env
+    environment:
+      HEADLESS: "1"
+      HOST: "0.0.0.0"
+      PORT: "4173"
+    volumes:
+      - ./out:/app/out
+      - ./.browser-profile:/app/.browser-profile
+      - ./.browser-profiles:/app/.browser-profiles
+      - ./accounts.local.json:/app/accounts.local.json
+      - ./ig-accounts.local.json:/app/ig-accounts.local.json
+    shm_size: "1gb"
