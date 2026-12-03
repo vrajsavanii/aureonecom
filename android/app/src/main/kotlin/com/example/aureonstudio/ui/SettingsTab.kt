@@ -5,7 +5,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -600,14 +602,44 @@ private fun ConnectionModal(ui: AppUiState, vm: MainViewModel, onDismiss: () -> 
             fontFamily = FontFamily.Monospace,
             fontSize = 10.5.sp,
         )
-        Button(
-            onClick = {
-                vm.saveConfig(ui.config.copy(cloudUrl = cloudUrl, token = token, customDirectUrl = customDirectUrl))
-                onDismiss()
-            },
-            colors = ButtonDefaults.buttonColors(containerColor = AureonPrimary, contentColor = Color.White),
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("Save & Connect") }
+        ui.cloudTestResult?.let { resultText ->
+            val ok = ui.cloudTestOk
+            Surface(
+                color = if (ok == true) AureonSecondarySoft else AureonBg,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, if (ok == true) AureonSecondary else if (ok == false) AureonPrimary else AureonLine),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = resultText,
+                    color = if (ok == true) AureonSecondary else AureonText,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(10.dp),
+                )
+            }
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { vm.testCloudConnection(cloudUrl, token) },
+                enabled = !ui.testingCloud && cloudUrl.isNotBlank(),
+                border = BorderStroke(1.dp, AureonSecondary),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(
+                    if (ui.testingCloud) "Testing…" else "Test Cloud",
+                    color = AureonSecondary,
+                    fontSize = 13.sp,
+                )
+            }
+            Button(
+                onClick = {
+                    vm.saveConfig(ui.config.copy(cloudUrl = cloudUrl, token = token, customDirectUrl = customDirectUrl))
+                    onDismiss()
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = AureonPrimary, contentColor = Color.White),
+                modifier = Modifier.weight(1f),
+            ) { Text("Save & Connect", fontSize = 13.sp) }
+        }
     }
 }
 
@@ -645,7 +677,11 @@ private fun ModalShell(
                     }
                 }
                 HorizontalDivider(color = AureonLine)
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
+                Column(
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    content = content,
+                )
             }
         }
     }

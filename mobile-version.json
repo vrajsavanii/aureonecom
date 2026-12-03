@@ -1,7 +1,7 @@
 {
-  "versionCode": 3,
-  "versionName": "3.0",
-  "notes": "Zero-PC Cloud Mode: chat, AI captions, ASIN generation via GitHub Runner, Gallery HTTPS image/reel playback & 1-tap IG publishing, and Pixii/IG management directly on Cloudflare.",
+  "versionCode": 4,
+  "versionName": "3.1",
+  "notes": "Faster Cloud Mode connection discovery, parallel LAN/Tunnel checks, clear Cloudflare connection error diagnostics, and Test Cloud button in Settings.",
   "apkUrl": "https://github.com/vrajsavanii/aureonecom/raw/main/Aureon-Studio.apk",
   "minSupportedVersion": 1
 }

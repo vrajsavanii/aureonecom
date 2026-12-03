@@ -11,6 +11,9 @@ import android.util.LruCache
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -27,9 +30,19 @@ import java.util.UUID
 class ConfigStore(context: Context) {
     private val prefs = context.getSharedPreferences("aureon_studio_prefs", Context.MODE_PRIVATE)
 
+    companion object {
+        internal fun sanitizeToken(raw: String): String =
+            raw.trim()
+                .removePrefix("Bearer ")
+                .removePrefix("bearer ")
+                .trim()
+                .trim('"', '\'')
+                .trim()
+    }
+
     fun load(): ConnConfig = ConnConfig(
         cloudUrl = prefs.getString("cloud_url", ConnConfig.DEFAULT_CLOUD_URL) ?: ConnConfig.DEFAULT_CLOUD_URL,
-        token = prefs.getString("token", "") ?: "",
+        token = sanitizeToken(prefs.getString("token", "") ?: ""),
         lanUrl = prefs.getString("lan_url", "") ?: "",
         tunnelUrl = prefs.getString("tunnel_url", "") ?: "",
         customDirectUrl = prefs.getString("custom_direct_url", "") ?: "",
@@ -38,7 +51,7 @@ class ConfigStore(context: Context) {
     fun save(cfg: ConnConfig) {
         prefs.edit()
             .putString("cloud_url", cfg.cloudUrl.trim().trimEnd('/').ifEmpty { ConnConfig.DEFAULT_CLOUD_URL })
-            .putString("token", cfg.token.trim())
+            .putString("token", sanitizeToken(cfg.token))
             .putString("lan_url", cfg.lanUrl.trim().trimEnd('/'))
             .putString("tunnel_url", cfg.tunnelUrl.trim().trimEnd('/'))
             .putString("custom_direct_url", cfg.customDirectUrl.trim().trimEnd('/'))
@@ -50,7 +63,7 @@ class ConfigStore(context: Context) {
         val prev = load()
         return prev.copy(
             cloudUrl = obj.optString("cloudUrl", prev.cloudUrl).trim().trimEnd('/').ifEmpty { ConnConfig.DEFAULT_CLOUD_URL },
-            token = obj.optString("token", prev.token).trim(),
+            token = sanitizeToken(obj.optString("token", prev.token)),
             lanUrl = obj.optString("lanUrl", prev.lanUrl).trim().trimEnd('/'),
             tunnelUrl = obj.optString("tunnelUrl", prev.tunnelUrl).trim().trimEnd('/'),
         )
@@ -292,9 +305,8 @@ class StudioClient {
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() } } ?: ""
             if (code !in 200..299) {
-                val errMsg = runCatching { JSONObject(text).optString("error") }.getOrNull()?.ifBlank { null }
-                    ?: "HTTP $code from $urlStr"
-                throw IllegalStateException(errMsg)
+                val jsonErr = runCatching { JSONObject(text).optString("error") }.getOrNull()?.takeIf { it.isNotBlank() && it != "null" }
+                throw IllegalStateException(if (jsonErr != null) "HTTP $code: $jsonErr" else "HTTP $code from $urlStr")
             }
             return if (text.isBlank()) JSONObject() else JSONObject(text)
         } finally {
@@ -424,22 +436,68 @@ class StudioClient {
         CloudProbeResult(nextCfg, pcOnline, summary, fallback, cloudStudioEnabled, hasGithubRunner)
     }
 
-    suspend fun findReachableDirectPcUrl(cfg: ConnConfig): Pair<String, RouteMode>? = withContext(Dispatchers.IO) {
-        val candidates = listOfNotNull(
-            cfg.customDirectUrl.takeIf { it.isNotBlank() }?.let { it to RouteMode.DIRECT_TUNNEL },
-            cfg.lanUrl.takeIf { it.isNotBlank() }?.let { it to RouteMode.DIRECT_LAN },
-            cfg.tunnelUrl.takeIf { it.isNotBlank() }?.let { it to RouteMode.DIRECT_TUNNEL },
-        ).distinctBy { it.first }
+    suspend fun findReachableDirectPcUrl(cfg: ConnConfig, skipStaleTunnel: Boolean = false): Pair<String, RouteMode>? =
+        withContext(Dispatchers.IO) {
+            val candidates = listOfNotNull(
+                cfg.customDirectUrl.takeIf { it.isNotBlank() }?.let { it to RouteMode.DIRECT_TUNNEL },
+                cfg.lanUrl.takeIf { it.isNotBlank() }?.let { it to RouteMode.DIRECT_LAN },
+                if (!skipStaleTunnel) cfg.tunnelUrl.takeIf { it.isNotBlank() }?.let { it to RouteMode.DIRECT_TUNNEL } else null,
+            ).distinctBy { it.first }
+            if (candidates.isEmpty()) return@withContext null
 
-        for ((candidate, mode) in candidates) {
-            val timeout = if (mode == RouteMode.DIRECT_LAN) 1_400 else 2_800
-            val ok = runCatching {
-                val res = httpRequest("$candidate/api/mobile/info", token = cfg.token, connectTimeoutMs = timeout, readTimeoutMs = timeout)
-                res.optBoolean("pcOnline", false)
-            }.getOrDefault(false)
-            if (ok) return@withContext candidate to mode
+            val results = coroutineScope {
+                candidates.map { (candidate, mode) ->
+                    async {
+                        val timeout = if (mode == RouteMode.DIRECT_LAN) 950 else 2_000
+                        val ok = runCatching {
+                            val res = httpRequest(
+                                "$candidate/api/mobile/info",
+                                token = cfg.token,
+                                connectTimeoutMs = timeout,
+                                readTimeoutMs = timeout,
+                            )
+                            res.optBoolean("pcOnline", false)
+                        }.getOrDefault(false)
+                        if (ok) candidate to mode else null
+                    }
+                }.awaitAll()
+            }
+            results.firstOrNull { it != null }
         }
-        null
+
+    suspend fun testCloudConnection(cloudUrl: String, rawToken: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val base = cloudUrl.trim().trimEnd('/').ifEmpty { ConnConfig.DEFAULT_CLOUD_URL }
+        val cleanToken = ConfigStore.sanitizeToken(rawToken)
+        val started = System.currentTimeMillis()
+        try {
+            val health = httpRequest("$base/health", connectTimeoutMs = 5_000, readTimeoutMs = 8_000)
+            if (!health.optBoolean("ok", false)) {
+                return@withContext false to "Cloudflare responded without ok=true at $base/health"
+            }
+            if (cleanToken.isBlank()) {
+                val ms = System.currentTimeMillis() - started
+                return@withContext false to "Cloudflare reachable (${ms}ms), now paste your Access Key to authorize."
+            }
+            val ov = httpRequest("$base/api/mobile/overview", token = cleanToken, connectTimeoutMs = 5_000, readTimeoutMs = 10_000)
+            val ms = System.currentTimeMillis() - started
+            val runsCount = ov.optJSONArray("runs")?.length() ?: 0
+            val igUser = ov.optJSONObject("ig")?.optString("username")?.takeIf { it.isNotBlank() && it != "null" }
+            val ready = ov.optJSONObject("pool")?.optInt("readyCount", 0) ?: 0
+            val pcOn = ov.optBoolean("pcOnline", false)
+            val runner = ov.optBoolean("hasGithubRunner", false)
+            val modeLabel = if (pcOn) "Cloud Bridge (PC Online)" else "Cloud Mode · No PC"
+            val summary = buildString {
+                append("Connected ($ms ms) · $modeLabel")
+                append(" · $runsCount Gallery item(s) · $ready Pixii ready")
+                if (igUser != null) append(" · @$igUser")
+                if (!runner) append(" (Add GITHUB_TOKEN to Worker for No-PC ASIN gen)")
+            }
+            true to summary
+        } catch (err: Exception) {
+            val msg = err.message ?: err.javaClass.simpleName
+            val hint = if (msg.contains("401")) " — Invalid Access Key (check CLOUDFLARE_WORKER_ADMIN_KEY)" else ""
+            false to "Cloudflare connection failed: $msg$hint"
+        }
     }
 
     private fun parseOverviewJson(
@@ -477,7 +535,7 @@ class StudioClient {
             poolTotal = poolTotal,
             poolUsed = poolUsed,
             pixiiAccounts = parsePixiiAccounts(poolObj?.optJSONArray("accounts")),
-            maxConcurrency = snap?.optInt("concurrency", snap.optInt("maxConcurrency", 5)) ?: 5,
+            maxConcurrency = snap?.optInt("concurrency", 0)?.takeIf { it > 0 } ?: snap?.optInt("maxConcurrency", 5) ?: 5,
             jobs = parseJobs(snap?.optJSONArray("jobs")),
             publishJobs = parsePublishJobs(snap?.optJSONArray("publishJobs")),
             runs = parseRuns(j.optJSONArray("runs")),

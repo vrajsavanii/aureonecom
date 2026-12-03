@@ -1,6 +1,7 @@
 package com.example.aureonstudio
 
 import com.example.aureonstudio.data.AppVersionInfo
+import com.example.aureonstudio.data.ConfigStore
 import com.example.aureonstudio.data.ConnConfig
 import com.example.aureonstudio.data.LocalChatStore
 import com.example.aureonstudio.data.RouteMode
@@ -61,5 +62,6 @@ class StudioModelsTest {
             "https://pc.example.com/api/media?p=abc",
             StudioClient.resolveMediaUrl("https://pc.example.com/", "/api/media?p=abc", null),
         )
+        assertEquals("abc123", ConfigStore.sanitizeToken("  Bearer \"abc123\" \n"))
     }
 }

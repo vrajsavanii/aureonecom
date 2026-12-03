@@ -36,11 +36,14 @@ data class AppUiState(
     val notice: String? = null,
     val error: String? = null,
     val captionsByRun: Map<String, String> = emptyMap(),
-    val installedVersionCode: Int = 3,
-    val installedVersionName: String = "3.0",
+    val installedVersionCode: Int = 4,
+    val installedVersionName: String = "3.1",
     val availableUpdate: AppVersionInfo? = null,
     val updateDismissedForCode: Int? = null,
     val updateProgress: UpdateDownloadState = UpdateDownloadState(),
+    val testingCloud: Boolean = false,
+    val cloudTestOk: Boolean? = null,
+    val cloudTestResult: String? = null,
 ) {
     val activeThread: LocalChatThread?
         get() = chatThreads.firstOrNull { it.id == activeThreadId } ?: chatThreads.firstOrNull()
@@ -94,7 +97,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun saveConfig(next: ConnConfig, reconnect: Boolean = true) {
         store.save(next)
-        _ui.update { it.copy(config = next, notice = "Connection settings updated", error = null) }
+        _ui.update {
+            it.copy(
+                config = store.load(),
+                notice = "Connection settings updated",
+                error = null,
+                cloudTestResult = null,
+                cloudTestOk = null,
+            )
+        }
         if (reconnect) refresh()
     }
 
@@ -102,10 +113,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         try {
             val next = store.parsePairingJson(raw)
             store.save(next)
-            _ui.update { it.copy(config = next, notice = "Paired with PC Studio & 24/7 Cloud", error = null) }
+            _ui.update {
+                it.copy(
+                    config = store.load(),
+                    notice = "Paired with PC Studio & 24/7 Cloud",
+                    error = null,
+                    cloudTestResult = null,
+                    cloudTestOk = null,
+                )
+            }
             refresh()
         } catch (err: Exception) {
             _ui.update { it.copy(error = "Invalid Pairing JSON: ${err.message}") }
+        }
+    }
+
+    fun testCloudConnection(cloudUrl: String, token: String) {
+        viewModelScope.launch {
+            _ui.update { it.copy(testingCloud = true, cloudTestResult = "Testing Cloudflare Worker…", cloudTestOk = null) }
+            val (ok, msg) = client.testCloudConnection(cloudUrl, token)
+            _ui.update { it.copy(testingCloud = false, cloudTestOk = ok, cloudTestResult = msg) }
         }
     }
 
@@ -159,27 +186,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 var cloudOnline = false
                 var cloudStudioEnabled = false
                 var bridgeFallback: StudioOverview? = null
+                var cloudProbeErr: String? = null
+                var cloudProbed = false
 
                 if (cfg0.cloudUrl.isNotBlank() && cfg0.token.isNotBlank()) {
-                    val probed = runCatching { client.fetchCloudStatus(cfg0) }.getOrNull()
-                    if (probed != null) {
+                    try {
+                        val probed = client.fetchCloudStatus(cfg0)
+                        cloudProbed = true
                         activeCfg = probed.cfg
                         if (activeCfg != cfg0) store.save(activeCfg)
                         cloudHealth = probed.cloudHealth
                         cloudOnline = probed.pcOnlineFromCloud
                         cloudStudioEnabled = probed.cloudStudioEnabled
                         bridgeFallback = probed.fallbackSnapshot
+                    } catch (err: Exception) {
+                        cloudProbeErr = err.message ?: "Cloudflare status request failed"
                     }
                 }
 
-                val direct = client.findReachableDirectPcUrl(activeCfg)
+                val skipStaleTunnel = cloudProbed && !cloudOnline && activeCfg.customDirectUrl.isBlank()
+                val direct = client.findReachableDirectPcUrl(activeCfg, skipStaleTunnel = skipStaleTunnel)
                 val overview = if (direct != null) {
                     val (pcUrl, mode) = direct
                     client.fetchDirectOverview(pcUrl, mode, activeCfg.token, cloudHealth)
                 } else if (cloudOnline && bridgeFallback != null) {
                     bridgeFallback
                 } else if (cloudStudioEnabled && activeCfg.cloudUrl.isNotBlank() && activeCfg.token.isNotBlank()) {
-                    runCatching { client.fetchCloudOverview(activeCfg, cloudHealth) }.getOrElse {
+                    try {
+                        client.fetchCloudOverview(activeCfg, cloudHealth)
+                    } catch (err: Exception) {
+                        cloudProbeErr = err.message ?: "Cloudflare overview request failed"
                         StudioOverview(
                             pcOnline = false,
                             cloudStudioEnabled = true,
@@ -197,6 +233,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
                 ensureSseListener(overview.activePcUrl, activeCfg.token)
 
+                val visibleErr = if (!silent && !overview.canOperateStudio && cloudProbeErr != null) {
+                    if (cloudProbeErr.contains("401")) {
+                        "Cloudflare Access Key rejected (401) — check Settings -> Connection & Pairing."
+                    } else {
+                        "Cloudflare unreachable: $cloudProbeErr"
+                    }
+                } else {
+                    null
+                }
+
                 _ui.update { state ->
                     val mergedCaptions = state.captionsByRun.toMutableMap()
                     for (r in overview.runs) {
@@ -208,6 +254,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         config = activeCfg,
                         overview = overview,
                         loading = false,
+                        error = visibleErr ?: if (!silent) null else state.error,
                         captionsByRun = mergedCaptions,
                         availableUpdate = overview.latestAppVersion?.takeIf { it.versionCode > state.installedVersionCode }
                             ?: state.availableUpdate,
