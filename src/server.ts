@@ -3947,6 +3947,36 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ...ig, igAccounts: await igAccountsSnapshot(ig) });
     }
 
+    if (route === "POST /api/instagram/sync-from-cloud") {
+      const workerUrl = (process.env.CLOUDFLARE_WORKER_URL ?? "").trim().replace(/\/+$/, "");
+      const adminKey = (process.env.CLOUDFLARE_WORKER_ADMIN_KEY || process.env.ADMIN_API_KEY || "").trim();
+      if (!workerUrl || !adminKey) return sendJson(res, 400, { error: "Cloudflare Worker not configured on PC" });
+      const pullRes = await fetch(`${workerUrl}/api/instagram/bundle`, {
+        headers: { authorization: `Bearer ${adminKey}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!pullRes.ok) throw new HttpError(502, `Cloudflare IG sync pull failed (${pullRes.status})`);
+      const bundle = (await pullRes.json()) as {
+        activeIgUserId?: string | null;
+        accounts?: Array<{ igUserId: string; username: string; token: string }>;
+      };
+      const incoming = (bundle.accounts ?? []).filter((a) => a?.igUserId && a?.token);
+      if (incoming.length > 0) {
+        const store = upsertStoredIgAccounts(incoming, bundle.activeIgUserId ?? incoming[0].igUserId);
+        const active = store.accounts.find((a) => a.igUserId === store.activeIgUserId) ?? store.accounts[0];
+        if (active) {
+          await setEnvValue("META_ACCESS_TOKEN", active.token);
+          await setEnvValue("META_IG_USER_ID", active.igUserId);
+        }
+        igCache = null;
+        dmCapCache = null;
+        reelsCache = null;
+        broadcastState();
+      }
+      const ig = await igStatus(true);
+      return sendJson(res, 200, { ok: true, ig, igAccounts: await igAccountsSnapshot(ig) });
+    }
+
     if (route === "POST /api/instagram/disconnect") {
       const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
       const targetId = typeof body.igUserId === "string" ? body.igUserId.trim() : "";

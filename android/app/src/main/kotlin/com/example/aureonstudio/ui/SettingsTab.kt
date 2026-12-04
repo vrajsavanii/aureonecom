@@ -13,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -370,6 +371,9 @@ private fun BulkAddPixiiDialog(onSubmit: (String) -> Unit, onDismiss: () -> Unit
 @Composable
 private fun InstagramAccountsModal(ui: AppUiState, vm: MainViewModel, onDismiss: () -> Unit) {
     var showAddToken by remember { mutableStateOf(false) }
+    var showSetupIgOAuth by remember { mutableStateOf(false) }
+    val uriHandler = LocalUriHandler.current
+    val oauth = ui.overview.igOAuth
 
     ModalShell(title = "Instagram Accounts", onDismiss = onDismiss) {
         val list: List<IgAccountItem> = if (ui.overview.igAccounts.isNotEmpty()) {
@@ -381,6 +385,7 @@ private fun InstagramAccountsModal(ui: AppUiState, vm: MainViewModel, onDismiss:
         }
 
         val canDirectOrCloudIg = ui.overview.activePcUrl != null || (!ui.overview.pcOnline && ui.overview.cloudStudioEnabled)
+        val cloudPaired = ui.config.token.isNotBlank() && ui.config.cloudUrl.isNotBlank()
         if (list.isEmpty()) {
             Text("No Instagram accounts connected yet.", color = AureonMuted, fontSize = 13.sp)
         } else {
@@ -424,17 +429,115 @@ private fun InstagramAccountsModal(ui: AppUiState, vm: MainViewModel, onDismiss:
             }
         }
 
+        HorizontalDivider(color = AureonLine)
+
         Button(
-            onClick = { showAddToken = true },
-            enabled = canDirectOrCloudIg,
-            colors = ButtonDefaults.buttonColors(containerColor = AureonPrimary, contentColor = Color.White),
-            modifier = Modifier.fillMaxWidth(),
+            onClick = {
+                if (oauth.instagramReady) {
+                    vm.startInstagramLogin("instagram") { url -> runCatching { uriHandler.openUri(url) } }
+                } else {
+                    showSetupIgOAuth = true
+                }
+            },
+            enabled = cloudPaired && ui.busyAction == null,
+            colors = ButtonDefaults.buttonColors(containerColor = AureonSecondary, contentColor = Color.White),
+            modifier = Modifier.fillMaxWidth().height(44.dp),
         ) {
             Text(
-                if (canDirectOrCloudIg) "+ Connect Instagram Token" else "Connect via Cloud Mode, Wi-Fi, or Tunnel",
-                fontSize = 13.sp,
+                if (oauth.instagramReady) "Login with Instagram" else "Login with Instagram (1-Time Setup)",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.5.sp,
             )
         }
+
+        OutlinedButton(
+            onClick = {
+                vm.startInstagramLogin("facebook") { url -> runCatching { uriHandler.openUri(url) } }
+            },
+            enabled = cloudPaired && ui.busyAction == null,
+            border = BorderStroke(1.dp, AureonPrimary),
+            modifier = Modifier.fillMaxWidth().height(42.dp),
+        ) {
+            Text("Continue with Facebook (Linked IG Page)", color = AureonPrimary, fontSize = 13.sp)
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            TextButton(onClick = { showSetupIgOAuth = true }) {
+                Text("IG App ID Setup", color = AureonMuted, fontSize = 12.sp)
+            }
+            TextButton(
+                onClick = { showAddToken = true },
+                enabled = canDirectOrCloudIg,
+            ) {
+                Text("Paste Token Manually", color = AureonMuted, fontSize = 12.sp)
+            }
+        }
+    }
+
+    if (showSetupIgOAuth) {
+        var igAppIdInput by remember { mutableStateOf("") }
+        var igAppSecretInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showSetupIgOAuth = false },
+            containerColor = AureonSurface,
+            title = { Text("Instagram Login Setup", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = AureonText) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "From Meta App Dashboard -> Instagram -> API setup with Instagram login, paste your Instagram App ID & Secret, and whitelist this Redirect URI:",
+                        color = AureonMuted,
+                        fontSize = 12.sp,
+                    )
+                    Surface(
+                        color = AureonBg,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, AureonLine),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = oauth.redirectUri,
+                            color = AureonSecondary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(8.dp),
+                        )
+                    }
+                    OutlinedTextField(
+                        value = igAppIdInput,
+                        onValueChange = { igAppIdInput = it },
+                        label = { Text("Instagram App ID") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = igAppSecretInput,
+                        onValueChange = { igAppSecretInput = it },
+                        label = { Text("Instagram App Secret") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.saveInstagramAppCredentials(igAppIdInput, igAppSecretInput) {
+                            showSetupIgOAuth = false
+                            vm.startInstagramLogin("instagram") { url -> runCatching { uriHandler.openUri(url) } }
+                        }
+                    },
+                    enabled = igAppIdInput.isNotBlank() && igAppSecretInput.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AureonSecondary, contentColor = Color.White),
+                ) { Text("Save & Login") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSetupIgOAuth = false }) { Text("Cancel", color = AureonMuted) }
+            },
+        )
     }
 
     if (showAddToken) {

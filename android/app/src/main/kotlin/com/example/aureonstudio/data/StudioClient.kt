@@ -584,6 +584,7 @@ class StudioClient {
         )
         val ig = j.optJSONObject("ig")
         val igAccObj = j.optJSONObject("igAccounts")
+        val igOAuthObj = j.optJSONObject("igOAuth")
         val chatObj = j.optJSONObject("chat")
         val pcOnline = if (activePcUrl != null) true else j.optBoolean("pcOnline", false)
         return StudioOverview(
@@ -596,6 +597,12 @@ class StudioClient {
             igUserId = ig?.optString("igUserId")?.takeIf { it.isNotBlank() && it != "null" },
             igConnected = ig?.optBoolean("connected", false) ?: false,
             igAccounts = parseIgAccounts(igAccObj?.optJSONArray("accounts")),
+            igOAuth = IgOAuthAvailability(
+                instagramReady = igOAuthObj?.optBoolean("instagramReady", false) ?: false,
+                facebookReady = igOAuthObj?.optBoolean("facebookReady", false) ?: false,
+                redirectUri = igOAuthObj?.optString("redirectUri")?.takeIf { it.isNotBlank() && it != "null" }
+                    ?: "${ConnConfig.DEFAULT_CLOUD_URL}/auth/instagram/callback",
+            ),
             poolAvailable = poolAvailable,
             poolTotal = poolTotal,
             poolUsed = poolUsed,
@@ -834,6 +841,52 @@ class StudioClient {
 
     suspend fun removeInstagramAccount(directUrl: String, token: String, igUserId: String) = withContext(Dispatchers.IO) {
         httpRequest("$directUrl/api/instagram/disconnect", method = "POST", token = token, jsonBody = JSONObject().put("igUserId", igUserId))
+    }
+
+    suspend fun startInstagramOAuth(cfg: ConnConfig, provider: String): Pair<String, String> = withContext(Dispatchers.IO) {
+        val base = cfg.cloudUrl.trim().trimEnd('/').ifEmpty { ConnConfig.DEFAULT_CLOUD_URL }
+        val res = httpRequest(
+            "$base/api/instagram/oauth/start",
+            method = "POST",
+            token = cfg.token,
+            jsonBody = JSONObject().put("provider", provider).put("returnUri", "aureonstudio://ig-auth"),
+            readTimeoutMs = 15_000,
+        )
+        val authUrl = res.optString("authorizeUrl", "").trim()
+        val redirectUri = res.optString("redirectUri", "$base/auth/instagram/callback").trim()
+        if (authUrl.isBlank()) throw IllegalStateException("Cloudflare did not return an authorization URL")
+        authUrl to redirectUri
+    }
+
+    suspend fun saveInstagramOAuthAppCreds(
+        cfg: ConnConfig,
+        igAppId: String,
+        igAppSecret: String,
+    ): IgOAuthAvailability = withContext(Dispatchers.IO) {
+        val base = cfg.cloudUrl.trim().trimEnd('/').ifEmpty { ConnConfig.DEFAULT_CLOUD_URL }
+        val body = JSONObject()
+        if (igAppId.isNotBlank()) body.put("igAppId", igAppId.trim())
+        if (igAppSecret.isNotBlank()) body.put("igAppSecret", igAppSecret.trim())
+        val res = httpRequest(
+            "$base/api/instagram/oauth/config",
+            method = "POST",
+            token = cfg.token,
+            jsonBody = body,
+            readTimeoutMs = 15_000,
+        )
+        val obj = res.optJSONObject("igOAuth")
+        IgOAuthAvailability(
+            instagramReady = obj?.optBoolean("instagramReady", false) ?: false,
+            facebookReady = obj?.optBoolean("facebookReady", false) ?: false,
+            redirectUri = obj?.optString("redirectUri")?.takeIf { it.isNotBlank() && it != "null" }
+                ?: "$base/auth/instagram/callback",
+        )
+    }
+
+    suspend fun syncCloudIgToPc(pcUrl: String, token: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            httpRequest("${pcUrl.trimEnd('/')}/api/instagram/sync-from-cloud", method = "POST", token = token, jsonBody = JSONObject())
+        }
     }
 
     suspend fun runCloudAutoDmCheck(cfg: ConnConfig): String = withContext(Dispatchers.IO) {

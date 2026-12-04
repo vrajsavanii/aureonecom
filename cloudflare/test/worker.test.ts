@@ -18,6 +18,10 @@ class MemoryKv {
     this.puts += 1;
     this.store.set(key, value);
   }
+
+  async delete(key: string): Promise<void> {
+    this.store.delete(key);
+  }
 }
 
 function makeEnv(kv: MemoryKv, overrides: Partial<Env> = {}): Env {
@@ -841,5 +845,122 @@ describe("Cloudflare 24/7 Auto-DM Worker", () => {
     );
     expect(chatRes.status).toBe(200);
     expect(ghDispatches.length).toBe(2);
+  });
+
+  test("supports direct Login with Instagram & Meta Facebook OAuth with single-use state and 60-day token upgrade", async () => {
+    const kv = new MemoryKv();
+    const env = makeEnv(kv, { META_APP_ID: "fb_app_123", META_APP_SECRET: "fb_secret_123" } as any);
+
+    globalThis.fetch = (async (input) => {
+      const u = String(input);
+      if (u === "https://api.instagram.com/oauth/access_token") {
+        return new Response(JSON.stringify({ access_token: "IG_SHORT_1", user_id: "998877" }), { status: 200 });
+      }
+      if (u.startsWith("https://graph.instagram.com/access_token")) {
+        return new Response(JSON.stringify({ access_token: "IG_LONG_60D_TOKEN", expires_in: 5184000 }), { status: 200 });
+      }
+      if (u.startsWith("https://graph.instagram.com/") && u.includes("/me?")) {
+        return new Response(JSON.stringify({ user_id: "998877", username: "oauth_creator" }), { status: 200 });
+      }
+      if (u.startsWith("https://graph.facebook.com/") && u.includes("/oauth/access_token") && u.includes("fb_exchange_token")) {
+        return new Response(JSON.stringify({ access_token: "EAA_LONG_60D_TOKEN", expires_in: 5184000 }), { status: 200 });
+      }
+      if (u.startsWith("https://graph.facebook.com/") && u.includes("/oauth/access_token")) {
+        return new Response(JSON.stringify({ access_token: "EAA_SHORT_1" }), { status: 200 });
+      }
+      if (u.startsWith("https://graph.facebook.com/") && u.includes("me/accounts")) {
+        return new Response(
+          JSON.stringify({
+            data: [{ id: "pg_1", instagram_business_account: { id: "17840000999", username: "fb_linked_brand" } }],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    }) as typeof fetch;
+
+    // 1. Configure Instagram Login App ID/Secret via protected endpoint
+    const cfgRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/instagram/oauth/config", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ igAppId: "ig_app_999", igAppSecret: "ig_sec_999" }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(cfgRes.status).toBe(200);
+    const cfgJson = (await cfgRes.json()) as { ok: boolean; igOAuth: { instagramReady: boolean; facebookReady: boolean } };
+    expect(cfgJson.igOAuth.instagramReady).toBe(true);
+    expect(cfgJson.igOAuth.facebookReady).toBe(true);
+
+    // 2. Start Instagram direct OAuth
+    const startIgRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/instagram/oauth/start", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ provider: "instagram" }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(startIgRes.status).toBe(200);
+    const startIg = (await startIgRes.json()) as { authorizeUrl: string; redirectUri: string };
+    expect(startIg.authorizeUrl).toContain("https://api.instagram.com/oauth/authorize");
+    expect(startIg.authorizeUrl).toContain("instagram_business_content_publish");
+    expect(startIg.redirectUri).toBe("https://example.workers.dev/auth/instagram/callback");
+
+    const igState = new URL(startIg.authorizeUrl).searchParams.get("state")!;
+    const cbIg = await worker.fetch(
+      new Request(`https://example.workers.dev/auth/instagram/callback?code=ig_code_1&state=${igState}`),
+      env,
+      makeCtx(),
+    );
+    expect(cbIg.status).toBe(200);
+    const cbHtml = await cbIg.text();
+    expect(cbHtml).toContain("Connected @oauth_creator");
+    expect(cbHtml).toContain("aureonstudio://ig-auth?ok=1");
+    expect(cbHtml).toContain("username=oauth_creator");
+
+    // State replay must be rejected
+    const replayCb = await worker.fetch(
+      new Request(`https://example.workers.dev/auth/instagram/callback?code=ig_code_1&state=${igState}`),
+      env,
+      makeCtx(),
+    );
+    expect(replayCb.status).toBe(400);
+
+    // 3. Start Facebook/Meta Login OAuth for linked IG Business account
+    const startFbRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/instagram/oauth/start", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ provider: "facebook" }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(startFbRes.status).toBe(200);
+    const startFb = (await startFbRes.json()) as { authorizeUrl: string };
+    expect(startFb.authorizeUrl).toContain("https://www.facebook.com/v23.0/dialog/oauth");
+    const fbState = new URL(startFb.authorizeUrl).searchParams.get("state")!;
+
+    const cbFb = await worker.fetch(
+      new Request(`https://example.workers.dev/auth/instagram/callback?code=fb_code_1&state=${fbState}`),
+      env,
+      makeCtx(),
+    );
+    expect(cbFb.status).toBe(200);
+    expect(await cbFb.text()).toContain("Connected @fb_linked_brand");
+
+    // Both accounts should now appear in public bundle
+    const listRes = (await (
+      await worker.fetch(
+        new Request("https://example.workers.dev/api/instagram/accounts", { headers: { authorization: "Bearer admin_secret_123" } }),
+        env,
+        makeCtx(),
+      )
+    ).json()) as { accounts: Array<{ username: string }> };
+    expect(listRes.accounts.map((a) => a.username)).toEqual(["aurnecom", "oauth_creator", "fb_linked_brand"]);
   });
 });

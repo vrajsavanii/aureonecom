@@ -21,6 +21,7 @@ const workerConfig = defineWorker({
     BRAND_HANDLE: bindings.text("aurnecom"),
     META_GRAPH_VERSION: bindings.text("v23.0"),
     META_IG_USER_ID: bindings.text("17841422567308341"),
+    META_APP_ID: bindings.secret(),
     META_ACCESS_TOKEN: bindings.secret(),
     META_APP_SECRET: bindings.secret(),
     META_VERIFY_TOKEN: bindings.secret(),

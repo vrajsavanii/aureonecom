@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -582,10 +583,12 @@ private fun GalleryPreviewModal(
     }
 
     if (showAccountChooser) {
+        val uriHandler = LocalUriHandler.current
         InstagramAccountPickerDialog(
             accounts = ui.overview.igAccounts,
             fallbackUsername = ui.overview.igUsername,
             fallbackIgUserId = ui.overview.igUserId,
+            oauthAvailable = ui.overview.igOAuth.instagramReady || ui.overview.igOAuth.facebookReady,
             onConfirm = { pickedId, pickedUsername ->
                 showAccountChooser = false
                 val targetRun = if (isReel && run.reelItems.isNotEmpty()) {
@@ -604,6 +607,11 @@ private fun GalleryPreviewModal(
                 )
                 onDismiss()
             },
+            onLoginWithInstagram = {
+                showAccountChooser = false
+                val provider = if (ui.overview.igOAuth.instagramReady) "instagram" else "facebook"
+                vm.startInstagramLogin(provider) { url -> runCatching { uriHandler.openUri(url) } }
+            },
             onOpenSettings = {
                 showAccountChooser = false
                 onOpenSettings()
@@ -618,7 +626,9 @@ private fun InstagramAccountPickerDialog(
     accounts: List<IgAccountItem>,
     fallbackUsername: String?,
     fallbackIgUserId: String?,
+    oauthAvailable: Boolean,
     onConfirm: (igUserId: String?, username: String?) -> Unit,
+    onLoginWithInstagram: () -> Unit,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -644,10 +654,17 @@ private fun InstagramAccountPickerDialog(
             if (effectiveAccounts.isEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "No Instagram accounts connected on your PC yet. Add one in Settings -> Instagram Accounts.",
+                        "No Instagram accounts connected yet. Sign in with Instagram directly or manage accounts in Settings.",
                         color = AureonMuted,
                         fontSize = 13.sp,
                     )
+                    if (oauthAvailable) {
+                        Button(
+                            onClick = onLoginWithInstagram,
+                            colors = ButtonDefaults.buttonColors(containerColor = AureonSecondary, contentColor = Color.White),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Login with Instagram") }
+                    }
                     TextButton(onClick = onOpenSettings) {
                         Text("Open Settings", color = AureonSecondary, fontWeight = FontWeight.SemiBold)
                     }
@@ -690,6 +707,12 @@ private fun InstagramAccountPickerDialog(
                                 }
                             }
                         }
+                    }
+                    TextButton(
+                        onClick = if (oauthAvailable) onLoginWithInstagram else onOpenSettings,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("+ Connect Another Instagram Account", color = AureonSecondary, fontSize = 12.5.sp)
                     }
                 }
             }

@@ -14,12 +14,17 @@ import {
   connectCloudIgToken,
   dispatchGithubGeneration,
   executeCloudChatTurn,
+  getIgOAuthAvailability,
+  handleCloudIgOAuthCallback,
+  loadCloudIgStore,
   loadCloudPixiiPool,
   mutateCloudPixiiPool,
   publicIgAccountsSnapshot,
   publicPixiiPoolSnapshot,
   removeCloudIgAccount,
+  saveIgOAuthConfig,
   selectCloudIgAccount,
+  startCloudIgOAuth,
   startCloudPublishJob,
   upsertCloudRuns,
   type CloudEnv,
@@ -302,6 +307,11 @@ export default {
         );
       }
 
+      // Direct Instagram / Meta OAuth 2.0 callback (verified via single-use KV state)
+      if (request.method === "GET" && url.pathname === "/auth/instagram/callback") {
+        return await handleCloudIgOAuthCallback(env.AUTODM_KV, env as CloudEnv, url.origin, url);
+      }
+
       // Meta Webhook verification
       if (request.method === "GET" && url.pathname === "/webhook") {
         const mode = url.searchParams.get("hub.mode") ?? "";
@@ -538,7 +548,7 @@ export default {
           const updatedMs = rawEndpoint?.updatedAt ? Date.parse(String(rawEndpoint.updatedAt)) : 0;
           const stale = !updatedMs || Date.now() - updatedMs > 180_000;
           const endpoint = rawEndpoint ? { ...rawEndpoint, pcOnline: Boolean(rawEndpoint.pcOnline && !stale) } : null;
-          return Response.json(await buildCloudOverviewPayload(env.AUTODM_KV, env as CloudEnv, endpoint));
+          return Response.json(await buildCloudOverviewPayload(env.AUTODM_KV, env as CloudEnv, endpoint, url.origin));
         }
 
         if (request.method === "POST" && url.pathname === "/api/cloud/generate") {
@@ -623,6 +633,33 @@ export default {
           return Response.json(await publicIgAccountsSnapshot(env.AUTODM_KV, env as CloudEnv));
         }
 
+        if (request.method === "GET" && url.pathname === "/api/instagram/bundle") {
+          return Response.json(await loadCloudIgStore(env.AUTODM_KV, env as CloudEnv));
+        }
+
+        if (request.method === "GET" && url.pathname === "/api/instagram/oauth/status") {
+          return Response.json(await getIgOAuthAvailability(env.AUTODM_KV, env as CloudEnv, url.origin));
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/instagram/oauth/config") {
+          const body = (await request.json().catch(() => ({}))) as {
+            igAppId?: string;
+            igAppSecret?: string;
+            fbAppId?: string;
+            fbAppSecret?: string;
+          };
+          const igOAuth = await saveIgOAuthConfig(env.AUTODM_KV, env as CloudEnv, url.origin, body);
+          return Response.json({ ok: true, igOAuth });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/instagram/oauth/start") {
+          const body = (await request.json().catch(() => ({}))) as {
+            provider?: "instagram" | "facebook" | "auto";
+            returnUri?: string;
+          };
+          return Response.json(await startCloudIgOAuth(env.AUTODM_KV, env as CloudEnv, url.origin, body));
+        }
+
         if (request.method === "POST" && url.pathname === "/api/instagram/connect") {
           const body = (await request.json().catch(() => ({}))) as { token?: string; igUserId?: string };
           const res = await connectCloudIgToken(env.AUTODM_KV, env as CloudEnv, {
@@ -665,10 +702,10 @@ export default {
         if (request.method === "GET" && url.pathname === "/api/mobile/version") {
           const ep = await env.AUTODM_KV.get<Record<string, any>>("mobile:endpoint", "json").catch(() => null);
           const bundled = {
-            versionCode: 5,
-            versionName: "3.2",
+            versionCode: 6,
+            versionName: "3.3",
             notes:
-              "Permanent 24/7 Cloud connection: cached offline snapshot, automatic Wi-Fi/5G reconnect, stale-socket retry, Android Auto-Backup pairing persistence, and Copy Pairing Config.",
+              "Login with Instagram & Meta Facebook OAuth directly inside the Android app with 60-day token upgrade, deep-link redirect, and multi-account publishing.",
             apkUrl: "https://github.com/vrajsavanii/aureonecom/raw/main/Aureon-Studio.apk",
           };
           const stored = ep?.appVersion as { versionCode?: number } | undefined;

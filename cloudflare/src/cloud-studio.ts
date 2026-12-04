@@ -26,6 +26,9 @@ export type CloudEnv = Env & {
   GITHUB_TOKEN?: string;
   GITHUB_REPO?: string;
   GITHUB_WORKFLOW_ID?: string;
+  META_APP_ID?: string;
+  META_IG_APP_ID?: string;
+  META_IG_APP_SECRET?: string;
 };
 
 export type CloudMediaItem = {
@@ -155,6 +158,8 @@ const KV_JOBS = "cloud:jobs";
 const KV_PUB_JOBS = "cloud:publish_jobs";
 const KV_SCRAPES = "cloud:scrapes";
 const KV_IG = "cloud:ig:accounts";
+const KV_IG_OAUTH = "cloud:ig:oauth_config";
+const KV_OAUTH_STATE_PREFIX = "oauth:state:";
 const KV_PIXII = "cloud:pixii:pool";
 const KV_CHAT = "cloud:chat";
 
@@ -381,6 +386,262 @@ export async function removeCloudIgAccount(kv: KVNamespace, env: CloudEnv, igUse
   }
   await kv.put(KV_IG, JSON.stringify(store));
   return publicIgAccountsSnapshot(kv, env);
+}
+
+// -------------------------------- Instagram / Meta OAuth 2.0 (Android Direct Login)
+
+type StoredOAuthConfig = {
+  igAppId?: string;
+  igAppSecret?: string;
+  fbAppId?: string;
+  fbAppSecret?: string;
+};
+
+type OAuthStateRecord = {
+  provider: "instagram" | "facebook";
+  createdAt: string;
+  returnUri: string;
+};
+
+export type IgOAuthAvailability = {
+  instagramReady: boolean;
+  facebookReady: boolean;
+  redirectUri: string;
+};
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+async function resolveOAuthCreds(kv: KVNamespace, env: CloudEnv) {
+  const stored = await kv.get<StoredOAuthConfig>(KV_IG_OAUTH, "json").catch(() => null);
+  return {
+    igAppId: (env.META_IG_APP_ID ?? stored?.igAppId ?? "").trim(),
+    igAppSecret: (env.META_IG_APP_SECRET ?? stored?.igAppSecret ?? "").trim(),
+    fbAppId: (env.META_APP_ID ?? stored?.fbAppId ?? "").trim(),
+    fbAppSecret: (env.META_APP_SECRET ?? stored?.fbAppSecret ?? "").trim(),
+  };
+}
+
+export async function getIgOAuthAvailability(
+  kv: KVNamespace,
+  env: CloudEnv,
+  originUrl: string,
+): Promise<IgOAuthAvailability> {
+  const creds = await resolveOAuthCreds(kv, env);
+  return {
+    instagramReady: Boolean(creds.igAppId && creds.igAppSecret),
+    facebookReady: Boolean(creds.fbAppId && creds.fbAppSecret),
+    redirectUri: `${originUrl.replace(/\/+$/, "")}/auth/instagram/callback`,
+  };
+}
+
+export async function saveIgOAuthConfig(
+  kv: KVNamespace,
+  env: CloudEnv,
+  originUrl: string,
+  input: StoredOAuthConfig,
+): Promise<IgOAuthAvailability> {
+  const prev = (await kv.get<StoredOAuthConfig>(KV_IG_OAUTH, "json").catch(() => null)) ?? {};
+  const next: StoredOAuthConfig = {
+    ...(input.igAppId?.trim() ? { igAppId: input.igAppId.trim() } : prev.igAppId ? { igAppId: prev.igAppId } : {}),
+    ...(input.igAppSecret?.trim()
+      ? { igAppSecret: input.igAppSecret.trim() }
+      : prev.igAppSecret
+        ? { igAppSecret: prev.igAppSecret }
+        : {}),
+    ...(input.fbAppId?.trim() ? { fbAppId: input.fbAppId.trim() } : prev.fbAppId ? { fbAppId: prev.fbAppId } : {}),
+    ...(input.fbAppSecret?.trim()
+      ? { fbAppSecret: input.fbAppSecret.trim() }
+      : prev.fbAppSecret
+        ? { fbAppSecret: prev.fbAppSecret }
+        : {}),
+  };
+  await kv.put(KV_IG_OAUTH, JSON.stringify(next));
+  return getIgOAuthAvailability(kv, env, originUrl);
+}
+
+export async function startCloudIgOAuth(
+  kv: KVNamespace,
+  env: CloudEnv,
+  originUrl: string,
+  input: { provider?: "instagram" | "facebook" | "auto"; returnUri?: string } = {},
+) {
+  const creds = await resolveOAuthCreds(kv, env);
+  const availability = await getIgOAuthAvailability(kv, env, originUrl);
+  const reqProvider = input.provider || "auto";
+  const provider: "instagram" | "facebook" =
+    reqProvider === "instagram"
+      ? "instagram"
+      : reqProvider === "facebook"
+        ? "facebook"
+        : availability.instagramReady
+          ? "instagram"
+          : "facebook";
+
+  if (provider === "instagram" && !availability.instagramReady) {
+    throw new Error(
+      `Instagram direct login requires META_IG_APP_ID & META_IG_APP_SECRET from Meta App Dashboard -> Instagram -> API setup with Instagram login (Redirect URI: ${availability.redirectUri}).`,
+    );
+  }
+  if (provider === "facebook" && !availability.facebookReady) {
+    throw new Error(
+      `Meta Facebook login requires META_APP_ID & META_APP_SECRET (Redirect URI: ${availability.redirectUri}).`,
+    );
+  }
+
+  const state = crypto.randomUUID().replace(/-/g, "");
+  const returnUri = (input.returnUri || "aureonstudio://ig-auth").trim();
+  const stateRecord: OAuthStateRecord = {
+    provider,
+    createdAt: new Date().toISOString(),
+    returnUri,
+  };
+  await kv.put(`${KV_OAUTH_STATE_PREFIX}${state}`, JSON.stringify(stateRecord), { expirationTtl: 600 });
+
+  const version = (env.META_GRAPH_VERSION || "v23.0").trim() || "v23.0";
+  const authorizeUrl =
+    provider === "instagram"
+      ? `https://api.instagram.com/oauth/authorize?enable_fb_login=0&force_authentication=1&client_id=${encodeURIComponent(creds.igAppId)}&redirect_uri=${encodeURIComponent(availability.redirectUri)}&response_type=code&scope=${encodeURIComponent("instagram_business_basic,instagram_business_content_publish,instagram_business_manage_comments,instagram_business_manage_messages")}&state=${encodeURIComponent(state)}`
+      : `https://www.facebook.com/${encodeURIComponent(version)}/dialog/oauth?client_id=${encodeURIComponent(creds.fbAppId)}&redirect_uri=${encodeURIComponent(availability.redirectUri)}&response_type=code&scope=${encodeURIComponent("instagram_basic,instagram_content_publish,instagram_manage_comments,instagram_manage_messages,pages_show_list,pages_read_engagement")}&state=${encodeURIComponent(state)}`;
+
+  return {
+    ok: true,
+    provider,
+    authorizeUrl,
+    redirectUri: availability.redirectUri,
+    availability,
+  };
+}
+
+function oauthResultHtml(ok: boolean, title: string, detail: string, deepLinkUrl: string): Response {
+  const accent = ok ? "#2563EB" : "#111827";
+  const safeDeepLinkJson = JSON.stringify(deepLinkUrl);
+  return new Response(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><style>body{font-family:system-ui,-apple-system,sans-serif;background:#F8FAFC;color:#111827;margin:0;padding:24px;display:flex;min-height:100vh;align-items:center;justify-content:center;box-sizing:border-box}.card{max-width:440px;width:100%;background:#fff;border:1px solid #E5E7EB;border-radius:18px;padding:24px;text-align:center}h1{font-size:20px;margin:0 0 8px}p{font-size:14px;color:#4B5563;line-height:1.5;margin:0 0 20px}.btn{display:inline-block;background:${accent};color:#fff;text-decoration:none;font-weight:600;font-size:14px;padding:12px 22px;border-radius:12px}</style></head><body><div class="card"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p><a class="btn" href="${escapeHtml(deepLinkUrl)}">Return to Aureon Studio</a></div><script>setTimeout(function(){window.location.href=${safeDeepLinkJson};},350);</script></body></html>`,
+    { status: ok ? 200 : 400, headers: { "content-type": "text/html; charset=utf-8" } },
+  );
+}
+
+export async function handleCloudIgOAuthCallback(
+  kv: KVNamespace,
+  env: CloudEnv,
+  originUrl: string,
+  url: URL,
+): Promise<Response> {
+  const state = (url.searchParams.get("state") ?? "").trim();
+  const stateKey = state ? `${KV_OAUTH_STATE_PREFIX}${state}` : "";
+  const saved = stateKey ? await kv.get<OAuthStateRecord>(stateKey, "json").catch(() => null) : null;
+  if (stateKey) await kv.delete(stateKey).catch(() => {});
+
+  const baseReturn = saved?.returnUri || "aureonstudio://ig-auth";
+  const makeDeepLink = (params: Record<string, string>) => {
+    const q = new URLSearchParams(params).toString();
+    return `${baseReturn}${baseReturn.includes("?") ? "&" : "?"}${q}`;
+  };
+
+  const oauthError = (url.searchParams.get("error_description") || url.searchParams.get("error_reason") || url.searchParams.get("error") || "").trim();
+  if (!saved) {
+    const msg = oauthError || "Login session expired or already used — go back to Aureon Studio and try again.";
+    return oauthResultHtml(false, "Login Expired", msg, makeDeepLink({ ok: "0", error: msg }));
+  }
+  if (oauthError) {
+    return oauthResultHtml(false, "Instagram Login Cancelled", oauthError, makeDeepLink({ ok: "0", error: oauthError }));
+  }
+
+  const code = (url.searchParams.get("code") ?? "").trim();
+  if (!code) {
+    const msg = "No authorization code was returned by Instagram/Meta.";
+    return oauthResultHtml(false, "Login Incomplete", msg, makeDeepLink({ ok: "0", error: msg }));
+  }
+
+  try {
+    const creds = await resolveOAuthCreds(kv, env);
+    const redirectUri = `${originUrl.replace(/\/+$/, "")}/auth/instagram/callback`;
+    const version = (env.META_GRAPH_VERSION || "v23.0").trim() || "v23.0";
+    let finalToken = "";
+
+    if (saved.provider === "instagram") {
+      if (!creds.igAppId || !creds.igAppSecret) {
+        throw new Error("Instagram App credentials are missing on the server.");
+      }
+      const form = new URLSearchParams({
+        client_id: creds.igAppId,
+        client_secret: creds.igAppSecret,
+        grant_type: "authorization_code",
+        redirect_uri: redirectUri,
+        code,
+      });
+      const shortRes = await fetch("https://api.instagram.com/oauth/access_token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const shortJson = (await shortRes.json().catch(() => ({}))) as Record<string, any>;
+      const shortToken = String(shortJson.access_token || shortJson.data?.[0]?.access_token || "").trim();
+      if (!shortRes.ok || !shortToken) {
+        throw new Error(shortJson.error_message || shortJson.error?.message || `Instagram code exchange failed (${shortRes.status})`);
+      }
+
+      // Upgrade 1-hour short-lived token to a 60-day long-lived IG token
+      const llUrl = new URL("https://graph.instagram.com/access_token");
+      llUrl.searchParams.set("grant_type", "ig_exchange_token");
+      llUrl.searchParams.set("client_secret", creds.igAppSecret);
+      llUrl.searchParams.set("access_token", shortToken);
+      const llRes = await fetch(llUrl.toString(), { signal: AbortSignal.timeout(15_000) }).catch(() => null);
+      const llJson = llRes ? ((await llRes.json().catch(() => ({}))) as Record<string, any>) : {};
+      finalToken = String(llJson.access_token || shortToken).trim();
+    } else {
+      if (!creds.fbAppId || !creds.fbAppSecret) {
+        throw new Error("Meta Facebook App credentials are missing on the server.");
+      }
+      const tokUrl = new URL(`https://graph.facebook.com/${encodeURIComponent(version)}/oauth/access_token`);
+      tokUrl.searchParams.set("client_id", creds.fbAppId);
+      tokUrl.searchParams.set("redirect_uri", redirectUri);
+      tokUrl.searchParams.set("client_secret", creds.fbAppSecret);
+      tokUrl.searchParams.set("code", code);
+      const shortRes = await fetch(tokUrl.toString(), { signal: AbortSignal.timeout(15_000) });
+      const shortJson = (await shortRes.json().catch(() => ({}))) as Record<string, any>;
+      const shortToken = String(shortJson.access_token || "").trim();
+      if (!shortRes.ok || !shortToken) {
+        throw new Error(shortJson.error?.message || `Meta code exchange failed (${shortRes.status})`);
+      }
+
+      // Upgrade short-lived Facebook user token to 60-day long-lived token
+      const llUrl = new URL(`https://graph.facebook.com/${encodeURIComponent(version)}/oauth/access_token`);
+      llUrl.searchParams.set("grant_type", "fb_exchange_token");
+      llUrl.searchParams.set("client_id", creds.fbAppId);
+      llUrl.searchParams.set("client_secret", creds.fbAppSecret);
+      llUrl.searchParams.set("fb_exchange_token", shortToken);
+      const llRes = await fetch(llUrl.toString(), { signal: AbortSignal.timeout(15_000) }).catch(() => null);
+      const llJson = llRes ? ((await llRes.json().catch(() => ({}))) as Record<string, any>) : {};
+      finalToken = String(llJson.access_token || shortToken).trim();
+    }
+
+    const connected = await connectCloudIgToken(kv, env, { token: finalToken });
+    const count = connected.igAccounts.accounts.length;
+    const msg = `Connected @${connected.username} — ready to publish Carousels, Reels & Auto-DM.`;
+    return oauthResultHtml(
+      true,
+      `Connected @${connected.username}`,
+      msg,
+      makeDeepLink({
+        ok: "1",
+        username: connected.username,
+        igUserId: connected.igUserId,
+        count: String(count),
+      }),
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return oauthResultHtml(false, "Instagram Login Failed", msg, makeDeepLink({ ok: "0", error: msg }));
+  }
 }
 
 // -------------------------------- Pixii Pool Management in Cloud
@@ -914,12 +1175,13 @@ export async function buildCloudOverviewPayload(
   kv: KVNamespace,
   env: CloudEnv,
   rawEndpoint: Record<string, any> | null,
+  originUrl = "https://aureon-autodm.aureonecom.workers.dev",
 ) {
   const defaults = {
     brand: (env.BRAND_HANDLE || "aurnecom").replace(/^@+/, ""),
     igUserId: env.META_IG_USER_ID || "",
   };
-  const [runs, scrapes, jobs, pubJobs, igAccounts, pool, chat, dmState] = await Promise.all([
+  const [runs, scrapes, jobs, pubJobs, igAccounts, pool, chat, dmState, igOAuth] = await Promise.all([
     loadCloudRuns(kv),
     loadCloudScrapes(kv),
     loadCloudJobs(kv),
@@ -928,6 +1190,7 @@ export async function buildCloudOverviewPayload(
     publicPixiiPoolSnapshot(await loadCloudPixiiPool(kv)),
     loadCloudChat(kv),
     loadWorkerState(kv, defaults),
+    getIgOAuthAvailability(kv, env, originUrl),
   ]);
   const activeIg = igAccounts.accounts.find((a) => a.active) ?? igAccounts.accounts[0] ?? null;
 
@@ -952,6 +1215,7 @@ export async function buildCloudOverviewPayload(
       error: activeIg ? null : "No Instagram account connected",
     },
     igAccounts,
+    igOAuth,
     runs,
     scrapes,
     chat: { messages: chat.slice(-25), busy: false, pipeline: null },

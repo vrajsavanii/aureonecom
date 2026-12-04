@@ -3,6 +3,7 @@ package com.example.aureonstudio
 import com.example.aureonstudio.data.AppVersionInfo
 import com.example.aureonstudio.data.ConfigStore
 import com.example.aureonstudio.data.ConnConfig
+import com.example.aureonstudio.data.IgOAuthAvailability
 import com.example.aureonstudio.data.LocalChatStore
 import com.example.aureonstudio.data.RouteMode
 import com.example.aureonstudio.data.StudioClient
@@ -67,5 +68,7 @@ class StudioModelsTest {
         val parsedTokenOnly = ConfigStore.parsePairingConfig("  Bearer abcdef1234567890 ", baseCfg)
         assertEquals("abcdef1234567890", parsedTokenOnly.token)
         assertEquals(ConnConfig.DEFAULT_CLOUD_URL, parsedTokenOnly.cloudUrl)
+        val oauth = IgOAuthAvailability()
+        assertEquals("${ConnConfig.DEFAULT_CLOUD_URL}/auth/instagram/callback", oauth.redirectUri)
     }
 }

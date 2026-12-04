@@ -116,7 +116,10 @@ if (args.includes("--prepare-secrets")) {
     console.error("Missing META_ACCESS_TOKEN in root .env — connect Instagram in Content Studio first.");
     process.exit(1);
   }
+  const metaAppId = (process.env.META_APP_ID || envMap.META_APP_ID || existing.META_APP_ID || "").trim();
   const metaAppSecret = (process.env.META_APP_SECRET || envMap.META_APP_SECRET || existing.META_APP_SECRET || "").trim();
+  const metaIgAppId = (process.env.META_IG_APP_ID || envMap.META_IG_APP_ID || existing.META_IG_APP_ID || "").trim();
+  const metaIgAppSecret = (process.env.META_IG_APP_SECRET || envMap.META_IG_APP_SECRET || existing.META_IG_APP_SECRET || "").trim();
   const verifyToken =
     (process.env.META_VERIFY_TOKEN || envMap.META_VERIFY_TOKEN || existing.META_VERIFY_TOKEN || "").trim() ||
     `aureon-verify-${randomBytes(12).toString("hex")}`;
@@ -137,7 +140,10 @@ if (args.includes("--prepare-secrets")) {
     META_ACCESS_TOKEN: metaToken,
     META_VERIFY_TOKEN: verifyToken,
     ADMIN_API_KEY: adminKey,
+    ...(metaAppId ? { META_APP_ID: metaAppId } : {}),
     ...(metaAppSecret ? { META_APP_SECRET: metaAppSecret } : {}),
+    ...(metaIgAppId ? { META_IG_APP_ID: metaIgAppId } : {}),
+    ...(metaIgAppSecret ? { META_IG_APP_SECRET: metaIgAppSecret } : {}),
     ...(geminiKey ? { GEMINI_API_KEY: geminiKey } : {}),
     ...(groqKey ? { GROQ_API_KEY: groqKey } : {}),
     ...(apifyToken ? { APIFY_TOKEN: apifyToken } : {}),

@@ -1,7 +1,7 @@
 {
-  "versionCode": 5,
-  "versionName": "3.2",
-  "notes": "Permanent 24/7 Cloud connection: cached offline snapshot, automatic Wi-Fi/5G reconnect, stale-socket retry, Android Auto-Backup pairing persistence, and Copy Pairing Config.",
+  "versionCode": 6,
+  "versionName": "3.3",
+  "notes": "Login with Instagram & Meta Facebook OAuth directly inside the Android app with 60-day token upgrade, deep-link redirect, and multi-account publishing.",
   "apkUrl": "https://github.com/vrajsavanii/aureonecom/raw/main/Aureon-Studio.apk",
   "minSupportedVersion": 1
 }

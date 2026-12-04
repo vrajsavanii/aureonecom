@@ -171,6 +171,12 @@ data class UpdateDownloadState(
     val error: String? = null,
 )
 
+data class IgOAuthAvailability(
+    val instagramReady: Boolean = false,
+    val facebookReady: Boolean = false,
+    val redirectUri: String = "${ConnConfig.DEFAULT_CLOUD_URL}/auth/instagram/callback",
+)
+
 data class StudioOverview(
     val pcOnline: Boolean = false,
     val cloudStudioEnabled: Boolean = false,
@@ -181,6 +187,7 @@ data class StudioOverview(
     val igUserId: String? = null,
     val igConnected: Boolean = false,
     val igAccounts: List<IgAccountItem> = emptyList(),
+    val igOAuth: IgOAuthAvailability = IgOAuthAvailability(),
     val poolAvailable: Int = 0,
     val poolTotal: Int = 0,
     val poolUsed: Int = 0,

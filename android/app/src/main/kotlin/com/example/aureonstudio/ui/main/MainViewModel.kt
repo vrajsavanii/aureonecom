@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.aureonstudio.data.AppVersionInfo
@@ -42,8 +43,8 @@ data class AppUiState(
     val notice: String? = null,
     val error: String? = null,
     val captionsByRun: Map<String, String> = emptyMap(),
-    val installedVersionCode: Int = 5,
-    val installedVersionName: String = "3.2",
+    val installedVersionCode: Int = 6,
+    val installedVersionName: String = "3.3",
     val availableUpdate: AppVersionInfo? = null,
     val updateDismissedForCode: Int? = null,
     val updateProgress: UpdateDownloadState = UpdateDownloadState(),
@@ -585,6 +586,69 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             } catch (err: Exception) {
                 _ui.update { it.copy(busyAction = null, error = err.message ?: "Remove failed") }
             }
+        }
+    }
+
+    fun startInstagramLogin(provider: String = "auto", onOpenBrowser: (String) -> Unit) {
+        val s = _ui.value
+        if (s.config.token.isBlank()) {
+            _ui.update { it.copy(error = "Pair Cloudflare Access Key in Settings -> Connection first.") }
+            return
+        }
+        viewModelScope.launch {
+            _ui.update { it.copy(busyAction = "Opening ${if (provider == "facebook") "Meta" else "Instagram"} Login…", error = null) }
+            try {
+                val (authUrl, _) = client.startInstagramOAuth(s.config, provider)
+                _ui.update { it.copy(busyAction = null) }
+                onOpenBrowser(authUrl)
+            } catch (err: Exception) {
+                _ui.update { it.copy(busyAction = null, error = err.message ?: "Could not start Instagram Login") }
+            }
+        }
+    }
+
+    fun saveInstagramAppCredentials(igAppId: String, igAppSecret: String, onSaved: () -> Unit = {}) {
+        val s = _ui.value
+        if (s.config.token.isBlank()) {
+            _ui.update { it.copy(error = "Pair Cloudflare Access Key first.") }
+            return
+        }
+        viewModelScope.launch {
+            _ui.update { it.copy(busyAction = "Saving Instagram App credentials…", error = null) }
+            try {
+                val updatedOAuth = client.saveInstagramOAuthAppCreds(s.config, igAppId, igAppSecret)
+                _ui.update { st ->
+                    st.copy(
+                        busyAction = null,
+                        notice = "Instagram App credentials saved — ready to sign in!",
+                        overview = st.overview.copy(igOAuth = updatedOAuth),
+                    )
+                }
+                onSaved()
+            } catch (err: Exception) {
+                _ui.update { it.copy(busyAction = null, error = err.message ?: "Failed to save Instagram App credentials") }
+            }
+        }
+    }
+
+    fun handleOAuthRedirect(uri: Uri?) {
+        if (uri == null) return
+        if (uri.scheme != "aureonstudio" || uri.host != "ig-auth") return
+        val ok = uri.getQueryParameter("ok") == "1"
+        if (ok) {
+            val username = uri.getQueryParameter("username")?.takeIf { it.isNotBlank() } ?: "instagram"
+            _ui.update { it.copy(notice = "Logged in with Instagram as @$username!", error = null) }
+            viewModelScope.launch {
+                val s = _ui.value
+                val pcUrl = s.overview.activePcUrl
+                if (pcUrl != null && s.config.token.isNotBlank()) {
+                    client.syncCloudIgToPc(pcUrl, s.config.token)
+                }
+                refresh(silent = false)
+            }
+        } else {
+            val err = uri.getQueryParameter("error")?.takeIf { it.isNotBlank() } ?: "Instagram login cancelled"
+            _ui.update { it.copy(error = err) }
         }
     }
 
