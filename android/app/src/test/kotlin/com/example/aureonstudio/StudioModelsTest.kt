@@ -63,5 +63,9 @@ class StudioModelsTest {
             StudioClient.resolveMediaUrl("https://pc.example.com/", "/api/media?p=abc", null),
         )
         assertEquals("abc123", ConfigStore.sanitizeToken("  Bearer \"abc123\" \n"))
+        val baseCfg = ConnConfig()
+        val parsedTokenOnly = ConfigStore.parsePairingConfig("  Bearer abcdef1234567890 ", baseCfg)
+        assertEquals("abcdef1234567890", parsedTokenOnly.token)
+        assertEquals(ConnConfig.DEFAULT_CLOUD_URL, parsedTokenOnly.cloudUrl)
     }
 }

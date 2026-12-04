@@ -11,8 +11,8 @@ android {
     applicationId = "com.example.aureonstudio"
     minSdk = 26
     targetSdk = 37
-    versionCode = 4
-    versionName = "3.1"
+    versionCode = 5
+    versionName = "3.2"
   }
 
   buildTypes {

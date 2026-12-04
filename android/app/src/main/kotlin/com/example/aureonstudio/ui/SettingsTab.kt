@@ -550,14 +550,14 @@ private fun ConnectionModal(ui: AppUiState, vm: MainViewModel, onDismiss: () -> 
 
     ModalShell(title = "Connection & Pairing", onDismiss = onDismiss) {
         Text(
-            "On PC Studio -> ⚙ Settings -> Copy pairing config -> paste below:",
+            "Paired permanently to 24/7 Cloudflare. Paste Pairing JSON or your Access Key once — saved across app updates, Wi-Fi/5G changes, and PC shutdowns:",
             color = AureonMuted,
             fontSize = 12.sp,
         )
         OutlinedTextField(
             value = pairingInput,
             onValueChange = { pairingInput = it },
-            label = { Text("1-Tap Pairing JSON") },
+            label = { Text("1-Tap Pairing JSON or Access Key") },
             modifier = Modifier.fillMaxWidth(),
             minLines = 2,
         )
@@ -639,6 +639,15 @@ private fun ConnectionModal(ui: AppUiState, vm: MainViewModel, onDismiss: () -> 
                 colors = ButtonDefaults.buttonColors(containerColor = AureonPrimary, contentColor = Color.White),
                 modifier = Modifier.weight(1f),
             ) { Text("Save & Connect", fontSize = 13.sp) }
+        }
+        if (token.isNotBlank()) {
+            OutlinedButton(
+                onClick = { vm.copyPairingJson(cloudUrl, token) },
+                border = BorderStroke(1.dp, AureonLine),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Copy Permanent Pairing Config", color = AureonPrimary, fontSize = 12.5.sp)
+            }
         }
     }
 }

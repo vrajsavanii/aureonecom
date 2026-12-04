@@ -665,10 +665,10 @@ export default {
         if (request.method === "GET" && url.pathname === "/api/mobile/version") {
           const ep = await env.AUTODM_KV.get<Record<string, any>>("mobile:endpoint", "json").catch(() => null);
           const bundled = {
-            versionCode: 4,
-            versionName: "3.1",
+            versionCode: 5,
+            versionName: "3.2",
             notes:
-              "Faster Cloud Mode connection discovery, parallel LAN/Tunnel checks, clear Cloudflare connection error diagnostics, and Test Cloud button in Settings.",
+              "Permanent 24/7 Cloud connection: cached offline snapshot, automatic Wi-Fi/5G reconnect, stale-socket retry, Android Auto-Backup pairing persistence, and Copy Pairing Config.",
             apkUrl: "https://github.com/vrajsavanii/aureonecom/raw/main/Aureon-Studio.apk",
           };
           const stored = ep?.appVersion as { versionCode?: number } | undefined;

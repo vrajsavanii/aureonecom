@@ -21,6 +21,7 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -38,6 +39,29 @@ class ConfigStore(context: Context) {
                 .trim()
                 .trim('"', '\'')
                 .trim()
+
+        internal fun parsePairingConfig(raw: String, prev: ConnConfig): ConnConfig {
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith("{")) {
+                val tok = sanitizeToken(trimmed)
+                require(tok.length >= 16 && !tok.contains(' ') && !tok.contains('\n')) {
+                    "Paste Pairing JSON or a valid Access Key"
+                }
+                return prev.copy(token = tok)
+            }
+            val obj = JSONObject(trimmed)
+            return prev.copy(
+                cloudUrl = obj.optString("cloudUrl", prev.cloudUrl).trim().trimEnd('/').ifEmpty { ConnConfig.DEFAULT_CLOUD_URL },
+                token = sanitizeToken(obj.optString("token", prev.token)),
+                lanUrl = obj.optString("lanUrl", prev.lanUrl).trim().trimEnd('/'),
+                tunnelUrl = obj.optString("tunnelUrl", prev.tunnelUrl).trim().trimEnd('/'),
+            )
+        }
+
+        internal fun exportPairingJson(cfg: ConnConfig): String = JSONObject()
+            .put("cloudUrl", cfg.cloudUrl.trim().trimEnd('/').ifEmpty { ConnConfig.DEFAULT_CLOUD_URL })
+            .put("token", sanitizeToken(cfg.token))
+            .toString()
     }
 
     fun load(): ConnConfig = ConnConfig(
@@ -58,15 +82,33 @@ class ConfigStore(context: Context) {
             .apply()
     }
 
-    fun parsePairingJson(raw: String): ConnConfig {
-        val obj = JSONObject(raw.trim())
-        val prev = load()
-        return prev.copy(
-            cloudUrl = obj.optString("cloudUrl", prev.cloudUrl).trim().trimEnd('/').ifEmpty { ConnConfig.DEFAULT_CLOUD_URL },
-            token = sanitizeToken(obj.optString("token", prev.token)),
-            lanUrl = obj.optString("lanUrl", prev.lanUrl).trim().trimEnd('/'),
-            tunnelUrl = obj.optString("tunnelUrl", prev.tunnelUrl).trim().trimEnd('/'),
-        )
+    fun parsePairingJson(raw: String): ConnConfig = parsePairingConfig(raw, load())
+}
+
+class OverviewCacheStore(context: Context) {
+    private val file = File(context.filesDir, "aureon_overview_cache.json")
+
+    fun saveRaw(jsonText: String) {
+        runCatching { file.writeText(jsonText, Charsets.UTF_8) }
+    }
+
+    fun clear() {
+        runCatching { if (file.exists()) file.delete() }
+    }
+
+    fun load(client: StudioClient): StudioOverview? {
+        if (!file.exists()) return null
+        return runCatching {
+            val raw = file.readText(Charsets.UTF_8)
+            if (raw.isBlank()) return null
+            val j = JSONObject(raw)
+            client.parseOverviewSnapshot(
+                j = j,
+                mode = RouteMode.CLOUD_STUDIO,
+                activePcUrl = null,
+                cloud = CloudHealthSummary(ok = true),
+            ).copy(pcOnline = false, cloudStudioEnabled = true)
+        }.getOrNull()
     }
 }
 
@@ -283,6 +325,29 @@ class StudioClient {
         jsonBody: JSONObject? = null,
         connectTimeoutMs: Int = 4_000,
         readTimeoutMs: Int = 25_000,
+    ): JSONObject {
+        var attempt = 0
+        while (true) {
+            try {
+                return httpRequestOnce(urlStr, method, token, jsonBody, connectTimeoutMs, readTimeoutMs)
+            } catch (err: IOException) {
+                if (method == "GET" && attempt == 0) {
+                    attempt++
+                    Thread.sleep(160)
+                    continue
+                }
+                throw err
+            }
+        }
+    }
+
+    private fun httpRequestOnce(
+        urlStr: String,
+        method: String,
+        token: String,
+        jsonBody: JSONObject?,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
     ): JSONObject {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = method
@@ -547,18 +612,35 @@ class StudioClient {
         )
     }
 
-    suspend fun fetchDirectOverview(pcUrl: String, mode: RouteMode, token: String, cloud: CloudHealthSummary): StudioOverview =
-        withContext(Dispatchers.IO) {
-            val j = httpRequest("$pcUrl/api/mobile/overview", token = token, connectTimeoutMs = 3_000, readTimeoutMs = 10_000)
-            parseOverviewJson(j, mode, pcUrl, cloud)
-        }
+    internal fun parseOverviewSnapshot(
+        j: JSONObject,
+        mode: RouteMode,
+        activePcUrl: String?,
+        cloud: CloudHealthSummary,
+    ): StudioOverview = parseOverviewJson(j, mode, activePcUrl, cloud)
 
-    suspend fun fetchCloudOverview(cfg: ConnConfig, cloud: CloudHealthSummary): StudioOverview =
-        withContext(Dispatchers.IO) {
-            val base = cfg.cloudUrl.trim().trimEnd('/')
-            val j = httpRequest("$base/api/mobile/overview", token = cfg.token, connectTimeoutMs = 5_000, readTimeoutMs = 12_000)
-            parseOverviewJson(j, RouteMode.CLOUD_STUDIO, null, cloud)
-        }
+    suspend fun fetchDirectOverview(
+        pcUrl: String,
+        mode: RouteMode,
+        token: String,
+        cloud: CloudHealthSummary,
+        cacheStore: OverviewCacheStore? = null,
+    ): StudioOverview = withContext(Dispatchers.IO) {
+        val j = httpRequest("$pcUrl/api/mobile/overview", token = token, connectTimeoutMs = 3_000, readTimeoutMs = 10_000)
+        cacheStore?.saveRaw(j.toString())
+        parseOverviewJson(j, mode, pcUrl, cloud)
+    }
+
+    suspend fun fetchCloudOverview(
+        cfg: ConnConfig,
+        cloud: CloudHealthSummary,
+        cacheStore: OverviewCacheStore? = null,
+    ): StudioOverview = withContext(Dispatchers.IO) {
+        val base = cfg.cloudUrl.trim().trimEnd('/')
+        val j = httpRequest("$base/api/mobile/overview", token = cfg.token, connectTimeoutMs = 5_000, readTimeoutMs = 12_000)
+        cacheStore?.saveRaw(j.toString())
+        parseOverviewJson(j, RouteMode.CLOUD_STUDIO, null, cloud)
+    }
 
     suspend fun callBridge(cfg: ConnConfig, action: String, payload: JSONObject = JSONObject(), waitTimeoutMs: Long = 55_000L): JSONObject =
         withContext(Dispatchers.IO) {

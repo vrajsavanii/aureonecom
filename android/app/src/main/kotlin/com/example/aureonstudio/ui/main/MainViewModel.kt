@@ -1,6 +1,11 @@
 package com.example.aureonstudio.ui.main
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.aureonstudio.data.AppVersionInfo
@@ -10,6 +15,7 @@ import com.example.aureonstudio.data.ConfigStore
 import com.example.aureonstudio.data.ConnConfig
 import com.example.aureonstudio.data.LocalChatStore
 import com.example.aureonstudio.data.LocalChatThread
+import com.example.aureonstudio.data.OverviewCacheStore
 import com.example.aureonstudio.data.RouteMode
 import com.example.aureonstudio.data.RunItem
 import com.example.aureonstudio.data.StudioClient
@@ -36,8 +42,8 @@ data class AppUiState(
     val notice: String? = null,
     val error: String? = null,
     val captionsByRun: Map<String, String> = emptyMap(),
-    val installedVersionCode: Int = 4,
-    val installedVersionName: String = "3.1",
+    val installedVersionCode: Int = 5,
+    val installedVersionName: String = "3.2",
     val availableUpdate: AppVersionInfo? = null,
     val updateDismissedForCode: Int? = null,
     val updateProgress: UpdateDownloadState = UpdateDownloadState(),
@@ -55,19 +61,43 @@ data class AppUiState(
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val store = ConfigStore(app)
     private val chatStore = LocalChatStore(app)
+    private val overviewCache = OverviewCacheStore(app)
     private val client = StudioClient()
 
     private var sseJob: Job? = null
     private var sseTargetUrl: String? = null
+    private var refreshInFlight = false
+    private val connectivityManager = runCatching {
+        app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    }.getOrNull()
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (_ui.value.config.token.isNotBlank() || _ui.value.config.lanUrl.isNotBlank()) {
+                refresh(silent = true)
+                checkForUpdates(manual = false)
+            }
+        }
+    }
 
     private val _ui = MutableStateFlow(initState())
     val ui: StateFlow<AppUiState> = _ui.asStateFlow()
 
     private fun initState(): AppUiState {
+        val cfg = store.load()
         val threads = chatStore.loadThreads()
         val (vCode, vName) = StudioClient.getInstalledAppVersion(getApplication())
+        val initialOverview = if (cfg.token.isNotBlank()) {
+            overviewCache.load(client) ?: StudioOverview(
+                pcOnline = false,
+                cloudStudioEnabled = true,
+                routeMode = RouteMode.CLOUD_STUDIO,
+            )
+        } else {
+            StudioOverview()
+        }
         return AppUiState(
-            config = store.load(),
+            config = cfg,
+            overview = initialOverview,
             chatThreads = threads,
             activeThreadId = threads.firstOrNull()?.id.orEmpty(),
             installedVersionCode = vCode,
@@ -76,6 +106,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        runCatching { connectivityManager?.registerDefaultNetworkCallback(networkCallback) }
         refresh()
         checkForUpdates(manual = false)
         viewModelScope.launch {
@@ -97,10 +128,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun saveConfig(next: ConnConfig, reconnect: Boolean = true) {
         store.save(next)
+        val saved = store.load()
+        if (saved.token.isBlank()) overviewCache.clear()
         _ui.update {
             it.copy(
-                config = store.load(),
-                notice = "Connection settings updated",
+                config = saved,
+                notice = "Connection settings saved permanently",
                 error = null,
                 cloudTestResult = null,
                 cloudTestOk = null,
@@ -113,10 +146,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         try {
             val next = store.parsePairingJson(raw)
             store.save(next)
+            val saved = store.load()
             _ui.update {
                 it.copy(
-                    config = store.load(),
-                    notice = "Paired with PC Studio & 24/7 Cloud",
+                    config = saved,
+                    notice = "Paired permanently with 24/7 Cloud Studio",
                     error = null,
                     cloudTestResult = null,
                     cloudTestOk = null,
@@ -124,7 +158,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             refresh()
         } catch (err: Exception) {
-            _ui.update { it.copy(error = "Invalid Pairing JSON: ${err.message}") }
+            _ui.update { it.copy(error = "Invalid Pairing Config: ${err.message}") }
+        }
+    }
+
+    fun copyPairingJson(cloudUrl: String, token: String) {
+        val clean = ConfigStore.sanitizeToken(token)
+        if (clean.isBlank()) {
+            _ui.update { it.copy(cloudTestOk = false, cloudTestResult = "Enter or apply your Access Key first before copying.") }
+            return
+        }
+        val json = ConfigStore.exportPairingJson(
+            _ui.value.config.copy(cloudUrl = cloudUrl, token = clean),
+        )
+        runCatching {
+            val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("Aureon Pairing", json))
+        }
+        _ui.update {
+            it.copy(
+                cloudTestOk = true,
+                cloudTestResult = "Permanent Cloud Pairing Config copied — paste on any phone to connect 24/7.",
+            )
         }
     }
 
@@ -168,9 +223,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refresh(silent: Boolean = false) {
         viewModelScope.launch {
+            if (silent && refreshInFlight) return@launch
+            refreshInFlight = true
             if (!silent) _ui.update { it.copy(loading = true, error = null) }
             val cfg0 = store.load()
             if (cfg0.token.isBlank() && cfg0.customDirectUrl.isBlank() && cfg0.lanUrl.isBlank()) {
+                refreshInFlight = false
                 _ui.update {
                     it.copy(
                         loading = false,
@@ -206,23 +264,38 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
                 val skipStaleTunnel = cloudProbed && !cloudOnline && activeCfg.customDirectUrl.isBlank()
                 val direct = client.findReachableDirectPcUrl(activeCfg, skipStaleTunnel = skipStaleTunnel)
+                val isAuthErr = cloudProbeErr?.contains("401") == true
+                val prev = _ui.value.overview
                 val overview = if (direct != null) {
                     val (pcUrl, mode) = direct
-                    client.fetchDirectOverview(pcUrl, mode, activeCfg.token, cloudHealth)
+                    client.fetchDirectOverview(pcUrl, mode, activeCfg.token, cloudHealth, cacheStore = overviewCache)
                 } else if (cloudOnline && bridgeFallback != null) {
                     bridgeFallback
                 } else if (cloudStudioEnabled && activeCfg.cloudUrl.isNotBlank() && activeCfg.token.isNotBlank()) {
                     try {
-                        client.fetchCloudOverview(activeCfg, cloudHealth)
+                        client.fetchCloudOverview(activeCfg, cloudHealth, cacheStore = overviewCache)
                     } catch (err: Exception) {
                         cloudProbeErr = err.message ?: "Cloudflare overview request failed"
-                        StudioOverview(
-                            pcOnline = false,
-                            cloudStudioEnabled = true,
-                            routeMode = RouteMode.CLOUD_STUDIO,
-                            cloud = cloudHealth,
-                        )
+                        if (prev.runs.isNotEmpty() || prev.pixiiAccounts.isNotEmpty() || prev.igAccounts.isNotEmpty()) {
+                            prev.copy(pcOnline = false, activePcUrl = null, cloudStudioEnabled = true, routeMode = RouteMode.CLOUD_STUDIO)
+                        } else {
+                            StudioOverview(
+                                pcOnline = false,
+                                cloudStudioEnabled = true,
+                                routeMode = RouteMode.CLOUD_STUDIO,
+                                cloud = cloudHealth,
+                            )
+                        }
                     }
+                } else if (!cloudProbed && cfg0.token.isNotBlank() && !isAuthErr) {
+                    // Preserve paired Cloud state & cached Gallery/accounts across transient network/sleep blips.
+                    val cached = overviewCache.load(client)
+                    val kept = when {
+                        prev.runs.isNotEmpty() || prev.pixiiAccounts.isNotEmpty() || prev.igAccounts.isNotEmpty() -> prev
+                        cached != null -> cached
+                        else -> StudioOverview()
+                    }
+                    kept.copy(pcOnline = false, activePcUrl = null, cloudStudioEnabled = true, routeMode = RouteMode.CLOUD_STUDIO)
                 } else {
                     StudioOverview(
                         pcOnline = false,
@@ -233,11 +306,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
                 ensureSseListener(overview.activePcUrl, activeCfg.token)
 
-                val visibleErr = if (!silent && !overview.canOperateStudio && cloudProbeErr != null) {
-                    if (cloudProbeErr.contains("401")) {
+                val visibleErr = if (!silent && (!overview.canOperateStudio || cloudProbeErr != null) && cloudProbeErr != null) {
+                    if (isAuthErr) {
                         "Cloudflare Access Key rejected (401) — check Settings -> Connection & Pairing."
-                    } else {
+                    } else if (!overview.canOperateStudio) {
                         "Cloudflare unreachable: $cloudProbeErr"
+                    } else {
+                        null
                     }
                 } else {
                     null
@@ -266,6 +341,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 } else {
                     _ui.update { it.copy(loading = false) }
                 }
+            } finally {
+                refreshInFlight = false
             }
         }
     }
@@ -654,6 +731,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
         sseJob?.cancel()
         super.onCleared()
     }
