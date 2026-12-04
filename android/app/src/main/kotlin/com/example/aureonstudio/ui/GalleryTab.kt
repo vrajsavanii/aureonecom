@@ -178,7 +178,8 @@ private fun GallerySquareCard(
     onClick: () -> Unit,
 ) {
     val isReel = section == GallerySection.REELS
-    val previewRelUrl = run.carouselItems.firstOrNull()?.url
+    val previewItem = run.carouselItems.firstOrNull()
+    val previewRelUrl = previewItem?.url
     val isPosted = if (isReel) run.reelPublished else run.carouselPublished
     val countText = if (isReel) "${run.reelCount} reel${if (run.reelCount == 1) "" else "s"}" else "${run.imageCount} slides"
 
@@ -195,6 +196,7 @@ private fun GallerySquareCard(
             RemoteMediaImage(
                 pcUrl = pcUrl,
                 relUrl = previewRelUrl,
+                proxyUrl = previewItem?.proxyUrl,
                 token = token,
                 contentDescription = run.asin,
                 contentScale = ContentScale.Crop,
@@ -320,8 +322,10 @@ private fun GalleryPreviewModal(
     val isReel = section == GallerySection.REELS
     val pcUrl = ui.overview.activePcUrl
     val token = ui.config.token
+    val uriHandler = LocalUriHandler.current
 
     var selectedReelIdx by remember(run.runId) { mutableIntStateOf(0) }
+    var activeSlideIdx by remember(run.runId) { mutableIntStateOf(0) }
     var showOptionalCaption by remember { mutableStateOf(false) }
     var selectedMusic by remember { mutableStateOf("none") }
     var showAccountChooser by remember { mutableStateOf(false) }
@@ -369,10 +373,19 @@ private fun GalleryPreviewModal(
 
                 HorizontalDivider(color = AureonLine)
 
-                // Slidable Carousel or Playable Reel viewer
+                // Slidable Carousel or Playable Reel viewer (works 24/7 via Cloud HTTPS / Proxy / Drive without PC!)
                 if (!isReel) {
                     val slides = run.carouselItems
                     val pagerState = rememberPagerState(pageCount = { slides.size.coerceAtLeast(1) })
+                    LaunchedEffect(pagerState.currentPage) {
+                        activeSlideIdx = pagerState.currentPage
+                    }
+                    val firstSlide = slides.firstOrNull()
+                    val canPreviewSlides = slides.isNotEmpty() && (
+                        pcUrl != null ||
+                            !firstSlide?.proxyUrl.isNullOrBlank() ||
+                            (firstSlide?.url?.startsWith("http") == true)
+                    )
 
                     Box(
                         modifier = Modifier
@@ -381,10 +394,10 @@ private fun GalleryPreviewModal(
                             .clip(RoundedCornerShape(14.dp))
                             .background(AureonSurfaceAlt),
                     ) {
-                        if (slides.isEmpty() || pcUrl == null) {
+                        if (!canPreviewSlides) {
                             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 Text(
-                                    text = if (pcUrl == null) "Direct Wi-Fi or Tunnel needed for live preview.\n1-Tap Post still works over Bridge." else "No images found.",
+                                    text = if (slides.isEmpty()) "No images found." else "Cloud preview unavailable — sync this run to Cloud or Drive.",
                                     color = AureonMuted,
                                     fontSize = 12.5.sp,
                                     modifier = Modifier.padding(16.dp),
@@ -398,6 +411,7 @@ private fun GalleryPreviewModal(
                                 RemoteMediaImage(
                                     pcUrl = pcUrl,
                                     relUrl = slides[page].url,
+                                    proxyUrl = slides[page].proxyUrl,
                                     token = token,
                                     contentDescription = "${run.asin} slide ${page + 1}",
                                     contentScale = ContentScale.Fit,
@@ -421,7 +435,7 @@ private fun GalleryPreviewModal(
                         }
                     }
 
-                    if (slides.size > 1 && pcUrl != null) {
+                    if (slides.size > 1 && canPreviewSlides) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.Center,
@@ -436,6 +450,44 @@ private fun GalleryPreviewModal(
                                         .clip(CircleShape)
                                         .background(if (active) AureonSecondary else AureonLine),
                                 )
+                            }
+                        }
+                    }
+
+                    // 24/7 Save & Share controls for any device
+                    val curSlide = slides.getOrNull(activeSlideIdx.coerceIn(0, (slides.size - 1).coerceAtLeast(0)))
+                    if (slides.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (curSlide != null) {
+                                OutlinedButton(
+                                    onClick = { vm.downloadMediaItem(curSlide, run.asin) },
+                                    border = BorderStroke(1.dp, AureonLine),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) { Text("Save Slide ${activeSlideIdx + 1}", fontSize = 12.sp, color = AureonPrimary) }
+                            }
+                            OutlinedButton(
+                                onClick = { vm.downloadAllMedia(slides, run.asin) },
+                                border = BorderStroke(1.dp, AureonLine),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) { Text("Download All (${slides.size})", fontSize = 12.sp, color = AureonPrimary) }
+                            val shareUrl = curSlide?.downloadUrl ?: curSlide?.driveViewUrl ?: curSlide?.proxyUrl ?: curSlide?.url?.takeIf { it.startsWith("http") }
+                            if (!shareUrl.isNullOrBlank()) {
+                                OutlinedButton(
+                                    onClick = { vm.copyTextToClipboard("Media Link", shareUrl, "24/7 download link copied — works on any device!") },
+                                    border = BorderStroke(1.dp, AureonLine),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) { Text("Copy 24/7 Link", fontSize = 12.sp, color = AureonSecondary) }
+                            }
+                            val slideDriveUrl = curSlide?.driveViewUrl
+                            if (!slideDriveUrl.isNullOrBlank()) {
+                                OutlinedButton(
+                                    onClick = { runCatching { uriHandler.openUri(slideDriveUrl) } },
+                                    border = BorderStroke(1.dp, AureonLine),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) { Text("Open in Drive", fontSize = 12.sp, color = AureonSecondary) }
                             }
                         }
                     }
@@ -463,10 +515,15 @@ private fun GalleryPreviewModal(
                     val reels = run.reelItems
                     val safeIdx = selectedReelIdx.coerceIn(0, (reels.size - 1).coerceAtLeast(0))
                     val activeReel = reels.getOrNull(safeIdx)
-                    val streamUrl = remember(pcUrl, activeReel?.url, token) {
+                    var useProxyStream by remember(activeReel?.url) { mutableStateOf(false) }
+                    val primaryUrl = remember(pcUrl, activeReel?.url, token) {
                         val u = activeReel?.url
                         val isAbs = u != null && (u.trim().startsWith("http://") || u.trim().startsWith("https://"))
                         if (u != null && (isAbs || pcUrl != null)) StudioClient.resolveMediaUrl(pcUrl, u, token) else null
+                    }
+                    val proxyStreamUrl = activeReel?.proxyUrl
+                    val streamUrl = remember(primaryUrl, proxyStreamUrl, useProxyStream) {
+                        if (useProxyStream && !proxyStreamUrl.isNullOrBlank()) proxyStreamUrl else primaryUrl ?: proxyStreamUrl
                     }
                     var videoError by remember(streamUrl) { mutableStateOf<String?>(null) }
 
@@ -507,7 +564,11 @@ private fun GalleryPreviewModal(
                                                 start()
                                             }
                                             setOnErrorListener { _, _, _ ->
-                                                videoError = "Could not stream video preview — check direct connection."
+                                                if (!useProxyStream && !proxyStreamUrl.isNullOrBlank() && streamUrl != proxyStreamUrl) {
+                                                    useProxyStream = true
+                                                } else {
+                                                    videoError = "Could not stream video preview — tap Download Reel below to view locally."
+                                                }
                                                 true
                                             }
                                         }
@@ -535,6 +596,42 @@ private fun GalleryPreviewModal(
                                         selectedLabelColor = AureonSecondary,
                                     ),
                                 )
+                            }
+                        }
+                    }
+
+                    if (activeReel != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { vm.downloadMediaItem(activeReel, run.asin) },
+                                border = BorderStroke(1.dp, AureonLine),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) { Text("Download Reel ${safeIdx + 1}", fontSize = 12.sp, color = AureonPrimary) }
+                            if (reels.size > 1) {
+                                OutlinedButton(
+                                    onClick = { vm.downloadAllMedia(reels, run.asin) },
+                                    border = BorderStroke(1.dp, AureonLine),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) { Text("Download All (${reels.size})", fontSize = 12.sp, color = AureonPrimary) }
+                            }
+                            val shareUrl = activeReel.downloadUrl ?: activeReel.driveViewUrl ?: activeReel.proxyUrl ?: activeReel.url.takeIf { it.startsWith("http") }
+                            if (!shareUrl.isNullOrBlank()) {
+                                OutlinedButton(
+                                    onClick = { vm.copyTextToClipboard("Reel Link", shareUrl, "24/7 download link copied — works on any device!") },
+                                    border = BorderStroke(1.dp, AureonLine),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) { Text("Copy 24/7 Link", fontSize = 12.sp, color = AureonSecondary) }
+                            }
+                            val reelDriveUrl = activeReel.driveViewUrl
+                            if (!reelDriveUrl.isNullOrBlank()) {
+                                OutlinedButton(
+                                    onClick = { runCatching { uriHandler.openUri(reelDriveUrl) } },
+                                    border = BorderStroke(1.dp, AureonLine),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) { Text("Open in Drive", fontSize = 12.sp, color = AureonSecondary) }
                             }
                         }
                     }

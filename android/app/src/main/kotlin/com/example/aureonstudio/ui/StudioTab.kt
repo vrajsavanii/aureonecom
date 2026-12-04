@@ -15,15 +15,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.aureonstudio.data.JobItem
 import com.example.aureonstudio.data.PublishJobItem
+import com.example.aureonstudio.data.StudioClient
 import com.example.aureonstudio.ui.main.AppUiState
 import com.example.aureonstudio.ui.main.MainViewModel
 import com.example.aureonstudio.ui.theme.*
+import kotlinx.coroutines.delay
+import java.time.Instant
 
 @Composable
 fun StudioTab(ui: AppUiState, vm: MainViewModel) {
@@ -35,6 +39,14 @@ fun StudioTab(ui: AppUiState, vm: MainViewModel) {
     val runningJobs = ui.overview.jobs.filter { it.phase == "running" || it.phase == "queued" }
     val finishedJobs = ui.overview.jobs.filter { it.phase == "done" || it.phase == "error" }
     val activePublish = ui.overview.publishJobs.filter { it.phase == "running" || it.phase == "queued" }
+
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(runningJobs.isNotEmpty()) {
+        while (runningJobs.isNotEmpty()) {
+            nowMs = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -154,8 +166,15 @@ fun StudioTab(ui: AppUiState, vm: MainViewModel) {
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 14.sp,
                 )
-                if (runningJobs.isNotEmpty()) {
-                    StatusPill(text = "Real-time", highlighted = true)
+                val avgMs = ui.overview.timingStats.cloudAvgMs ?: ui.overview.timingStats.avgDurationMs
+                val samples = ui.overview.timingStats.sampleCount
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (samples > 0 && avgMs != null) {
+                        StatusPill(text = "Avg ${StudioClient.formatDurationMs(avgMs)} ($samples)")
+                    }
+                    if (runningJobs.isNotEmpty()) {
+                        StatusPill(text = "In Progress", highlighted = true)
+                    }
                 }
             }
         }
@@ -165,7 +184,7 @@ fun StudioTab(ui: AppUiState, vm: MainViewModel) {
                 ProCard {
                     Text("No active generation right now", color = AureonText, fontWeight = FontWeight.Medium)
                     Text(
-                        "Start a job above or ask Assistant on Home. Live Pixii workflow steps appear here in real time.",
+                        "Start a job above or ask Assistant on Home. Live Pixii workflow steps and recorded timings appear here.",
                         color = AureonMuted,
                         fontSize = 12.5.sp,
                     )
@@ -173,27 +192,54 @@ fun StudioTab(ui: AppUiState, vm: MainViewModel) {
             }
         } else {
             items(runningJobs, key = { it.id }) { job ->
-                LiveJobCard(job)
+                LiveJobCard(job = job, nowMs = nowMs)
             }
             items(finishedJobs.take(10), key = { it.id }) { job ->
-                LiveJobCard(job)
+                LiveJobCard(job = job, nowMs = nowMs)
             }
         }
     }
 }
 
+private fun parseIsoMs(iso: String?): Long? {
+    if (iso.isNullOrBlank()) return null
+    return runCatching { Instant.parse(iso).toEpochMilli() }.getOrNull()
+}
+
 @Composable
-private fun LiveJobCard(job: JobItem) {
+private fun LiveJobCard(job: JobItem, nowMs: Long) {
+    val uriHandler = LocalUriHandler.current
     val isLive = job.phase == "running" || job.phase == "queued"
     val totalSteps = job.steps.size.coerceAtLeast(1)
     val doneSteps = job.steps.count { it.state == "done" }
-    val activeBonus = if (job.steps.any { it.state == "active" }) 0.5f else 0f
+    val activeBonus = if (job.steps.any { it.state == "active" }) 0.45f else 0f
+    val startMs = parseIsoMs(job.startedAt)
+    val endMs = parseIsoMs(job.finishedAt)
+    val elapsedMs = if (startMs != null) {
+        val refEnd = if (!isLive && endMs != null) endMs else nowMs
+        (refEnd - startMs).coerceAtLeast(0L)
+    } else {
+        job.durationMs ?: 0L
+    }
+    val estTotalMs = (job.estimatedTotalMs ?: if (job.id.startsWith("gh_")) 300_000L else 240_000L).coerceAtLeast(30_000L)
+    val isColdBoot = job.phase == "queued" || (isLive && doneSteps == 0 && (job.steps.firstOrNull()?.state == "active" || job.steps.isEmpty()))
+
+    val timeFraction = if (estTotalMs > 0L) (elapsedMs.toFloat() / estTotalMs.toFloat()).coerceIn(0.05f, 0.94f) else 0.1f
+    val stepFraction = ((doneSteps + activeBonus) / totalSteps).coerceIn(0.05f, 0.95f)
     val progressFraction = when (job.phase) {
         "done" -> 1f
-        "error" -> (doneSteps.toFloat() / totalSteps).coerceIn(0.1f, 1f)
-        "queued" -> 0.05f
-        else -> ((doneSteps + activeBonus) / totalSteps).coerceIn(0.08f, 0.95f)
+        "error" -> stepFraction.coerceAtLeast(0.12f)
+        else -> ((stepFraction * 0.65f) + (timeFraction * 0.35f)).coerceIn(0.08f, 0.96f)
     }
+    val pctInt = (progressFraction * 100).toInt().coerceIn(0, 100)
+
+    val timingLine = StudioClient.buildJobTimingLine(
+        phase = job.phase,
+        elapsedMs = elapsedMs,
+        estTotalMs = estTotalMs,
+        estimateSamples = job.estimateSamples,
+        hasStart = startMs != null,
+    )
 
     ProCard {
         Row(
@@ -208,10 +254,10 @@ private fun LiveJobCard(job: JobItem) {
                 }
             }
             StatusPill(
-                text = when (job.phase) {
-                    "running" -> "Running"
-                    "queued" -> "Queued"
-                    "done" -> "Done · ${job.fileCount}"
+                text = when {
+                    isColdBoot -> "Starting · ${StudioClient.formatDurationMs(elapsedMs)}"
+                    job.phase == "running" -> "In Progress · $pctInt%"
+                    job.phase == "done" -> "Done · ${job.fileCount}"
                     else -> "Attention"
                 },
                 highlighted = isLive,
@@ -219,38 +265,58 @@ private fun LiveJobCard(job: JobItem) {
             )
         }
 
-        LinearProgressIndicator(
-            progress = { progressFraction },
-            color = if (job.phase == "error") AureonPrimary else AureonSecondary,
-            trackColor = AureonSurfaceAlt,
-            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
-        )
+        if (isColdBoot) {
+            LinearProgressIndicator(
+                color = AureonSecondary,
+                trackColor = AureonSurfaceAlt,
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+            )
+        } else {
+            LinearProgressIndicator(
+                progress = { progressFraction },
+                color = if (job.phase == "error") AureonPrimary else AureonSecondary,
+                trackColor = AureonSurfaceAlt,
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+            )
+        }
+
+        if (timingLine != null) {
+            Text(
+                text = timingLine,
+                color = if (isLive) AureonPrimary else AureonMuted,
+                fontSize = 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = if (isLive) FontWeight.Medium else FontWeight.Normal,
+            )
+        }
 
         Text(
-            text = job.error ?: job.note.ifBlank { "Waiting for worker…" },
+            text = job.error ?: job.note.ifBlank { "Starting cloud worker…" },
             color = if (job.phase == "error") AureonPrimary else AureonMuted,
             fontSize = 12.5.sp,
             fontWeight = if (isLive) FontWeight.Medium else FontWeight.Normal,
         )
 
         if (job.steps.isNotEmpty() && isLive) {
-            Column(verticalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.padding(top = 4.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 4.dp)) {
                 job.steps.forEach { step ->
                     val isDone = step.state == "done"
                     val isActive = step.state == "active"
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .size(9.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        isActive -> AureonSecondary
-                                        isDone -> AureonPrimary
-                                        else -> AureonLine
-                                    },
-                                ),
-                        )
+                        if (isActive) {
+                            CircularProgressIndicator(
+                                strokeWidth = 1.8.dp,
+                                color = AureonSecondary,
+                                modifier = Modifier.size(11.dp),
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isDone) AureonPrimary else AureonLine),
+                            )
+                        }
                         Text(
                             text = step.label,
                             color = when {
@@ -263,6 +329,16 @@ private fun LiveJobCard(job: JobItem) {
                         )
                     }
                 }
+            }
+        }
+
+        if (!job.ghRunUrl.isNullOrBlank()) {
+            TextButton(
+                onClick = { runCatching { uriHandler.openUri(job.ghRunUrl) } },
+                contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.height(28.dp),
+            ) {
+                Text("View Cloud Runner Logs ->", color = AureonSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
             }
         }
     }

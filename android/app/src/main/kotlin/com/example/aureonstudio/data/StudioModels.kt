@@ -40,6 +40,11 @@ data class JobItem(
     val finishedAt: String? = null,
     val runId: String? = null,
     val verified: Boolean? = null,
+    val ghRunUrl: String? = null,
+    val durationMs: Long? = null,
+    val estimatedTotalMs: Long? = null,
+    val estimateSource: String = "baseline",
+    val estimateSamples: Int = 0,
 )
 
 data class PublishJobItem(
@@ -61,6 +66,10 @@ data class MediaFileItem(
     val url: String,
     val size: Long,
     val kind: String,
+    val proxyUrl: String? = null,
+    val downloadUrl: String? = null,
+    val driveUrl: String? = null,
+    val driveViewUrl: String? = null,
 )
 
 data class RunItem(
@@ -177,6 +186,27 @@ data class IgOAuthAvailability(
     val redirectUri: String = "${ConnConfig.DEFAULT_CLOUD_URL}/auth/instagram/callback",
 )
 
+data class TimingStatsSummary(
+    val sampleCount: Int = 0,
+    val avgDurationMs: Long? = null,
+    val cloudSampleCount: Int = 0,
+    val cloudAvgMs: Long? = null,
+    val pcSampleCount: Int = 0,
+    val pcAvgMs: Long? = null,
+    val baselineCloudMs: Long = 300_000L,
+    val baselinePcMs: Long = 240_000L,
+)
+
+data class GDriveStatusInfo(
+    val connected: Boolean = false,
+    val mode: String = "none",
+    val hasScriptUrl: Boolean = false,
+    val oauthReady: Boolean = false,
+    val oauthConnected: Boolean = false,
+    val folderId: String? = null,
+    val redirectUri: String = "${ConnConfig.DEFAULT_CLOUD_URL}/auth/gdrive/callback",
+)
+
 data class StudioOverview(
     val pcOnline: Boolean = false,
     val cloudStudioEnabled: Boolean = false,
@@ -188,6 +218,8 @@ data class StudioOverview(
     val igConnected: Boolean = false,
     val igAccounts: List<IgAccountItem> = emptyList(),
     val igOAuth: IgOAuthAvailability = IgOAuthAvailability(),
+    val gdrive: GDriveStatusInfo = GDriveStatusInfo(),
+    val timingStats: TimingStatsSummary = TimingStatsSummary(),
     val poolAvailable: Int = 0,
     val poolTotal: Int = 0,
     val poolUsed: Int = 0,

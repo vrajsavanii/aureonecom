@@ -1,11 +1,13 @@
 package com.example.aureonstudio.data
 
+import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.Settings
 import android.util.LruCache
 import androidx.core.content.FileProvider
@@ -190,35 +192,54 @@ object MediaLoader {
 
     fun cachedBitmap(key: String): Bitmap? = bitmapCache.get(key)
 
-    suspend fun loadBitmap(pcUrl: String?, relUrl: String, token: String): Bitmap? = withContext(Dispatchers.IO) {
+    suspend fun loadBitmap(
+        pcUrl: String?,
+        relUrl: String,
+        token: String,
+        proxyUrl: String? = null,
+    ): Bitmap? = withContext(Dispatchers.IO) {
         val cleanRel = relUrl.trim()
         val isAbsolute = cleanRel.startsWith("http://") || cleanRel.startsWith("https://")
-        if (!isAbsolute && pcUrl.isNullOrBlank()) return@withContext null
-        val fullUrl = StudioClient.resolveMediaUrl(pcUrl, cleanRel, token = null)
-        bitmapCache.get(fullUrl)?.let { return@withContext it }
+        if (!isAbsolute && pcUrl.isNullOrBlank() && proxyUrl.isNullOrBlank()) return@withContext null
+        val candidates = buildList {
+            if (cleanRel.isNotBlank() && (isAbsolute || !pcUrl.isNullOrBlank())) {
+                add(StudioClient.resolveMediaUrl(pcUrl, cleanRel, token = null) to (!isAbsolute))
+            }
+            if (!proxyUrl.isNullOrBlank()) {
+                add(proxyUrl.trim() to true)
+            }
+        }
+        for ((targetUrl, _) in candidates) {
+            bitmapCache.get(targetUrl)?.let { return@withContext it }
+        }
 
-        runCatching {
-            val conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 5_000
-                readTimeout = 15_000
-                if (!isAbsolute && token.isNotBlank()) setRequestProperty("Authorization", "Bearer $token")
+        for ((targetUrl, sendAuth) in candidates) {
+            val bmp = runCatching {
+                val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 6_000
+                    readTimeout = 18_000
+                    if (sendAuth && token.isNotBlank()) setRequestProperty("Authorization", "Bearer $token")
+                }
+                try {
+                    if (conn.responseCode !in 200..299) return@runCatching null
+                    val bytes = conn.inputStream.use { it.readBytes() }
+                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                    var sample = 1
+                    while (opts.outWidth / sample > 1280 || opts.outHeight / sample > 1280) sample *= 2
+                    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrNull()
+            if (bmp != null) {
+                bitmapCache.put(targetUrl, bmp)
+                return@withContext bmp
             }
-            try {
-                if (conn.responseCode !in 200..299) return@runCatching null
-                val bytes = conn.inputStream.use { it.readBytes() }
-                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                var sample = 1
-                while (opts.outWidth / sample > 1280 || opts.outHeight / sample > 1280) sample *= 2
-                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
-                if (bmp != null) bitmapCache.put(fullUrl, bmp)
-                bmp
-            } finally {
-                conn.disconnect()
-            }
-        }.getOrNull()
+        }
+        null
     }
 }
 
@@ -282,6 +303,43 @@ class StudioClient {
             if (token.isNullOrBlank()) return "$base$pathPart"
             val sep = if (pathPart.contains("?")) "&" else "?"
             return "$base$pathPart${sep}token=${Uri.encode(token.trim())}"
+        }
+
+        internal fun formatDurationMs(ms: Long): String {
+            val totalSec = (ms / 1000L).coerceAtLeast(0L)
+            val h = totalSec / 3600L
+            val m = (totalSec % 3600L) / 60L
+            val s = totalSec % 60L
+            return if (h > 0) String.format("%dh %02dm", h, m) else String.format("%02d:%02d", m, s)
+        }
+
+        internal fun buildJobTimingLine(
+            phase: String,
+            elapsedMs: Long,
+            estTotalMs: Long,
+            estimateSamples: Int,
+            hasStart: Boolean,
+        ): String? = when {
+            phase == "done" && elapsedMs > 0L -> "Completed in ${formatDurationMs(elapsedMs)}"
+            phase == "error" && elapsedMs > 0L -> "Stopped at ${formatDurationMs(elapsedMs)}"
+            (phase == "running" || phase == "queued") && hasStart -> {
+                val remaining = (estTotalMs - elapsedMs).coerceAtLeast(0L)
+                val basis = if (estimateSamples > 0) "Avg of $estimateSamples" else "Est."
+                if (remaining > 0L) {
+                    "Elapsed ${formatDurationMs(elapsedMs)} · ~${formatDurationMs(remaining)} left ($basis: ${formatDurationMs(estTotalMs)})"
+                } else {
+                    "Elapsed ${formatDurationMs(elapsedMs)} · Finishing ($basis: ${formatDurationMs(estTotalMs)})"
+                }
+            }
+            else -> null
+        }
+
+        internal fun resolveShareOrDownloadUrl(item: MediaFileItem?): String? {
+            if (item == null) return null
+            return item.downloadUrl?.takeIf { it.isNotBlank() }
+                ?: item.driveViewUrl?.takeIf { it.isNotBlank() }
+                ?: item.proxyUrl?.takeIf { it.isNotBlank() }
+                ?: item.url.takeIf { it.startsWith("http://") || it.startsWith("https://") }
         }
 
         internal fun parseChat(arr: JSONArray?): List<ChatMsg> {
@@ -492,6 +550,7 @@ class StudioClient {
                 serverChat = parseChat(snapObj.optJSONArray("chat")),
                 serverLogs = parseServerLogs(snapObj.optJSONArray("logs")),
                 cloud = summary,
+                timingStats = parseTimingStats(snapObj.optJSONObject("timingStats")),
                 latestAppVersion = cloudVer,
             )
         } else {
@@ -585,6 +644,8 @@ class StudioClient {
         val ig = j.optJSONObject("ig")
         val igAccObj = j.optJSONObject("igAccounts")
         val igOAuthObj = j.optJSONObject("igOAuth")
+        val gdriveObj = j.optJSONObject("gdrive")
+        val timingObj = j.optJSONObject("timingStats") ?: snap?.optJSONObject("timingStats")
         val chatObj = j.optJSONObject("chat")
         val pcOnline = if (activePcUrl != null) true else j.optBoolean("pcOnline", false)
         return StudioOverview(
@@ -603,6 +664,8 @@ class StudioClient {
                 redirectUri = igOAuthObj?.optString("redirectUri")?.takeIf { it.isNotBlank() && it != "null" }
                     ?: "${ConnConfig.DEFAULT_CLOUD_URL}/auth/instagram/callback",
             ),
+            gdrive = parseGDriveStatus(gdriveObj, cfgBase = ConnConfig.DEFAULT_CLOUD_URL),
+            timingStats = parseTimingStats(timingObj),
             poolAvailable = poolAvailable,
             poolTotal = poolTotal,
             poolUsed = poolUsed,
@@ -889,6 +952,97 @@ class StudioClient {
         }
     }
 
+    suspend fun saveGDriveConfig(
+        cfg: ConnConfig,
+        scriptUrl: String? = null,
+        clientId: String? = null,
+        clientSecret: String? = null,
+        folderId: String? = null,
+        clear: Boolean = false,
+    ): GDriveStatusInfo = withContext(Dispatchers.IO) {
+        val base = cfg.cloudUrl.trim().trimEnd('/').ifEmpty { ConnConfig.DEFAULT_CLOUD_URL }
+        val body = JSONObject()
+        if (clear) {
+            body.put("clear", true)
+        } else {
+            if (scriptUrl != null) body.put("scriptUrl", scriptUrl.trim())
+            if (clientId != null) body.put("clientId", clientId.trim())
+            if (clientSecret != null) body.put("clientSecret", clientSecret.trim())
+            if (folderId != null) body.put("folderId", folderId.trim())
+        }
+        val res = httpRequest("$base/api/gdrive/config", method = "POST", token = cfg.token, jsonBody = body, readTimeoutMs = 15_000)
+        parseGDriveStatus(res.optJSONObject("gdrive"), base)
+    }
+
+    suspend fun startGDriveOAuth(cfg: ConnConfig): Pair<String, String> = withContext(Dispatchers.IO) {
+        val base = cfg.cloudUrl.trim().trimEnd('/').ifEmpty { ConnConfig.DEFAULT_CLOUD_URL }
+        val res = httpRequest(
+            "$base/api/gdrive/oauth/start",
+            method = "POST",
+            token = cfg.token,
+            jsonBody = JSONObject().put("returnUri", "aureonstudio://gdrive-auth"),
+            readTimeoutMs = 15_000,
+        )
+        val authUrl = res.optString("authorizeUrl", "").trim()
+        val redirectUri = res.optString("redirectUri", "$base/auth/gdrive/callback").trim()
+        if (authUrl.isBlank()) throw IllegalStateException("Cloudflare did not return a Google Drive authorization URL")
+        authUrl to redirectUri
+    }
+
+    fun enqueueDeviceDownload(
+        context: Context,
+        cfg: ConnConfig,
+        pcUrl: String?,
+        item: MediaFileItem,
+        asin: String,
+    ) {
+        val targetUrl = item.downloadUrl?.takeIf { it.isNotBlank() }
+            ?: item.proxyUrl?.takeIf { it.isNotBlank() }
+            ?: resolveMediaUrl(pcUrl, item.url, cfg.token)
+        val cleanAsin = asin.replace(Regex("[^A-Za-z0-9_-]"), "").ifBlank { "media" }
+        val baseName = item.label.ifBlank { item.name.substringAfterLast('/') }.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val destName = "${cleanAsin}_$baseName"
+        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val req = DownloadManager.Request(Uri.parse(targetUrl)).apply {
+            setTitle("Aureon Studio · $baseName")
+            setDescription("Saving $asin media")
+            setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Aureon Studio/$destName")
+            if (cfg.token.isNotBlank() && (targetUrl.startsWith(cfg.cloudUrl.trimEnd('/')) || (!pcUrl.isNullOrBlank() && targetUrl.startsWith(pcUrl.trimEnd('/'))))) {
+                addRequestHeader("Authorization", "Bearer ${cfg.token.trim()}")
+            }
+        }
+        dm.enqueue(req)
+    }
+
+    private fun parseTimingStats(o: JSONObject?): TimingStatsSummary {
+        if (o == null) return TimingStatsSummary()
+        return TimingStatsSummary(
+            sampleCount = o.optInt("sampleCount", 0),
+            avgDurationMs = if (o.has("avgDurationMs") && !o.isNull("avgDurationMs")) o.optLong("avgDurationMs") else null,
+            cloudSampleCount = o.optInt("cloudSampleCount", 0),
+            cloudAvgMs = if (o.has("cloudAvgMs") && !o.isNull("cloudAvgMs")) o.optLong("cloudAvgMs") else null,
+            pcSampleCount = o.optInt("pcSampleCount", 0),
+            pcAvgMs = if (o.has("pcAvgMs") && !o.isNull("pcAvgMs")) o.optLong("pcAvgMs") else null,
+            baselineCloudMs = o.optLong("baselineCloudMs", 300_000L).takeIf { it > 0 } ?: 300_000L,
+            baselinePcMs = o.optLong("baselinePcMs", 240_000L).takeIf { it > 0 } ?: 240_000L,
+        )
+    }
+
+    private fun parseGDriveStatus(o: JSONObject?, cfgBase: String): GDriveStatusInfo {
+        if (o == null) return GDriveStatusInfo(redirectUri = "${cfgBase.trimEnd('/')}/auth/gdrive/callback")
+        return GDriveStatusInfo(
+            connected = o.optBoolean("connected", false),
+            mode = o.optString("mode", "none"),
+            hasScriptUrl = o.optBoolean("hasScriptUrl", false),
+            oauthReady = o.optBoolean("oauthReady", false),
+            oauthConnected = o.optBoolean("oauthConnected", false),
+            folderId = o.optString("folderId").takeIf { it.isNotBlank() && it != "null" },
+            redirectUri = o.optString("redirectUri").takeIf { it.isNotBlank() && it != "null" }
+                ?: "${cfgBase.trimEnd('/')}/auth/gdrive/callback",
+        )
+    }
+
     suspend fun runCloudAutoDmCheck(cfg: ConnConfig): String = withContext(Dispatchers.IO) {
         val res = httpRequest("${cfg.cloudUrl.trimEnd('/')}/api/run", method = "POST", token = cfg.token, jsonBody = JSONObject())
         val r = res.optJSONObject("report")
@@ -1054,6 +1208,11 @@ class StudioClient {
                         finishedAt = o.optString("finishedAt").takeIf { it.isNotBlank() && it != "null" },
                         runId = o.optString("runId").takeIf { it.isNotBlank() && it != "null" },
                         verified = if (o.has("verified") && !o.isNull("verified")) o.optBoolean("verified") else null,
+                        ghRunUrl = o.optString("ghRunUrl").takeIf { it.isNotBlank() && it != "null" },
+                        durationMs = if (o.has("durationMs") && !o.isNull("durationMs")) o.optLong("durationMs") else null,
+                        estimatedTotalMs = if (o.has("estimatedTotalMs") && !o.isNull("estimatedTotalMs")) o.optLong("estimatedTotalMs") else null,
+                        estimateSource = o.optString("estimateSource", "baseline").ifBlank { "baseline" },
+                        estimateSamples = o.optInt("estimateSamples", 0),
                     ),
                 )
             }
@@ -1141,6 +1300,10 @@ class StudioClient {
                         url = url,
                         size = o.optLong("size", 0L),
                         kind = o.optString("kind", ""),
+                        proxyUrl = o.optString("proxyUrl").takeIf { it.isNotBlank() && it != "null" },
+                        downloadUrl = o.optString("downloadUrl").takeIf { it.isNotBlank() && it != "null" },
+                        driveUrl = o.optString("driveUrl").takeIf { it.isNotBlank() && it != "null" },
+                        driveViewUrl = o.optString("driveViewUrl").takeIf { it.isNotBlank() && it != "null" },
                     ),
                 )
             }

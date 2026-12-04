@@ -1,7 +1,7 @@
 {
-  "versionCode": 6,
-  "versionName": "3.3",
-  "notes": "Login with Instagram & Meta Facebook OAuth directly inside the Android app with 60-day token upgrade, deep-link redirect, and multi-account publishing.",
+  "versionCode": 7,
+  "versionName": "3.4",
+  "notes": "24/7 Cloud Gallery previews & downloads on any device, Google Drive cloud storage integration, live cold-start VM progress, and historical timing estimates.",
   "apkUrl": "https://github.com/vrajsavanii/aureonecom/raw/main/Aureon-Studio.apk",
   "minSupportedVersion": 1
 }

@@ -14,8 +14,10 @@ import com.example.aureonstudio.data.ChatMsg
 import com.example.aureonstudio.data.CloudHealthSummary
 import com.example.aureonstudio.data.ConfigStore
 import com.example.aureonstudio.data.ConnConfig
+import com.example.aureonstudio.data.GDriveStatusInfo
 import com.example.aureonstudio.data.LocalChatStore
 import com.example.aureonstudio.data.LocalChatThread
+import com.example.aureonstudio.data.MediaFileItem
 import com.example.aureonstudio.data.OverviewCacheStore
 import com.example.aureonstudio.data.RouteMode
 import com.example.aureonstudio.data.RunItem
@@ -632,8 +634,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun handleOAuthRedirect(uri: Uri?) {
-        if (uri == null) return
-        if (uri.scheme != "aureonstudio" || uri.host != "ig-auth") return
+        if (uri == null || uri.scheme != "aureonstudio") return
+        if (uri.host == "gdrive-auth") {
+            val ok = uri.getQueryParameter("ok") == "1"
+            if (ok) {
+                _ui.update { it.copy(notice = "Google Drive connected! New generations will auto-backup to Drive.", error = null) }
+                refresh(silent = false)
+            } else {
+                val err = uri.getQueryParameter("error")?.takeIf { it.isNotBlank() } ?: "Google Drive login cancelled"
+                _ui.update { it.copy(error = err) }
+            }
+            return
+        }
+        if (uri.host != "ig-auth") return
         val ok = uri.getQueryParameter("ok") == "1"
         if (ok) {
             val username = uri.getQueryParameter("username")?.takeIf { it.isNotBlank() } ?: "instagram"
@@ -649,6 +662,100 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             val err = uri.getQueryParameter("error")?.takeIf { it.isNotBlank() } ?: "Instagram login cancelled"
             _ui.update { it.copy(error = err) }
+        }
+    }
+
+    fun copyTextToClipboard(label: String, text: String, noticeMsg: String) {
+        runCatching {
+            val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+        }
+        _ui.update { it.copy(notice = noticeMsg, error = null) }
+    }
+
+    fun downloadMediaItem(item: MediaFileItem, asin: String) {
+        val s = _ui.value
+        runCatching {
+            client.enqueueDeviceDownload(getApplication(), s.config, s.overview.activePcUrl, item, asin)
+        }.onSuccess {
+            _ui.update { it.copy(notice = "Downloading ${item.label.ifBlank { asin }} to Downloads/Aureon Studio", error = null) }
+        }.onFailure { err ->
+            _ui.update { it.copy(error = "Download failed: ${err.message}") }
+        }
+    }
+
+    fun downloadAllMedia(items: List<MediaFileItem>, asin: String) {
+        if (items.isEmpty()) return
+        val s = _ui.value
+        runCatching {
+            items.forEach { item ->
+                client.enqueueDeviceDownload(getApplication(), s.config, s.overview.activePcUrl, item, asin)
+            }
+        }.onSuccess {
+            _ui.update { it.copy(notice = "Downloading ${items.size} file(s) to Downloads/Aureon Studio", error = null) }
+        }.onFailure { err ->
+            _ui.update { it.copy(error = "Download failed: ${err.message}") }
+        }
+    }
+
+    fun saveGDriveSettings(scriptUrl: String?, clientId: String?, clientSecret: String?, folderId: String?) {
+        val s = _ui.value
+        if (s.config.token.isBlank()) {
+            _ui.update { it.copy(error = "Pair Cloudflare Access Key first.") }
+            return
+        }
+        viewModelScope.launch {
+            _ui.update { it.copy(busyAction = "Saving Google Drive settings…", error = null) }
+            try {
+                val updated = client.saveGDriveConfig(s.config, scriptUrl, clientId, clientSecret, folderId, clear = false)
+                _ui.update { st ->
+                    st.copy(
+                        busyAction = null,
+                        notice = if (updated.connected) "Google Drive connected (${updated.mode})" else "Google Drive settings saved",
+                        overview = st.overview.copy(gdrive = updated),
+                    )
+                }
+            } catch (err: Exception) {
+                _ui.update { it.copy(busyAction = null, error = err.message ?: "Failed to save Google Drive config") }
+            }
+        }
+    }
+
+    fun disconnectGDrive() {
+        val s = _ui.value
+        if (s.config.token.isBlank()) return
+        viewModelScope.launch {
+            _ui.update { it.copy(busyAction = "Disconnecting Google Drive…", error = null) }
+            try {
+                val updated = client.saveGDriveConfig(s.config, clear = true)
+                _ui.update { st ->
+                    st.copy(
+                        busyAction = null,
+                        notice = "Disconnected Google Drive storage",
+                        overview = st.overview.copy(gdrive = updated),
+                    )
+                }
+            } catch (err: Exception) {
+                _ui.update { it.copy(busyAction = null, error = err.message ?: "Failed to disconnect Google Drive") }
+            }
+        }
+    }
+
+    fun startGDriveLogin(onOpenBrowser: (String) -> Unit) {
+        val s = _ui.value
+        if (s.config.token.isBlank()) {
+            _ui.update { it.copy(error = "Pair Cloudflare Access Key first.") }
+            return
+        }
+        viewModelScope.launch {
+            _ui.update { it.copy(busyAction = "Opening Google Drive Login…", error = null) }
+            try {
+                val (authUrl, _) = client.startGDriveOAuth(s.config)
+                _ui.update { it.copy(busyAction = null) }
+                onOpenBrowser(authUrl)
+            } catch (err: Exception) {
+                _ui.update { it.copy(busyAction = null, error = err.message ?: "Could not start Google Drive OAuth") }
+            }
         }
     }
 

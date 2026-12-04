@@ -28,7 +28,7 @@ import com.example.aureonstudio.ui.main.AppUiState
 import com.example.aureonstudio.ui.main.MainViewModel
 import com.example.aureonstudio.ui.theme.*
 
-private enum class SettingsModal { NONE, PIXII, INSTAGRAM, AUTODM, CONNECTION }
+private enum class SettingsModal { NONE, PIXII, INSTAGRAM, AUTODM, GDRIVE, CONNECTION }
 private enum class PixiiFilter(val label: String) { AVAILABLE("Available"), USED("Used"), ALL("All") }
 
 @Composable
@@ -74,6 +74,21 @@ fun SettingsTab(ui: AppUiState, vm: MainViewModel) {
         }
 
         item {
+            val gd = ui.overview.gdrive
+            SettingsMenuRow(
+                title = "Google Drive Cloud Storage",
+                subtitle = when {
+                    gd.connected && gd.mode == "apps_script" -> "Auto-backing up Reels & Carousels via Apps Script"
+                    gd.connected && gd.mode == "oauth" -> "Auto-backing up Reels & Carousels via Google OAuth"
+                    else -> "Optional 15 GB permanent Google Drive backup (zero card)"
+                },
+                badge = if (gd.connected) "Drive ON" else "Setup",
+                highlighted = gd.connected,
+                onClick = { activeModal = SettingsModal.GDRIVE },
+            )
+        }
+
+        item {
             SettingsMenuRow(
                 title = "Connection & Pairing",
                 subtitle = "Route: ${ui.overview.routeMode.label}",
@@ -104,6 +119,7 @@ fun SettingsTab(ui: AppUiState, vm: MainViewModel) {
         SettingsModal.PIXII -> PixiiPoolModal(ui = ui, vm = vm, onDismiss = { activeModal = SettingsModal.NONE })
         SettingsModal.INSTAGRAM -> InstagramAccountsModal(ui = ui, vm = vm, onDismiss = { activeModal = SettingsModal.NONE })
         SettingsModal.AUTODM -> AutoDmModal(ui = ui, vm = vm, onDismiss = { activeModal = SettingsModal.NONE })
+        SettingsModal.GDRIVE -> GDriveStorageModal(ui = ui, vm = vm, onDismiss = { activeModal = SettingsModal.NONE })
         SettingsModal.CONNECTION -> ConnectionModal(ui = ui, vm = vm, onDismiss = { activeModal = SettingsModal.NONE })
         SettingsModal.NONE -> {}
     }
@@ -751,6 +767,141 @@ private fun ConnectionModal(ui: AppUiState, vm: MainViewModel, onDismiss: () -> 
             ) {
                 Text("Copy Permanent Pairing Config", color = AureonPrimary, fontSize = 12.5.sp)
             }
+        }
+    }
+}
+
+private val APPS_SCRIPT_DRIVE_SNIPPET = """
+function doPost(e) {
+  var body = JSON.parse(e.postData.contents || "{}");
+  var root = body.folderId ? DriveApp.getFolderById(body.folderId) : DriveApp.getRootFolder();
+  var parts = String(body.folderPath || "Aureon Studio").split("/").filter(Boolean);
+  var cur = root;
+  for (var i = 0; i < parts.length; i++) {
+    var it = cur.getFoldersByName(parts[i]);
+    cur = it.hasNext() ? it.next() : cur.createFolder(parts[i]);
+  }
+  var bytes = Utilities.base64Decode(body.base64);
+  var blob = Utilities.newBlob(bytes, body.mimeType || "application/octet-stream", body.fileName || "media");
+  var file = cur.createFile(blob);
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  return ContentService.createTextOutput(JSON.stringify({ ok: true, fileId: file.getId() }))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+""".trimIndent()
+
+@Composable
+private fun GDriveStorageModal(ui: AppUiState, vm: MainViewModel, onDismiss: () -> Unit) {
+    val gd = ui.overview.gdrive
+    val uriHandler = LocalUriHandler.current
+    var scriptUrl by remember { mutableStateOf("") }
+    var folderId by remember { mutableStateOf(gd.folderId.orEmpty()) }
+    var showOAuthFields by remember { mutableStateOf(false) }
+    var clientId by remember { mutableStateOf("") }
+    var clientSecret by remember { mutableStateOf("") }
+
+    ModalShell(title = "Google Drive Cloud Storage", onDismiss = onDismiss) {
+        Text(
+            "Back up every generated Carousel & Reel to your personal 15 GB Google Drive automatically (no credit card needed). Gallery previews & downloads also work 24/7 via Cloudflare Edge Proxy.",
+            color = AureonMuted,
+            fontSize = 12.5.sp,
+        )
+
+        StatusPill(
+            text = when {
+                gd.connected && gd.mode == "apps_script" -> "Connected · Google Apps Script"
+                gd.connected && gd.mode == "oauth" -> "Connected · Google Drive OAuth"
+                else -> "Not Configured (Using 24/7 Catbox + Edge Proxy)"
+            },
+            highlighted = gd.connected,
+        )
+
+        OutlinedTextField(
+            value = scriptUrl,
+            onValueChange = { scriptUrl = it },
+            label = { Text("Apps Script Web App URL (https://script.google.com/.../exec)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = folderId,
+            onValueChange = { folderId = it },
+            label = { Text("Optional Google Drive Folder ID") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = {
+                    vm.copyTextToClipboard(
+                        "Aureon Drive Script",
+                        APPS_SCRIPT_DRIVE_SNIPPET,
+                        "Copied 14-line Google Apps Script — paste in script.google.com -> Deploy as Web App (Anyone).",
+                    )
+                },
+                border = BorderStroke(1.dp, AureonLine),
+                modifier = Modifier.weight(1f),
+            ) { Text("Copy Drive Script", fontSize = 12.sp, color = AureonPrimary) }
+            Button(
+                onClick = { vm.saveGDriveSettings(scriptUrl.ifBlank { null }, null, null, folderId) },
+                enabled = (scriptUrl.isNotBlank() || folderId != gd.folderId.orEmpty()) && ui.busyAction == null,
+                colors = ButtonDefaults.buttonColors(containerColor = AureonPrimary, contentColor = Color.White),
+                modifier = Modifier.weight(1f),
+            ) { Text("Save Drive URL", fontSize = 12.5.sp) }
+        }
+
+        HorizontalDivider(color = AureonLine)
+
+        TextButton(onClick = { showOAuthFields = !showOAuthFields }) {
+            Text(
+                if (showOAuthFields) "Hide Google OAuth Client Setup" else "Or connect via Google Cloud OAuth Client ID",
+                color = AureonSecondary,
+                fontSize = 12.sp,
+            )
+        }
+
+        if (showOAuthFields || gd.oauthReady) {
+            Text("Redirect URI: ${gd.redirectUri}", color = AureonMuted, fontFamily = FontFamily.Monospace, fontSize = 10.5.sp)
+            if (showOAuthFields) {
+                OutlinedTextField(
+                    value = clientId,
+                    onValueChange = { clientId = it },
+                    label = { Text("Google OAuth Client ID") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = clientSecret,
+                    onValueChange = { clientSecret = it },
+                    label = { Text("Google OAuth Client Secret") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = { vm.saveGDriveSettings(null, clientId, clientSecret, folderId) },
+                    enabled = clientId.isNotBlank() && clientSecret.isNotBlank() && ui.busyAction == null,
+                    colors = ButtonDefaults.buttonColors(containerColor = AureonPrimary, contentColor = Color.White),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Save OAuth Client", fontSize = 12.5.sp) }
+            }
+            if (gd.oauthReady) {
+                Button(
+                    onClick = { vm.startGDriveLogin { url -> runCatching { uriHandler.openUri(url) } } },
+                    enabled = ui.busyAction == null,
+                    colors = ButtonDefaults.buttonColors(containerColor = AureonSecondary, contentColor = Color.White),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Sign in with Google Drive", fontSize = 13.sp) }
+            }
+        }
+
+        if (gd.connected) {
+            OutlinedButton(
+                onClick = { vm.disconnectGDrive() },
+                border = BorderStroke(1.dp, AureonLine),
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Disconnect Google Drive", fontSize = 12.5.sp, color = AureonMuted) }
         }
     }
 }

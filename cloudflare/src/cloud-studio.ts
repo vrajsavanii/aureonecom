@@ -20,6 +20,7 @@ import {
 } from "./meta";
 
 export type CloudEnv = Env & {
+  ADMIN_API_KEY?: string;
   GEMINI_API_KEY?: string;
   GROQ_API_KEY?: string;
   APIFY_TOKEN?: string;
@@ -29,6 +30,11 @@ export type CloudEnv = Env & {
   META_APP_ID?: string;
   META_IG_APP_ID?: string;
   META_IG_APP_SECRET?: string;
+  GDRIVE_SCRIPT_URL?: string;
+  GDRIVE_CLIENT_ID?: string;
+  GDRIVE_CLIENT_SECRET?: string;
+  GDRIVE_REFRESH_TOKEN?: string;
+  GDRIVE_FOLDER_ID?: string;
 };
 
 export type CloudMediaItem = {
@@ -37,6 +43,42 @@ export type CloudMediaItem = {
   url: string;
   size: number;
   kind: "image" | "video" | "other";
+  driveFileId?: string;
+  driveViewUrl?: string;
+  driveUrl?: string;
+  proxyUrl?: string;
+  downloadUrl?: string;
+};
+
+export type CloudTimingRecord = {
+  jobId: string;
+  asin: string;
+  mode: "cloud" | "pc";
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+};
+
+export type CloudTimingStats = {
+  sampleCount: number;
+  avgDurationMs: number | null;
+  minDurationMs: number | null;
+  maxDurationMs: number | null;
+  cloudSampleCount: number;
+  cloudAvgMs: number | null;
+  pcSampleCount: number;
+  pcAvgMs: number | null;
+  baselineCloudMs: number;
+  baselinePcMs: number;
+};
+
+export type CloudGDriveConfig = {
+  scriptUrl?: string;
+  clientId?: string;
+  clientSecret?: string;
+  refreshToken?: string;
+  folderId?: string;
+  updatedAt?: string;
 };
 
 export type CloudPublishedItem = {
@@ -76,6 +118,10 @@ export type CloudGenJob = {
   fileCount: number;
   error: string | null;
   ghRunUrl?: string | null;
+  durationMs?: number | null;
+  estimatedTotalMs?: number;
+  estimateSource?: "records" | "baseline";
+  estimateSamples?: number;
 };
 
 export type CloudPublishJob = {
@@ -162,6 +208,8 @@ const KV_IG_OAUTH = "cloud:ig:oauth_config";
 const KV_OAUTH_STATE_PREFIX = "oauth:state:";
 const KV_PIXII = "cloud:pixii:pool";
 const KV_CHAT = "cloud:chat";
+const KV_TIMING_RECORDS = "cloud:timing_records";
+const KV_GDRIVE_CONFIG = "cloud:gdrive:config";
 
 const DEFAULT_DM_CTA = 'DM "link" or comment "link" to get the direct link of the product!';
 
@@ -1083,14 +1131,14 @@ export async function dispatchGithubGeneration(
   if (asins.length === 0) throw new Error("Provide at least one valid Amazon ASIN (e.g. B0HS9XKTQT).");
 
   const existingJobs = await loadCloudJobs(kv);
-  const now = new Date().toISOString();
-  const created: CloudGenJob[] = asins.map((asin) => ({
+    const now = new Date().toISOString();
+    const created: CloudGenJob[] = asins.map((asin) => ({
     id: `gh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     asin,
     item: asin,
-    phase: "queued",
+    phase: "running",
     note: "Starting GitHub 7 GB Ubuntu runner…",
-    steps: defaultPixiiSteps(),
+    steps: defaultPixiiSteps().map((s, idx) => (idx === 0 ? { ...s, state: "active" } : s)),
     accountLabel: "Cloud Runner",
     startedAt: now,
     finishedAt: null,
@@ -1151,7 +1199,493 @@ export async function applyCloudJobUpdate(
     ...(body.ghRunUrl !== undefined ? { ghRunUrl: body.ghRunUrl } : {}),
   };
   await saveCloudJobs(kv, jobs);
+  if (jobs[idx].phase === "done") {
+    await recordJobTiming(kv, jobs[idx]).catch(() => {});
+  }
   return jobs[idx];
+}
+
+// -------------------------------- Historical Timing Calculations
+
+export async function loadCloudTimingRecords(kv: KVNamespace): Promise<CloudTimingRecord[]> {
+  const raw = await kv.get<CloudTimingRecord[]>(KV_TIMING_RECORDS, "json").catch(() => null);
+  return Array.isArray(raw)
+    ? raw.filter((r) => r && typeof r.durationMs === "number" && r.durationMs >= 10_000 && r.durationMs <= 3_600_000)
+    : [];
+}
+
+export async function upsertCloudTimingRecords(
+  kv: KVNamespace,
+  incoming: CloudTimingRecord[],
+): Promise<CloudTimingRecord[]> {
+  const current = await loadCloudTimingRecords(kv);
+  const byId = new Map<string, CloudTimingRecord>();
+  for (const r of current) byId.set(r.jobId, r);
+  for (const r of incoming) {
+    if (!r?.jobId || typeof r.durationMs !== "number" || r.durationMs < 10_000 || r.durationMs > 3_600_000) continue;
+    byId.set(r.jobId, r);
+  }
+  const merged = [...byId.values()]
+    .sort((a, b) => (a.finishedAt || "").localeCompare(b.finishedAt || ""))
+    .slice(-40);
+  await kv.put(KV_TIMING_RECORDS, JSON.stringify(merged));
+  return merged;
+}
+
+async function recordJobTiming(kv: KVNamespace, job: CloudGenJob): Promise<void> {
+  if (!job.startedAt || !job.finishedAt) return;
+  const start = Date.parse(job.startedAt);
+  const end = Date.parse(job.finishedAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return;
+  const durationMs = end - start;
+  if (durationMs < 10_000 || durationMs > 3_600_000) return;
+  await upsertCloudTimingRecords(kv, [
+    {
+      jobId: job.id,
+      asin: job.asin,
+      mode: job.id.startsWith("gh_") ? "cloud" : "pc",
+      startedAt: job.startedAt,
+      finishedAt: job.finishedAt,
+      durationMs,
+    },
+  ]);
+}
+
+export function computeCloudTimingStats(records: CloudTimingRecord[], jobs: CloudGenJob[]): CloudTimingStats {
+  const byId = new Map<string, CloudTimingRecord>();
+  for (const r of records) byId.set(r.jobId, r);
+  for (const j of jobs) {
+    if (j.phase !== "done" || !j.startedAt || !j.finishedAt || byId.has(j.id)) continue;
+    const s = Date.parse(j.startedAt);
+    const e = Date.parse(j.finishedAt);
+    if (Number.isFinite(s) && Number.isFinite(e) && e - s >= 10_000 && e - s <= 3_600_000) {
+      byId.set(j.id, {
+        jobId: j.id,
+        asin: j.asin,
+        mode: j.id.startsWith("gh_") ? "cloud" : "pc",
+        startedAt: j.startedAt,
+        finishedAt: j.finishedAt,
+        durationMs: e - s,
+      });
+    }
+  }
+  const all = [...byId.values()];
+  const avgOf = (list: CloudTimingRecord[]) =>
+    list.length > 0 ? Math.round(list.reduce((sum, r) => sum + r.durationMs, 0) / list.length) : null;
+  const cloudRecs = all.filter((r) => r.mode === "cloud");
+  const pcRecs = all.filter((r) => r.mode === "pc");
+  const durations = all.map((r) => r.durationMs);
+  return {
+    sampleCount: all.length,
+    avgDurationMs: avgOf(all),
+    minDurationMs: durations.length > 0 ? Math.min(...durations) : null,
+    maxDurationMs: durations.length > 0 ? Math.max(...durations) : null,
+    cloudSampleCount: cloudRecs.length,
+    cloudAvgMs: avgOf(cloudRecs),
+    pcSampleCount: pcRecs.length,
+    pcAvgMs: avgOf(pcRecs),
+    baselineCloudMs: 300_000,
+    baselinePcMs: 240_000,
+  };
+}
+
+function enrichJobTiming(job: CloudGenJob, stats: CloudTimingStats): CloudGenJob {
+  const start = Date.parse(job.startedAt);
+  const end = job.finishedAt ? Date.parse(job.finishedAt) : NaN;
+  const durationMs = Number.isFinite(start) && Number.isFinite(end) && end >= start ? end - start : null;
+  const isCloud = job.id.startsWith("gh_");
+  const estimatedTotalMs = isCloud
+    ? stats.cloudAvgMs ?? (stats.pcAvgMs ? stats.pcAvgMs + 60_000 : stats.baselineCloudMs)
+    : stats.pcAvgMs ?? stats.avgDurationMs ?? stats.baselinePcMs;
+  const estimateSamples = isCloud
+    ? stats.cloudSampleCount > 0
+      ? stats.cloudSampleCount
+      : stats.sampleCount
+    : stats.pcSampleCount > 0
+      ? stats.pcSampleCount
+      : stats.sampleCount;
+  return {
+    ...job,
+    durationMs,
+    estimatedTotalMs,
+    estimateSource: estimateSamples > 0 ? "records" : "baseline",
+    estimateSamples,
+  };
+}
+
+// -------------------------------- Live GitHub Cold-Start Progress Sync
+
+let lastGhColdStartPollMs = 0;
+
+async function refreshBootingGithubJobs(kv: KVNamespace, env: CloudEnv, jobs: CloudGenJob[]): Promise<CloudGenJob[]> {
+  const ghToken = (env.GITHUB_TOKEN ?? "").trim();
+  if (!ghToken) return jobs;
+  const nowMs = Date.now();
+  const booting = jobs.filter(
+    (j) =>
+      j.id.startsWith("gh_") &&
+      (j.phase === "queued" || (j.phase === "running" && j.steps[0]?.state !== "done")) &&
+      Number.isFinite(Date.parse(j.startedAt)) &&
+      nowMs - Date.parse(j.startedAt) < 12 * 60_000,
+  );
+  if (booting.length === 0 || nowMs - lastGhColdStartPollMs < 7_000) return jobs;
+  lastGhColdStartPollMs = nowMs;
+
+  const repo = (env.GITHUB_REPO || "vrajsavanii/aureonecom").trim();
+  const workflowId = (env.GITHUB_WORKFLOW_ID || "generate.yml").trim();
+  const headers = {
+    accept: "application/vnd.github+json",
+    authorization: `Bearer ${ghToken}`,
+    "user-agent": "aureon-cloud-studio",
+  };
+  try {
+    const runsRes = await fetch(
+      `https://api.github.com/repos/${repo}/actions/workflows/${workflowId}/runs?event=workflow_dispatch&per_page=3`,
+      { headers, signal: AbortSignal.timeout(3_500) },
+    );
+    if (!runsRes.ok) return jobs;
+    const runsJson = (await runsRes.json()) as {
+      workflow_runs?: Array<{ id: number; status: string; conclusion: string | null; created_at: string; html_url: string }>;
+    };
+    const runsList = runsJson.workflow_runs ?? [];
+    if (runsList.length === 0) return jobs;
+
+    let changed = false;
+    const nextJobs = await Promise.all(
+      jobs.map(async (job) => {
+        if (!booting.some((b) => b.id === job.id)) return job;
+        const jobStart = Date.parse(job.startedAt);
+        const match =
+          runsList.find((r) => Math.abs(Date.parse(r.created_at) - jobStart) < 90_000) ?? runsList[0];
+        if (!match) return job;
+
+        let nextNote = job.note;
+        let nextPhase: CloudGenJob["phase"] = "running";
+        let nextErr = job.error;
+        let nextFin = job.finishedAt;
+
+        if (match.status === "queued") {
+          nextNote = "Waiting for free 7 GB Ubuntu runner on GitHub…";
+        } else if (match.status === "in_progress") {
+          const jRes = await fetch(`https://api.github.com/repos/${repo}/actions/runs/${match.id}/jobs`, {
+            headers,
+            signal: AbortSignal.timeout(3_000),
+          }).catch(() => null);
+          const jJson = jRes?.ok
+            ? ((await jRes.json().catch(() => ({}))) as {
+                jobs?: Array<{ steps?: Array<{ name: string; status: string; conclusion: string | null }> }>;
+              })
+            : null;
+          const activeStep = jJson?.jobs?.[0]?.steps?.find((s) => s.status === "in_progress");
+          if (activeStep?.name) {
+            if (/chromium|ffmpeg/i.test(activeStep.name)) nextNote = "Installing Chromium & FFmpeg on Cloud VM…";
+            else if (/runner|generator/i.test(activeStep.name)) nextNote = "Starting Cloud ASIN Generator script…";
+            else if (/checkout|bun|dependencies/i.test(activeStep.name)) nextNote = `${activeStep.name} on Cloud VM…`;
+            else nextNote = `Cloud VM: ${activeStep.name}…`;
+          }
+        } else if (match.status === "completed" && match.conclusion && match.conclusion !== "success") {
+          nextPhase = "error";
+          nextErr = `GitHub runner stopped (${match.conclusion})`;
+          nextNote = nextErr;
+          nextFin = new Date().toISOString();
+        }
+
+        if (nextNote !== job.note || nextPhase !== job.phase || match.html_url !== job.ghRunUrl) {
+          changed = true;
+          return {
+            ...job,
+            phase: nextPhase,
+            note: nextNote,
+            error: nextErr,
+            finishedAt: nextFin,
+            ghRunUrl: match.html_url,
+          };
+        }
+        return job;
+      }),
+    );
+
+    if (changed) await saveCloudJobs(kv, nextJobs);
+    return nextJobs;
+  } catch {
+    return jobs;
+  }
+}
+
+// -------------------------------- Google Drive Storage + Edge Media Proxy
+
+export async function getGDriveRunnerBundle(kv: KVNamespace, env: CloudEnv): Promise<CloudGDriveConfig | null> {
+  const stored = await kv.get<CloudGDriveConfig>(KV_GDRIVE_CONFIG, "json").catch(() => null);
+  const scriptUrl = (stored?.scriptUrl ?? env.GDRIVE_SCRIPT_URL ?? "").trim();
+  const clientId = (stored?.clientId ?? env.GDRIVE_CLIENT_ID ?? "").trim();
+  const clientSecret = (stored?.clientSecret ?? env.GDRIVE_CLIENT_SECRET ?? "").trim();
+  const refreshToken = (stored?.refreshToken ?? env.GDRIVE_REFRESH_TOKEN ?? "").trim();
+  const folderId = (stored?.folderId ?? env.GDRIVE_FOLDER_ID ?? "").trim();
+  if (!scriptUrl && !(clientId && clientSecret && refreshToken)) return null;
+  return {
+    ...(scriptUrl ? { scriptUrl } : {}),
+    ...(clientId ? { clientId } : {}),
+    ...(clientSecret ? { clientSecret } : {}),
+    ...(refreshToken ? { refreshToken } : {}),
+    ...(folderId ? { folderId } : {}),
+  };
+}
+
+export async function getGDriveStatus(kv: KVNamespace, env: CloudEnv, originUrl: string) {
+  const stored = await kv.get<CloudGDriveConfig>(KV_GDRIVE_CONFIG, "json").catch(() => null);
+  const scriptUrl = (stored?.scriptUrl ?? env.GDRIVE_SCRIPT_URL ?? "").trim();
+  const clientId = (stored?.clientId ?? env.GDRIVE_CLIENT_ID ?? "").trim();
+  const clientSecret = (stored?.clientSecret ?? env.GDRIVE_CLIENT_SECRET ?? "").trim();
+  const refreshToken = (stored?.refreshToken ?? env.GDRIVE_REFRESH_TOKEN ?? "").trim();
+  const folderId = (stored?.folderId ?? env.GDRIVE_FOLDER_ID ?? "").trim();
+
+  const hasScript = Boolean(scriptUrl && /^https:\/\/script\.google\.com\//i.test(scriptUrl));
+  const oauthConnected = Boolean(clientId && clientSecret && refreshToken);
+  return {
+    connected: hasScript || oauthConnected,
+    mode: hasScript ? "apps_script" : oauthConnected ? "oauth" : "none",
+    hasScriptUrl: hasScript,
+    oauthReady: Boolean(clientId && clientSecret),
+    oauthConnected,
+    folderId: folderId || null,
+    redirectUri: `${originUrl.replace(/\/+$/, "")}/auth/gdrive/callback`,
+  };
+}
+
+export async function saveGDriveConfig(
+  kv: KVNamespace,
+  env: CloudEnv,
+  originUrl: string,
+  body: Partial<CloudGDriveConfig> & { clear?: boolean },
+) {
+  if (body.clear) {
+    await kv.delete(KV_GDRIVE_CONFIG);
+    return getGDriveStatus(kv, env, originUrl);
+  }
+  const prev = (await kv.get<CloudGDriveConfig>(KV_GDRIVE_CONFIG, "json").catch(() => null)) ?? {};
+  const next: CloudGDriveConfig = {
+    ...prev,
+    ...(typeof body.scriptUrl === "string" ? { scriptUrl: body.scriptUrl.trim() || undefined } : {}),
+    ...(typeof body.clientId === "string" ? { clientId: body.clientId.trim() || undefined } : {}),
+    ...(typeof body.clientSecret === "string" ? { clientSecret: body.clientSecret.trim() || undefined } : {}),
+    ...(typeof body.refreshToken === "string" ? { refreshToken: body.refreshToken.trim() || undefined } : {}),
+    ...(typeof body.folderId === "string" ? { folderId: body.folderId.trim() || undefined } : {}),
+    updatedAt: new Date().toISOString(),
+  };
+  await kv.put(KV_GDRIVE_CONFIG, JSON.stringify(next));
+  return getGDriveStatus(kv, env, originUrl);
+}
+
+export async function startCloudGDriveOAuth(
+  kv: KVNamespace,
+  env: CloudEnv,
+  originUrl: string,
+  returnUri = "aureonstudio://gdrive-auth",
+) {
+  const stored = await kv.get<CloudGDriveConfig>(KV_GDRIVE_CONFIG, "json").catch(() => null);
+  const clientId = (stored?.clientId ?? env.GDRIVE_CLIENT_ID ?? "").trim();
+  const clientSecret = (stored?.clientSecret ?? env.GDRIVE_CLIENT_SECRET ?? "").trim();
+  const redirectUri = `${originUrl.replace(/\/+$/, "")}/auth/gdrive/callback`;
+  if (!clientId || !clientSecret) {
+    throw new Error(`Add Google Drive OAuth Client ID & Secret first (Redirect URI: ${redirectUri}).`);
+  }
+  const state = crypto.randomUUID().replace(/-/g, "");
+  await kv.put(
+    `${KV_OAUTH_STATE_PREFIX}gd_${state}`,
+    JSON.stringify({ returnUri, createdAt: new Date().toISOString() }),
+    { expirationTtl: 600 },
+  );
+  const auth = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+  auth.searchParams.set("client_id", clientId);
+  auth.searchParams.set("redirect_uri", redirectUri);
+  auth.searchParams.set("response_type", "code");
+  auth.searchParams.set("scope", "https://www.googleapis.com/auth/drive.file");
+  auth.searchParams.set("access_type", "offline");
+  auth.searchParams.set("prompt", "consent");
+  auth.searchParams.set("state", state);
+  return { ok: true, authorizeUrl: auth.toString(), redirectUri };
+}
+
+export async function handleCloudGDriveOAuthCallback(
+  kv: KVNamespace,
+  env: CloudEnv,
+  originUrl: string,
+  url: URL,
+): Promise<Response> {
+  const state = (url.searchParams.get("state") ?? "").trim();
+  const key = state ? `${KV_OAUTH_STATE_PREFIX}gd_${state}` : "";
+  const saved = key ? await kv.get<{ returnUri?: string }>(key, "json").catch(() => null) : null;
+  if (key) await kv.delete(key).catch(() => {});
+
+  const baseReturn = saved?.returnUri || "aureonstudio://gdrive-auth";
+  const makeLink = (p: Record<string, string>) => {
+    const q = new URLSearchParams(p).toString();
+    return `${baseReturn}${baseReturn.includes("?") ? "&" : "?"}${q}`;
+  };
+
+  const errParam = (url.searchParams.get("error_description") || url.searchParams.get("error") || "").trim();
+  if (!saved || errParam) {
+    const msg = errParam || "Google Drive login expired or cancelled.";
+    return oauthResultHtml(false, "Google Drive Sign-In", msg, makeLink({ ok: "0", error: msg }));
+  }
+  const code = (url.searchParams.get("code") ?? "").trim();
+  if (!code) {
+    return oauthResultHtml(false, "Google Drive Sign-In", "No code returned.", makeLink({ ok: "0", error: "Missing code" }));
+  }
+  try {
+    const stored = (await kv.get<CloudGDriveConfig>(KV_GDRIVE_CONFIG, "json").catch(() => null)) ?? {};
+    const clientId = (stored.clientId ?? env.GDRIVE_CLIENT_ID ?? "").trim();
+    const clientSecret = (stored.clientSecret ?? env.GDRIVE_CLIENT_SECRET ?? "").trim();
+    const redirectUri = `${originUrl.replace(/\/+$/, "")}/auth/gdrive/callback`;
+    const res = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        code,
+        client_id: clientId,
+        client_secret: clientSecret,
+        redirect_uri: redirectUri,
+        grant_type: "authorization_code",
+      }).toString(),
+    });
+    const tokJson = (await res.json().catch(() => ({}))) as { refresh_token?: string; error_description?: string };
+    const refreshToken = (tokJson.refresh_token ?? stored.refreshToken ?? "").trim();
+    if (!res.ok || !refreshToken) {
+      throw new Error(tokJson.error_description || "Google did not return a refresh_token (ensure prompt=consent).");
+    }
+    await saveGDriveConfig(kv, env, originUrl, { refreshToken });
+    return oauthResultHtml(
+      true,
+      "Google Drive Connected",
+      "Aureon Studio can now back up Carousels and Reels to your Google Drive automatically.",
+      makeLink({ ok: "1" }),
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return oauthResultHtml(false, "Google Drive Error", msg, makeLink({ ok: "0", error: msg }));
+  }
+}
+
+async function computeHmacHex(secret: string, data: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function isAllowedMediaProxyHost(rawUrl: string): URL | null {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "https:") return null;
+    const host = u.hostname.toLowerCase();
+    if (
+      host === "files.catbox.moe" ||
+      host === "uguu.se" ||
+      host.endsWith(".uguu.se") ||
+      host === "tmpfiles.org" ||
+      host.endsWith(".tmpfiles.org") ||
+      host === "drive.google.com" ||
+      host === "drive.usercontent.google.com" ||
+      host.endsWith(".googleusercontent.com") ||
+      host.endsWith(".r2.dev") ||
+      host === "raw.githubusercontent.com"
+    ) {
+      return u;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function signMediaProxyUrl(
+  originUrl: string,
+  secret: string,
+  targetUrl: string,
+  fileName: string,
+  download = false,
+): Promise<string | undefined> {
+  if (!secret || !isAllowedMediaProxyHost(targetUrl)) return undefined;
+  const exp = String(Math.floor(Date.now() / 1000) + 7 * 86_400);
+  const sig = await computeHmacHex(secret, `${targetUrl}|${exp}`);
+  const out = new URL(`${originUrl.replace(/\/+$/, "")}/media/proxy`);
+  out.searchParams.set("u", targetUrl);
+  out.searchParams.set("exp", exp);
+  out.searchParams.set("sig", sig);
+  if (fileName) out.searchParams.set("name", fileName);
+  if (download) out.searchParams.set("dl", "1");
+  return out.toString();
+}
+
+export async function handleMediaProxyRequest(request: Request, env: CloudEnv, url: URL): Promise<Response> {
+  const targetRaw = (url.searchParams.get("u") ?? "").trim();
+  const targetUrl = isAllowedMediaProxyHost(targetRaw);
+  if (!targetUrl) {
+    return Response.json({ error: "Unsupported or invalid media URL" }, { status: 400 });
+  }
+
+  const secret = (env.ADMIN_API_KEY ?? "").trim();
+  const auth = request.headers.get("authorization") ?? "";
+  const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+  const exp = (url.searchParams.get("exp") ?? "").trim();
+  const sig = (url.searchParams.get("sig") ?? "").trim().toLowerCase();
+
+  let authorized = Boolean(secret && bearer && bearer === secret);
+  if (!authorized && secret && exp && sig) {
+    const expSec = Number(exp);
+    if (Number.isFinite(expSec) && expSec >= Math.floor(Date.now() / 1000)) {
+      const expectedSig = await computeHmacHex(secret, `${targetRaw}|${exp}`);
+      if (expectedSig.length === sig.length) {
+        let diff = 0;
+        for (let i = 0; i < expectedSig.length; i++) diff |= expectedSig.charCodeAt(i) ^ sig.charCodeAt(i);
+        authorized = diff === 0;
+      }
+    }
+  }
+  if (!authorized) {
+    return Response.json({ error: "Unauthorized media proxy request" }, { status: 401 });
+  }
+
+  const reqHeaders = new Headers();
+  const range = request.headers.get("range");
+  if (range) reqHeaders.set("range", range);
+  reqHeaders.set("user-agent", "AureonStudio-MediaProxy/1.0");
+
+  const upstream = await fetch(targetUrl.toString(), {
+    method: request.method === "HEAD" ? "HEAD" : "GET",
+    headers: reqHeaders,
+    redirect: "follow",
+  });
+
+  if (!upstream.ok && upstream.status !== 206) {
+    return Response.json({ error: `Upstream media error (${upstream.status})` }, { status: upstream.status });
+  }
+
+  const outHeaders = new Headers();
+  const ct = upstream.headers.get("content-type");
+  const cl = upstream.headers.get("content-length");
+  const cr = upstream.headers.get("content-range");
+  const ar = upstream.headers.get("accept-ranges");
+  if (ct) outHeaders.set("content-type", ct);
+  if (cl) outHeaders.set("content-length", cl);
+  if (cr) outHeaders.set("content-range", cr);
+  if (ar) outHeaders.set("accept-ranges", ar);
+  outHeaders.set("cache-control", "public, max-age=86400");
+  outHeaders.set("access-control-allow-origin", "*");
+
+  const cleanName = (url.searchParams.get("name") ?? "aureon-media").replace(/[^A-Za-z0-9._-]/g, "_");
+  if (url.searchParams.get("dl") === "1") {
+    outHeaders.set("content-disposition", `attachment; filename="${cleanName}"`);
+  }
+  return new Response(request.method === "HEAD" ? null : upstream.body, {
+    status: upstream.status,
+    headers: outHeaders,
+  });
 }
 
 export async function upsertCloudRuns(kv: KVNamespace, incomingRuns: CloudRunRecord[]): Promise<CloudRunRecord[]> {
@@ -1171,6 +1705,23 @@ export async function upsertCloudRuns(kv: KVNamespace, incomingRuns: CloudRunRec
 
 // -------------------------------- Cloud Overview & Assistant Chat
 
+export const BUNDLED_APP_VERSION = {
+  versionCode: 7,
+  versionName: "3.4",
+  notes:
+    "24/7 Cloud Gallery previews & downloads on any device, Google Drive cloud storage integration, live cold-start VM progress, and historical timing estimates.",
+  apkUrl: "https://github.com/vrajsavanii/aureonecom/raw/main/Aureon-Studio.apk",
+  minSupportedVersion: 1,
+};
+
+export function resolveLatestAppVersion(stored: unknown) {
+  const s = stored && typeof stored === "object" ? (stored as { versionCode?: number }) : null;
+  if (s && typeof s.versionCode === "number" && s.versionCode > BUNDLED_APP_VERSION.versionCode) {
+    return s;
+  }
+  return BUNDLED_APP_VERSION;
+}
+
 export async function buildCloudOverviewPayload(
   kv: KVNamespace,
   env: CloudEnv,
@@ -1181,7 +1732,7 @@ export async function buildCloudOverviewPayload(
     brand: (env.BRAND_HANDLE || "aurnecom").replace(/^@+/, ""),
     igUserId: env.META_IG_USER_ID || "",
   };
-  const [runs, scrapes, jobs, pubJobs, igAccounts, pool, chat, dmState, igOAuth] = await Promise.all([
+  const [runs, scrapes, rawJobs, pubJobs, igAccounts, pool, chat, dmState, igOAuth, timingRecords, gdrive] = await Promise.all([
     loadCloudRuns(kv),
     loadCloudScrapes(kv),
     loadCloudJobs(kv),
@@ -1191,8 +1742,35 @@ export async function buildCloudOverviewPayload(
     loadCloudChat(kv),
     loadWorkerState(kv, defaults),
     getIgOAuthAvailability(kv, env, originUrl),
+    loadCloudTimingRecords(kv),
+    getGDriveStatus(kv, env, originUrl),
   ]);
   const activeIg = igAccounts.accounts.find((a) => a.active) ?? igAccounts.accounts[0] ?? null;
+  const refreshedJobs = await refreshBootingGithubJobs(kv, env, rawJobs);
+  const timingStats = computeCloudTimingStats(timingRecords, refreshedJobs);
+  const jobs = refreshedJobs.map((j) => enrichJobTiming(j, timingStats));
+
+  const signingSecret = (env.ADMIN_API_KEY ?? "").trim();
+  const signItem = async (item: CloudMediaItem): Promise<CloudMediaItem> => {
+    const primaryUrl = item.url || item.driveUrl || "";
+    if (!primaryUrl || !signingSecret) return item;
+    const [proxyUrl, downloadUrl] = await Promise.all([
+      signMediaProxyUrl(originUrl, signingSecret, primaryUrl, item.label || "media", false),
+      signMediaProxyUrl(originUrl, signingSecret, item.driveUrl || primaryUrl, item.label || "media", true),
+    ]);
+    return {
+      ...item,
+      ...(proxyUrl ? { proxyUrl } : {}),
+      ...(downloadUrl ? { downloadUrl } : {}),
+    };
+  };
+  const signedRuns = await Promise.all(
+    runs.map(async (r) => ({
+      ...r,
+      carousels: await Promise.all((r.carousels ?? []).map(signItem)),
+      reels: await Promise.all((r.reels ?? []).map(signItem)),
+    })),
+  );
 
   return {
     pcOnline: Boolean(rawEndpoint?.pcOnline),
@@ -1200,9 +1778,12 @@ export async function buildCloudOverviewPayload(
     hasGithubRunner: Boolean((env.GITHUB_TOKEN ?? "").trim()),
     tunnelUrl: rawEndpoint?.tunnelUrl ?? null,
     lanUrl: rawEndpoint?.lanUrl ?? null,
-    appVersion: rawEndpoint?.appVersion ?? null,
+    appVersion: resolveLatestAppVersion(rawEndpoint?.appVersion),
+    timingStats,
+    gdrive,
     snapshot: {
       concurrency: 3,
+      timingStats,
       jobs,
       publishJobs: pubJobs,
     },
@@ -1216,7 +1797,7 @@ export async function buildCloudOverviewPayload(
     },
     igAccounts,
     igOAuth,
-    runs,
+    runs: signedRuns,
     scrapes,
     chat: { messages: chat.slice(-25), busy: false, pipeline: null },
   };

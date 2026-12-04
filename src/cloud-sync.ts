@@ -21,12 +21,14 @@ import {
   resolveProfileDir,
 } from "./accounts";
 import { mapWithConcurrency } from "./instagram";
-import { publicUrl, toJpeg } from "./mediahost";
+import { publicMediaAsset, toJpeg } from "./mediahost";
+import type { GDriveConfig } from "./gdrive";
 import { launch } from "./run";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const OUT_ROOT = path.join(ROOT, "out");
 const IG_ACCOUNTS_FILE = path.join(ROOT, "ig-accounts.local.json");
+const TIMING_RECORDS_FILE = path.join(OUT_ROOT, ".timing-records.json");
 
 const IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif"]);
 const VIDEO_EXT = new Set([".mp4", ".mov", ".m4v", ".webm"]);
@@ -37,6 +39,9 @@ export type SyncedMediaItem = {
   url: string;
   size: number;
   kind: "image" | "video" | "other";
+  driveFileId?: string;
+  driveViewUrl?: string;
+  driveUrl?: string;
 };
 
 export type SyncedRunRecord = {
@@ -261,7 +266,12 @@ function loadLocalIgAccounts(): { activeIgUserId: string | null; accounts: Synce
   return { activeIgUserId, accounts };
 }
 
-export async function buildCloudRunRecord(candidate: LocalRunCandidate, maxCarousels = 6, maxReels = 3): Promise<SyncedRunRecord> {
+export async function buildCloudRunRecord(
+  candidate: LocalRunCandidate,
+  maxCarousels = 6,
+  maxReels = 3,
+  gdrive?: Partial<GDriveConfig> | null,
+): Promise<SyncedRunRecord> {
   const carousels: SyncedMediaItem[] = [];
   const reels: SyncedMediaItem[] = [];
 
@@ -269,28 +279,30 @@ export async function buildCloudRunRecord(candidate: LocalRunCandidate, maxCarou
   await mapWithConcurrency(imgList, 2, async (rel) => {
     const full = path.join(candidate.dir, rel);
     const jpeg = await toJpeg(full).catch(() => full);
-    const url = await publicUrl(jpeg, candidate.id, OUT_ROOT, { permanent: true });
+    const asset = await publicMediaAsset(jpeg, candidate.id, OUT_ROOT, { permanent: true, gdrive });
     const size = (await stat(full).catch(() => ({ size: 0 }))).size;
     carousels.push({
       name: rel,
       label: path.basename(rel),
-      url,
+      url: asset.url,
       size,
       kind: "image",
+      ...(asset.driveFileId ? { driveFileId: asset.driveFileId, driveViewUrl: asset.driveViewUrl, driveUrl: asset.driveUrl } : {}),
     });
   });
 
   const vidList = candidate.reelFiles.slice(0, maxReels);
   await mapWithConcurrency(vidList, 2, async (rel) => {
     const full = path.join(candidate.dir, rel);
-    const url = await publicUrl(full, candidate.id, OUT_ROOT, { permanent: true });
+    const asset = await publicMediaAsset(full, candidate.id, OUT_ROOT, { permanent: true, gdrive });
     const size = (await stat(full).catch(() => ({ size: 0 }))).size;
     reels.push({
       name: rel,
       label: path.basename(rel),
-      url,
+      url: asset.url,
       size,
       kind: "video",
+      ...(asset.driveFileId ? { driveFileId: asset.driveFileId, driveViewUrl: asset.driveViewUrl, driveUrl: asset.driveUrl } : {}),
     });
   });
 
@@ -364,13 +376,37 @@ export async function syncLocalStateToCloud(options: {
   // 2. IG Accounts
   const igAccounts = loadLocalIgAccounts();
 
-  // 3. Out/ gallery runs uploaded permanently
+  let remoteGDrive: Partial<GDriveConfig> | null = null;
+  try {
+    const bRes = await fetch(`${workerUrl}/api/cloud/runner-bundle`, {
+      headers: { authorization: `Bearer ${adminKey}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (bRes.ok) {
+      const bundleJson = (await bRes.json()) as { gdrive?: Partial<GDriveConfig> | null };
+      if (bundleJson?.gdrive) remoteGDrive = bundleJson.gdrive;
+    }
+  } catch {
+    // ignore runner-bundle lookup failures during local sync
+  }
+
+  let timingRecords: Array<Record<string, unknown>> = [];
+  if (existsSync(TIMING_RECORDS_FILE)) {
+    try {
+      const parsed = JSON.parse(readFileSync(TIMING_RECORDS_FILE, "utf8"));
+      if (Array.isArray(parsed)) timingRecords = parsed;
+    } catch {
+      // ignore invalid timing cache
+    }
+  }
+
+  // 3. Out/ gallery runs uploaded permanently (plus Google Drive if configured)
   const candidates = await scanLocalRunCandidates(options.maxRuns ?? 15);
   const runs: SyncedRunRecord[] = [];
   for (const cand of candidates) {
     try {
       log(`  · uploading/caching permanent media for ${cand.asin} (${cand.carouselFiles.length} img, ${cand.reelFiles.length} vid)…`);
-      runs.push(await buildCloudRunRecord(cand));
+      runs.push(await buildCloudRunRecord(cand, 6, 3, remoteGDrive));
     } catch (err) {
       log(`  ! media sync skipped for ${cand.id}: ${(err as Error).message}`);
     }
@@ -395,6 +431,7 @@ export async function syncLocalStateToCloud(options: {
     },
     body: JSON.stringify({
       runs,
+      ...(timingRecords.length > 0 ? { timingRecords } : {}),
       pixiiPool: {
         rotateAfterNewGeneration: pool.rotateAfterNewGeneration,
         cursor: pool.cursor,

@@ -656,6 +656,7 @@ describe("Cloudflare 24/7 Auto-DM Worker", () => {
     );
     expect(epRes.status).toBe(200);
 
+    // Stale stored versionCode never downgrades newer bundled Worker appVersion
     const verJson = (await (
       await worker.fetch(
         new Request("https://example.workers.dev/api/mobile/version", { headers: { authorization: "Bearer admin_secret_123" } }),
@@ -663,8 +664,28 @@ describe("Cloudflare 24/7 Auto-DM Worker", () => {
         makeCtx(),
       )
     ).json()) as { versionCode: number; versionName: string };
-    expect(verJson.versionCode).toBe(2);
-    expect(verJson.versionName).toBe("2.0");
+    expect(verJson.versionCode).toBe(7);
+    expect(verJson.versionName).toBe("3.4");
+
+    // Newer stored versionCode overrides bundled version cleanly
+    await worker.fetch(
+      new Request("https://example.workers.dev/api/mobile/endpoint", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ appVersion: { versionCode: 99, versionName: "9.9" } }),
+      }),
+      env,
+      makeCtx(),
+    );
+    const newerVer = (await (
+      await worker.fetch(
+        new Request("https://example.workers.dev/api/mobile/version", { headers: { authorization: "Bearer admin_secret_123" } }),
+        env,
+        makeCtx(),
+      )
+    ).json()) as { versionCode: number; versionName: string };
+    expect(newerVer.versionCode).toBe(99);
+    expect(newerVer.versionName).toBe("9.9");
 
     const statusJson = (await (
       await worker.fetch(
@@ -962,5 +983,147 @@ describe("Cloudflare 24/7 Auto-DM Worker", () => {
       )
     ).json()) as { accounts: Array<{ username: string }> };
     expect(listRes.accounts.map((a) => a.username)).toEqual(["aurnecom", "oauth_creator", "fb_linked_brand"]);
+  });
+
+  test("tracks previous generation timings, configures Google Drive storage, and serves signed 24/7 media proxy links", async () => {
+    const kv = new MemoryKv();
+    const env = makeEnv(kv, { GITHUB_TOKEN: "" } as any);
+
+    globalThis.fetch = (async (input, init) => {
+      const u = String(input);
+      if (u.startsWith("https://files.catbox.moe/sample_proxy.mp4")) {
+        expect(init?.headers && new Headers(init.headers as HeadersInit).get("range")).toBe("bytes=0-3");
+        return new Response("MP4!", {
+          status: 206,
+          headers: {
+            "content-type": "video/mp4",
+            "content-length": "4",
+            "content-range": "bytes 0-3/100",
+            "accept-ranges": "bytes",
+          },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch;
+
+    // 1. Seed 2 historical timing records and 1 Google Drive Apps Script URL
+    const syncRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/cloud/sync-state", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({
+          timingRecords: [
+            {
+              jobId: "gh_prev_1",
+              asin: "B0PREV0001",
+              mode: "cloud",
+              startedAt: "2026-12-03T10:00:00.000Z",
+              finishedAt: "2026-12-03T10:04:00.000Z",
+              durationMs: 240_000,
+            },
+            {
+              jobId: "gh_prev_2",
+              asin: "B0PREV0002",
+              mode: "cloud",
+              startedAt: "2026-12-03T11:00:00.000Z",
+              finishedAt: "2026-12-03T11:05:00.000Z",
+              durationMs: 300_000,
+            },
+          ],
+          runs: [
+            {
+              id: "B0PREV0001/r1",
+              asin: "B0PREV0001",
+              generationId: "r1",
+              item: "Sample Item",
+              savedAt: "2026-12-03T10:04:00.000Z",
+              carousels: [],
+              reels: [
+                {
+                  name: "reels/01-reel.mp4",
+                  label: "01-reel.mp4",
+                  url: "https://files.catbox.moe/sample_proxy.mp4",
+                  size: 100,
+                  kind: "video",
+                  driveViewUrl: "https://drive.google.com/file/d/drive_1/view",
+                },
+              ],
+              published: [],
+            },
+          ],
+        }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(syncRes.status).toBe(200);
+
+    const gdCfgRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/gdrive/config", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ scriptUrl: "https://script.google.com/macros/s/demo/exec", folderId: "fld_123" }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(gdCfgRes.status).toBe(200);
+    const gdCfg = (await gdCfgRes.json()) as { gdrive: { connected: boolean; mode: string } };
+    expect(gdCfg.gdrive.connected).toBe(true);
+    expect(gdCfg.gdrive.mode).toBe("apps_script");
+
+    // 2. Runner bundle must include gdrive settings cleanly
+    const bundle = (await (
+      await worker.fetch(
+        new Request("https://example.workers.dev/api/cloud/runner-bundle", {
+          headers: { authorization: "Bearer admin_secret_123" },
+        }),
+        env,
+        makeCtx(),
+      )
+    ).json()) as { gdrive?: { scriptUrl?: string; folderId?: string } };
+    expect(bundle.gdrive?.scriptUrl).toBe("https://script.google.com/macros/s/demo/exec");
+    expect(bundle.gdrive?.folderId).toBe("fld_123");
+
+    // 3. Mobile overview returns real average timing stats + signed proxyUrl / downloadUrl
+    const ov = (await (
+      await worker.fetch(
+        new Request("https://example.workers.dev/api/mobile/overview", {
+          headers: { authorization: "Bearer admin_secret_123" },
+        }),
+        env,
+        makeCtx(),
+      )
+    ).json()) as {
+      timingStats: { sampleCount: number; cloudSampleCount: number; cloudAvgMs: number };
+      runs: Array<{ reels: Array<{ proxyUrl?: string; downloadUrl?: string; driveViewUrl?: string }> }>;
+    };
+    expect(ov.timingStats.sampleCount).toBe(2);
+    expect(ov.timingStats.cloudSampleCount).toBe(2);
+    expect(ov.timingStats.cloudAvgMs).toBe(270_000);
+
+    const dlUrl = ov.runs[0].reels[0].downloadUrl!;
+    expect(dlUrl).toContain("/media/proxy?");
+    expect(dlUrl).toContain("sig=");
+
+    // 4. Signed media proxy streams Range bytes with attachment header without Bearer
+    const proxyRes = await worker.fetch(
+      new Request(dlUrl, { headers: { range: "bytes=0-3" } }),
+      env,
+      makeCtx(),
+    );
+    expect(proxyRes.status).toBe(206);
+    expect(proxyRes.headers.get("content-disposition")).toContain("attachment");
+    expect(await proxyRes.text()).toBe("MP4!");
+
+    // 5. Disallowed internal hosts are rejected (SSRF guard)
+    const ssrfRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/media/proxy?u=http://127.0.0.1/secret", {
+        headers: { authorization: "Bearer admin_secret_123" },
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(ssrfRes.status).toBe(400);
   });
 });

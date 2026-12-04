@@ -1770,6 +1770,34 @@ describe("src/audio.ts + parallel Instagram publish + agent batch publish", () =
       expect(seenPublicUrl).toBe("https://vm.aureon.test");
       expect(staticHandle.getUrl()).toBe("https://vm.aureon.test");
       staticHandle.stop();
+
+      const gdriveMod = await import(`${pathToFileURL(path.join(box, "src", "gdrive.ts")).href}?t=${Date.now()}`);
+      const urls = gdriveMod.buildGDriveUrls("drv_123", true);
+      expect(urls.viewUrl).toBe("https://drive.google.com/file/d/drv_123/view");
+      expect(urls.directUrl).toContain("id=drv_123");
+
+      const upFile = path.join(box, "out", "B0GD123456", "slide.jpg");
+      await mkdir(path.dirname(upFile), { recursive: true });
+      await writeFile(upFile, Buffer.from("jpeg-test-bytes"));
+      globalThis.fetch = (async (input) => {
+        const u = String(input);
+        if (u.startsWith("https://script.google.com/")) {
+          return new Response(JSON.stringify({ ok: true, fileId: "drv_script_99" }), { status: 200 });
+        }
+        if (u.includes("catbox.moe")) {
+          return new Response("https://files.catbox.moe/drv_cdn.jpg", { status: 200 });
+        }
+        return new Response("err", { status: 500 });
+      }) as typeof fetch;
+
+      const mh2 = await import(`${pathToFileURL(path.join(box, "src", "mediahost.ts")).href}?t=${Date.now()}`);
+      const asset = await mh2.publicMediaAsset(upFile, "B0GD123456", path.join(box, "out"), {
+        permanent: true,
+        gdrive: { scriptUrl: "https://script.google.com/macros/s/test/exec" },
+      });
+      expect(asset.url).toBe("https://files.catbox.moe/drv_cdn.jpg");
+      expect(asset.driveFileId).toBe("drv_script_99");
+      expect(asset.driveViewUrl).toBe("https://drive.google.com/file/d/drv_script_99/view");
     } finally {
       await rm(box, { recursive: true, force: true });
     }

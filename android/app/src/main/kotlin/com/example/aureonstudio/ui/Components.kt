@@ -242,22 +242,25 @@ fun RemoteMediaImage(
     contentDescription: String,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
+    proxyUrl: String? = null,
     fallback: @Composable BoxScope.() -> Unit = {},
 ) {
     val isAbsolute = !relUrl.isNullOrBlank() && (relUrl.trim().startsWith("http://") || relUrl.trim().startsWith("https://"))
-    var bitmap by remember(pcUrl, relUrl, token) {
+    val canFetch = (!relUrl.isNullOrBlank() && (isAbsolute || !pcUrl.isNullOrBlank())) || !proxyUrl.isNullOrBlank()
+    var bitmap by remember(pcUrl, relUrl, proxyUrl, token) {
         mutableStateOf<Bitmap?>(
-            if (!relUrl.isNullOrBlank() && (isAbsolute || !pcUrl.isNullOrBlank())) {
+            if (canFetch && !relUrl.isNullOrBlank()) {
                 MediaLoader.cachedBitmap(StudioClient.resolveMediaUrl(pcUrl, relUrl, token = null))
+                    ?: proxyUrl?.let { MediaLoader.cachedBitmap(it) }
             } else {
                 null
             },
         )
     }
 
-    LaunchedEffect(pcUrl, relUrl, token) {
-        if (bitmap == null && !relUrl.isNullOrBlank() && (isAbsolute || !pcUrl.isNullOrBlank())) {
-            bitmap = MediaLoader.loadBitmap(pcUrl, relUrl, token)
+    LaunchedEffect(pcUrl, relUrl, proxyUrl, token) {
+        if (bitmap == null && canFetch && !relUrl.isNullOrBlank()) {
+            bitmap = MediaLoader.loadBitmap(pcUrl, relUrl, token, proxyUrl)
         }
     }
 

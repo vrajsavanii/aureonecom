@@ -23,7 +23,8 @@ import { amazonDomain, scrapeAsin } from "./amazon";
 import { readSessionJson, type SyncedMediaItem, type SyncedRunRecord } from "./cloud-sync";
 import { loadConfig } from "./config";
 import { mapWithConcurrency } from "./instagram";
-import { publicUrl, toJpeg } from "./mediahost";
+import { publicMediaAsset, toJpeg } from "./mediahost";
+import type { GDriveConfig } from "./gdrive";
 import { generateOne, launch, type ProgressEvent } from "./run";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -32,6 +33,7 @@ const OUT_ROOT = path.join(ROOT, "out");
 type CloudJobStep = { id: string; label: string; state: "pending" | "active" | "done" | "skipped" };
 
 type RunnerBundle = {
+  gdrive?: Partial<GDriveConfig> | null;
   pixiiPool?: {
     rotateAfterNewGeneration?: boolean;
     cursor?: number;
@@ -53,8 +55,8 @@ type RunnerBundle = {
 
 function makeInitialSteps(): CloudJobStep[] {
   return [
-    { id: "boot", label: "Launch Cloud Runner & Chromium", state: "done" },
-    { id: "login", label: "Sign in to Pixii", state: "active" },
+    { id: "boot", label: "Launch Cloud Runner & Chromium", state: "active" },
+    { id: "login", label: "Sign in to Pixii", state: "pending" },
     { id: "setup", label: "Configure Amazon India ASIN", state: "pending" },
     { id: "images", label: "Generate Carousel Images", state: "pending" },
     { id: "videos", label: "Render Hindi Product Reels", state: "pending" },
@@ -201,6 +203,7 @@ async function uploadGeneratedRun(
   dir: string,
   carousels: string[],
   reels: string[],
+  gdrive?: Partial<GDriveConfig> | null,
 ): Promise<SyncedRunRecord> {
   const runId = `${asin}/${generationId}`;
   const outCarousels: SyncedMediaItem[] = [];
@@ -209,16 +212,30 @@ async function uploadGeneratedRun(
   await mapWithConcurrency(carousels, 2, async (rel) => {
     const full = path.join(dir, rel);
     const jpeg = await toJpeg(full).catch(() => full);
-    const url = await publicUrl(jpeg, runId, OUT_ROOT, { permanent: true });
+    const asset = await publicMediaAsset(jpeg, runId, OUT_ROOT, { permanent: true, gdrive });
     const size = (await stat(full).catch(() => ({ size: 0 }))).size;
-    outCarousels.push({ name: rel, label: path.basename(rel), url, size, kind: "image" });
+    outCarousels.push({
+      name: rel,
+      label: path.basename(rel),
+      url: asset.url,
+      size,
+      kind: "image",
+      ...(asset.driveFileId ? { driveFileId: asset.driveFileId, driveViewUrl: asset.driveViewUrl, driveUrl: asset.driveUrl } : {}),
+    });
   });
 
   await mapWithConcurrency(reels, 2, async (rel) => {
     const full = path.join(dir, rel);
-    const url = await publicUrl(full, runId, OUT_ROOT, { permanent: true });
+    const asset = await publicMediaAsset(full, runId, OUT_ROOT, { permanent: true, gdrive });
     const size = (await stat(full).catch(() => ({ size: 0 }))).size;
-    outReels.push({ name: rel, label: path.basename(rel), url, size, kind: "video" });
+    outReels.push({
+      name: rel,
+      label: path.basename(rel),
+      url: asset.url,
+      size,
+      kind: "video",
+      ...(asset.driveFileId ? { driveFileId: asset.driveFileId, driveViewUrl: asset.driveViewUrl, driveUrl: asset.driveUrl } : {}),
+    });
   });
 
   outCarousels.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
@@ -254,6 +271,17 @@ async function main() {
   }
 
   console.log(`Cloud Runner started for ${asins.length} ASIN(s): ${asins.join(", ")}`);
+  const initialBootSteps = makeInitialSteps();
+  await Promise.all(
+    jobIds.map((id) =>
+      postJobUpdate(wCfg, id, {
+        phase: "running",
+        note: "Cloud Runner active — loading Pixii pool & settings…",
+        steps: initialBootSteps,
+      }),
+    ),
+  );
+
   const bundle = await fetchRunnerBundle(wCfg);
   const sessionMap = hydrateLocalPoolFromBundle(bundle);
 
@@ -271,13 +299,21 @@ async function main() {
     console.log(`\n=== [${idx + 1}/${asins.length}] Generating ${asin} (job ${jobId}) ===`);
     await postJobUpdate(wCfg, jobId, {
       phase: "running",
-      note: `Cloud Runner active for ${asin}…`,
+      note: `Fetching Amazon product details for ${asin}…`,
       steps,
     });
 
     // Optional Apify title lookup so Gallery card shows friendly product title
     const scraped = await scrapeAsin(asin, (m) => console.log(`  · ${m}`), amazonDomain(siteCfg.country)).catch(() => null);
     const productTitle = scraped?.summary?.title?.trim() || asin;
+
+    setStep(steps, "boot", "done");
+    setStep(steps, "login", "active");
+    await postJobUpdate(wCfg, jobId, {
+      phase: "running",
+      note: `Launching Chromium & signing in to Pixii for ${asin}…`,
+      steps,
+    });
 
     const totalAccounts = Math.max(1, loadPool().accounts.length);
     let lastError = "Generation failed";
@@ -374,6 +410,7 @@ async function main() {
           result.dir,
           result.carousels,
           result.reels,
+          bundle.gdrive,
         );
 
         if (account) {

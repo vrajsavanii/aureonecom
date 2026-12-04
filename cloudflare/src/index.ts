@@ -14,22 +14,32 @@ import {
   connectCloudIgToken,
   dispatchGithubGeneration,
   executeCloudChatTurn,
+  getGDriveRunnerBundle,
+  getGDriveStatus,
   getIgOAuthAvailability,
+  handleCloudGDriveOAuthCallback,
   handleCloudIgOAuthCallback,
+  handleMediaProxyRequest,
   loadCloudIgStore,
   loadCloudPixiiPool,
   mutateCloudPixiiPool,
   publicIgAccountsSnapshot,
   publicPixiiPoolSnapshot,
   removeCloudIgAccount,
+  resolveLatestAppVersion,
+  saveGDriveConfig,
   saveIgOAuthConfig,
   selectCloudIgAccount,
+  startCloudGDriveOAuth,
   startCloudIgOAuth,
   startCloudPublishJob,
   upsertCloudRuns,
+  upsertCloudTimingRecords,
   type CloudEnv,
+  type CloudGDriveConfig,
   type CloudPixiiPool,
   type CloudRunRecord,
+  type CloudTimingRecord,
 } from "./cloud-studio";
 import {
   clearWorkerHistory,
@@ -312,6 +322,16 @@ export default {
         return await handleCloudIgOAuthCallback(env.AUTODM_KV, env as CloudEnv, url.origin, url);
       }
 
+      // Google Drive OAuth 2.0 callback (verified via single-use KV state)
+      if (request.method === "GET" && url.pathname === "/auth/gdrive/callback") {
+        return await handleCloudGDriveOAuthCallback(env.AUTODM_KV, env as CloudEnv, url.origin, url);
+      }
+
+      // 24/7 Edge Media Proxy & Download handler (requires Bearer admin token OR HMAC signed expiry token)
+      if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/media/proxy") {
+        return await handleMediaProxyRequest(request, env as CloudEnv, url);
+      }
+
       // Meta Webhook verification
       if (request.method === "GET" && url.pathname === "/webhook") {
         const mode = url.searchParams.get("hub.mode") ?? "";
@@ -570,6 +590,7 @@ export default {
         if (request.method === "POST" && url.pathname === "/api/cloud/sync-state") {
           const body = (await request.json().catch(() => ({}))) as {
             runs?: CloudRunRecord[];
+            timingRecords?: CloudTimingRecord[];
             pixiiPool?: CloudPixiiPool;
             igAccounts?: { activeIgUserId: string | null; accounts: any[] };
             appVersion?: Record<string, unknown>;
@@ -578,6 +599,9 @@ export default {
           if (Array.isArray(body.runs)) {
             const merged = await upsertCloudRuns(env.AUTODM_KV, body.runs);
             syncedRuns = merged.length;
+          }
+          if (Array.isArray(body.timingRecords) && body.timingRecords.length > 0) {
+            await upsertCloudTimingRecords(env.AUTODM_KV, body.timingRecords);
           }
           if (body.pixiiPool && Array.isArray(body.pixiiPool.accounts)) {
             await env.AUTODM_KV.put("cloud:pixii:pool", JSON.stringify(body.pixiiPool));
@@ -599,8 +623,30 @@ export default {
         }
 
         if (request.method === "GET" && url.pathname === "/api/cloud/runner-bundle") {
-          const pixiiPool = await loadCloudPixiiPool(env.AUTODM_KV);
-          return Response.json({ pixiiPool });
+          const [pixiiPool, gdrive] = await Promise.all([
+            loadCloudPixiiPool(env.AUTODM_KV),
+            getGDriveRunnerBundle(env.AUTODM_KV, env as CloudEnv),
+          ]);
+          return Response.json({ pixiiPool, gdrive });
+        }
+
+        if (request.method === "GET" && url.pathname === "/api/gdrive/status") {
+          return Response.json(await getGDriveStatus(env.AUTODM_KV, env as CloudEnv, url.origin));
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/gdrive/config") {
+          const body = (await request.json().catch(() => ({}))) as Partial<CloudGDriveConfig> & { clear?: boolean };
+          const gdrive = await saveGDriveConfig(env.AUTODM_KV, env as CloudEnv, url.origin, body);
+          return Response.json({ ok: true, gdrive });
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/gdrive/oauth/start") {
+          const body = (await request.json().catch(() => ({}))) as { returnUri?: string };
+          return Response.json(await startCloudGDriveOAuth(env.AUTODM_KV, env as CloudEnv, url.origin, body.returnUri));
+        }
+
+        if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/api/media/proxy") {
+          return await handleMediaProxyRequest(request, env as CloudEnv, url);
         }
 
         if (request.method === "POST" && url.pathname === "/api/chat") {
@@ -701,15 +747,7 @@ export default {
 
         if (request.method === "GET" && url.pathname === "/api/mobile/version") {
           const ep = await env.AUTODM_KV.get<Record<string, any>>("mobile:endpoint", "json").catch(() => null);
-          const bundled = {
-            versionCode: 6,
-            versionName: "3.3",
-            notes:
-              "Login with Instagram & Meta Facebook OAuth directly inside the Android app with 60-day token upgrade, deep-link redirect, and multi-account publishing.",
-            apkUrl: "https://github.com/vrajsavanii/aureonecom/raw/main/Aureon-Studio.apk",
-          };
-          const stored = ep?.appVersion as { versionCode?: number } | undefined;
-          return Response.json(stored?.versionCode ? stored : bundled);
+          return Response.json(resolveLatestAppVersion(ep?.appVersion));
         }
 
         if (request.method === "POST" && url.pathname === "/api/bridge/request") {

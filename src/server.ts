@@ -220,7 +220,92 @@ function buildSteps(cfg: SiteConfig): Step[] {
   ];
 }
 
-function toPublicJob(job: GenerationJob) {
+const TIMING_RECORDS_FILE = path.join(OUT_ROOT, ".timing-records.json");
+
+type LocalTimingRecord = {
+  jobId: string;
+  asin: string;
+  mode: "pc" | "cloud";
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+};
+
+function loadTimingRecords(): LocalTimingRecord[] {
+  if (!existsSync(TIMING_RECORDS_FILE)) return [];
+  try {
+    const raw = JSON.parse(readFileSync(TIMING_RECORDS_FILE, "utf8"));
+    return Array.isArray(raw)
+      ? raw.filter((r) => r && typeof r.durationMs === "number" && r.durationMs >= 10_000 && r.durationMs <= 3_600_000)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordLocalGenerationTiming(job: GenerationJob) {
+  if (job.phase !== "done" || !job.startedAt || !job.finishedAt) return;
+  const startMs = Date.parse(job.startedAt);
+  const endMs = Date.parse(job.finishedAt);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return;
+  const durationMs = endMs - startMs;
+  if (durationMs < 10_000 || durationMs > 3_600_000) return;
+
+  const existing = loadTimingRecords().filter((r) => r.jobId !== job.id);
+  existing.push({
+    jobId: job.id,
+    asin: job.asin,
+    mode: "pc",
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt,
+    durationMs,
+  });
+  try {
+    mkdirSync(OUT_ROOT, { recursive: true });
+    writeFileSync(TIMING_RECORDS_FILE, `${JSON.stringify(existing.slice(-40), null, 2)}\n`, "utf8");
+  } catch {
+    // ignore cache write issues
+  }
+}
+
+function computeLocalTimingStats() {
+  const recs = loadTimingRecords();
+  if (recs.length === 0) {
+    return {
+      sampleCount: 0,
+      avgDurationMs: null as number | null,
+      minDurationMs: null as number | null,
+      maxDurationMs: null as number | null,
+      pcSampleCount: 0,
+      pcAvgMs: null as number | null,
+      cloudSampleCount: 0,
+      cloudAvgMs: null as number | null,
+      baselinePcMs: 240_000,
+      baselineCloudMs: 300_000,
+    };
+  }
+  const durations = recs.map((r) => r.durationMs);
+  const avg = Math.round(durations.reduce((a, b) => a + b, 0) / durations.length);
+  return {
+    sampleCount: recs.length,
+    avgDurationMs: avg,
+    minDurationMs: Math.min(...durations),
+    maxDurationMs: Math.max(...durations),
+    pcSampleCount: recs.length,
+    pcAvgMs: avg,
+    cloudSampleCount: 0,
+    cloudAvgMs: null as number | null,
+    baselinePcMs: 240_000,
+    baselineCloudMs: 300_000,
+  };
+}
+
+function toPublicJob(job: GenerationJob, stats = computeLocalTimingStats()) {
+  const startMs = job.startedAt ? Date.parse(job.startedAt) : NaN;
+  const endMs = job.finishedAt ? Date.parse(job.finishedAt) : NaN;
+  const durationMs =
+    Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs ? endMs - startMs : null;
+  const estimatedTotalMs = stats.pcAvgMs ?? stats.baselinePcMs;
   return {
     id: job.id,
     item: job.item,
@@ -233,6 +318,10 @@ function toPublicJob(job: GenerationJob) {
     note: job.note,
     startedAt: job.startedAt,
     finishedAt: job.finishedAt,
+    durationMs,
+    estimatedTotalMs,
+    estimateSource: stats.pcSampleCount > 0 ? "records" : "baseline",
+    estimateSamples: stats.pcSampleCount,
     runId: job.runId,
     fileCount: job.fileCount,
     error: job.error,
@@ -360,6 +449,7 @@ function snapshotState() {
   const cfg = loadConfig();
   const runningCount = jobs.filter((j) => j.phase === "running").length;
   const queuedCount = jobs.filter((j) => j.phase === "queued").length;
+  const timingStats = computeLocalTimingStats();
   return {
     site: { name: cfg.name, url: cfg.url, country: cfg.country },
     videoFormats: cfg.videoFormats,
@@ -377,7 +467,8 @@ function snapshotState() {
     runningCount,
     queuedCount,
     concurrency: maxConcurrency,
-    jobs: jobs.map(toPublicJob),
+    timingStats,
+    jobs: jobs.map((j) => toPublicJob(j, timingStats)),
     progress: currentProgress(),
     publishConcurrency: maxPublishConcurrency,
     publishActiveCount: publishJobs.filter((j) => j.phase === "running").length,
@@ -2114,6 +2205,7 @@ async function runWorkerJob(job: GenerationJob, initialClaim: Extract<ClaimResul
           job.phase = "done";
           job.finishedAt = new Date().toISOString();
           job.updatedAt = Date.now();
+          recordLocalGenerationTiming(job);
           job.runId = path.relative(OUT_ROOT, lastResult.dir).split(path.sep).join("/");
           job.fileCount = lastVerification.carouselsSaved + lastVerification.reelsSaved;
           job.verified = lastVerification.complete;
@@ -2213,6 +2305,7 @@ async function runWorkerJob(job: GenerationJob, initialClaim: Extract<ClaimResul
         job.phase = "done";
         job.finishedAt = new Date().toISOString();
         job.updatedAt = Date.now();
+        recordLocalGenerationTiming(job);
         job.runId = finalRunId;
         job.fileCount = totalFiles;
         job.verified = finalVerification.complete;
@@ -2270,6 +2363,7 @@ async function runWorkerJob(job: GenerationJob, initialClaim: Extract<ClaimResul
           job.phase = "done";
           job.finishedAt = new Date().toISOString();
           job.updatedAt = Date.now();
+          recordLocalGenerationTiming(job);
           job.runId = path.relative(OUT_ROOT, lastResult.dir).split(path.sep).join("/");
           job.fileCount = lastVerification.carouselsSaved + lastVerification.reelsSaved;
           job.verified = false;
@@ -3499,6 +3593,7 @@ async function mobileOverviewPayload(includeToken = false) {
     appVersion,
     ...(includeToken && secret ? { accessToken: secret } : {}),
     snapshot: snap,
+    timingStats: snap.timingStats,
     pool,
     ig,
     igAccounts,
@@ -3558,7 +3653,8 @@ async function syncMobileEndpointToCloud(pcOnline = true): Promise<void> {
         snapshot: pcOnline
           ? {
               activeJobs,
-              jobs: jobs.slice(-8).map(toPublicJob),
+              timingStats: computeLocalTimingStats(),
+              jobs: jobs.slice(-8).map((j) => toPublicJob(j)),
               publishJobs: publishJobs.slice(-8).map(toPublicPublishJob),
               recentRuns: runs.slice(0, 15),
               pool,

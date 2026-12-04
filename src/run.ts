@@ -478,17 +478,39 @@ async function waitForMedia(page: Page, spec: string, baseline: number, timeoutM
 async function markFormatTrigger(page: Page): Promise<boolean> {
   return page.evaluate(() => {
     document.querySelectorAll("[data-video-format]").forEach((n) => n.removeAttribute("data-video-format"));
-    const label = [...document.querySelectorAll("div,span,p,label")].find(
-      (n) => n.children.length === 0 && (n.textContent ?? "").trim() === "Format",
-    );
+    const isVisibleEl = (el: Element | null): el is HTMLElement => {
+      if (!(el instanceof HTMLElement)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+
+    const label = [...document.querySelectorAll("div,span,p,label")].find((n) => {
+      if (n.children.length > 0) return false;
+      const t = (n.textContent ?? "").trim();
+      return /^format\s*:?$/i.test(t) || /^video\s+format\s*:?$/i.test(t);
+    });
     let box = label?.parentElement ?? null;
-    for (let i = 0; i < 3 && box; i++) {
-      const button = box.querySelector("button");
-      if (button) {
-        button.setAttribute("data-video-format", "1");
+    for (let i = 0; i < 4 && box; i++) {
+      const btn = [...box.querySelectorAll('button, [role="combobox"], [role="button"]')].find(isVisibleEl);
+      if (btn) {
+        btn.setAttribute("data-video-format", "1");
+        btn.scrollIntoView({ block: "center", behavior: "instant" as ScrollBehavior });
         return true;
       }
       box = box.parentElement;
+    }
+
+    const fallback = [...document.querySelectorAll('button, [role="combobox"], [aria-haspopup="listbox"], [aria-haspopup="menu"]')].find(
+      (el) => {
+        if (!isVisibleEl(el)) return false;
+        const txt = `${el.textContent ?? ""} ${el.getAttribute("aria-label") ?? ""}`.replace(/\s+/g, " ").trim();
+        return /\b(talking\s*ugc|listing\s*video|product\s*reveal|unboxing|format)\b/i.test(txt);
+      },
+    );
+    if (fallback) {
+      fallback.setAttribute("data-video-format", "1");
+      fallback.scrollIntoView({ block: "center", behavior: "instant" as ScrollBehavior });
+      return true;
     }
     return false;
   });
@@ -496,7 +518,14 @@ async function markFormatTrigger(page: Page): Promise<boolean> {
 
 /** Picks a format in the Video panel and checks the dropdown really shows it. */
 async function chooseVideoFormat(page: Page, cfg: SiteConfig, format: string) {
-  if (!(await markFormatTrigger(page))) throw new Error("Could not find the video Format dropdown");
+  let found = false;
+  for (let attempt = 0; attempt < 30; attempt++) {
+    found = await markFormatTrigger(page);
+    if (found) break;
+    await page.waitForTimeout(500);
+  }
+  if (!found) throw new Error("Could not find the video Format dropdown");
+  await page.locator('[data-video-format="1"]').scrollIntoViewIfNeeded().catch(() => {});
   await page.click('[data-video-format="1"]', { timeout: 20_000 });
   await page.waitForTimeout(900);
 

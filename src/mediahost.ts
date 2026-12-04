@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { chromium, type Browser } from "playwright";
+import { isGDriveConfigured, uploadFileToGDrive, type GDriveConfig } from "./gdrive";
 
 const IMAGE_MIME: Record<string, string> = {
   ".png": "image/png",
@@ -128,8 +129,22 @@ export async function toJpegs(files: string[]): Promise<string[]> {
   }
 }
 
-type CacheEntry = { url: string; size: number; expiresAt?: number };
+type CacheEntry = {
+  url: string;
+  size: number;
+  expiresAt?: number;
+  driveFileId?: string;
+  driveViewUrl?: string;
+  driveDirectUrl?: string;
+};
 type Cache = Record<string, CacheEntry>;
+
+export type PublicMediaAsset = {
+  url: string;
+  driveFileId?: string;
+  driveViewUrl?: string;
+  driveUrl?: string;
+};
 
 const VIDEO_MIME: Record<string, string> = {
   ".mp4": "video/mp4",
@@ -222,23 +237,18 @@ async function uploadMultipartHost(
   }
 }
 
-/** Returns a public HTTPS URL for one file inside out/<folder>/. */
-export async function publicUrl(
+/** Returns a public HTTPS URL (plus optional Google Drive backup links) for one file inside out/<folder>/. */
+export async function publicMediaAsset(
   file: string,
   folder: string,
   outRoot: string,
-  options: { permanent?: boolean } = {},
-): Promise<string> {
+  options: { permanent?: boolean; gdrive?: Partial<GDriveConfig> | null } = {},
+): Promise<PublicMediaAsset> {
   const rel = path.relative(outRoot, file);
   const key =
     rel && !rel.startsWith("..") && !path.isAbsolute(rel)
       ? rel.split(path.sep).join("/")
       : `${folder}/${path.basename(file)}`;
-
-  const configured = (process.env.PUBLIC_MEDIA_BASE ?? "").trim();
-  if (configured) {
-    return `${configured.replace(/\/+$/, "")}/${key.split("/").map(encodeURIComponent).join("/")}`;
-  }
 
   const info = await stat(file);
   const cacheFile = path.join(outRoot, ".hosted.json");
@@ -250,14 +260,64 @@ export async function publicUrl(
     // No cache yet (or it is unreadable) — upload below.
   }
 
-  const hit = cache[key];
-  const notExpired = !hit?.expiresAt || hit.expiresAt > Date.now();
-  const matchesPermanent = !options.permanent || !hit?.expiresAt;
-  if (hit && hit.size === info.size && /^https:\/\//i.test(hit.url) && notExpired && matchesPermanent) return hit.url;
-
-  const bytes = await readFile(file);
+  let hit = cache[key];
+  const driveEnabled = isGDriveConfigured(options.gdrive);
   const ext = path.extname(file).toLowerCase();
   const mime = IMAGE_MIME[ext] ?? VIDEO_MIME[ext] ?? "video/mp4";
+
+  let driveFileId = hit?.driveFileId;
+  let driveViewUrl = hit?.driveViewUrl;
+  let driveDirectUrl = hit?.driveDirectUrl;
+  let driveChanged = false;
+
+  if (driveEnabled && (!driveDirectUrl || hit?.size !== info.size)) {
+    try {
+      const dr = await uploadFileToGDrive({
+        filePath: file,
+        folder,
+        mimeType: mime,
+        config: options.gdrive,
+      });
+      driveFileId = dr.fileId;
+      driveViewUrl = dr.viewUrl;
+      driveDirectUrl = dr.directUrl;
+      driveChanged = true;
+    } catch (err) {
+      console.warn(`  ! Google Drive upload failed for ${path.basename(file)}: ${(err as Error).message}`);
+    }
+  }
+
+  const configured = (process.env.PUBLIC_MEDIA_BASE ?? "").trim();
+  if (configured) {
+    const baseUrl = `${configured.replace(/\/+$/, "")}/${key.split("/").map(encodeURIComponent).join("/")}`;
+    if (driveChanged) {
+      cache[key] = {
+        url: baseUrl,
+        size: info.size,
+        ...(driveFileId ? { driveFileId, driveViewUrl, driveDirectUrl } : {}),
+      };
+      await writeFile(cacheFile, JSON.stringify(cache, null, 2), "utf8").catch(() => {});
+    }
+    return {
+      url: baseUrl,
+      ...(driveFileId ? { driveFileId, driveViewUrl, driveUrl: driveDirectUrl } : {}),
+    };
+  }
+
+  const notExpired = !hit?.expiresAt || hit.expiresAt > Date.now();
+  const matchesPermanent = !options.permanent || !hit?.expiresAt;
+  if (hit && hit.size === info.size && /^https:\/\//i.test(hit.url) && notExpired && matchesPermanent) {
+    if (driveChanged) {
+      cache[key] = { ...hit, ...(driveFileId ? { driveFileId, driveViewUrl, driveDirectUrl } : {}) };
+      await writeFile(cacheFile, JSON.stringify(cache, null, 2), "utf8").catch(() => {});
+    }
+    return {
+      url: hit.url,
+      ...(driveFileId ? { driveFileId, driveViewUrl, driveUrl: driveDirectUrl } : {}),
+    };
+  }
+
+  const bytes = await readFile(file);
   const catboxHost = () =>
     uploadMultipartHost(
       "https://catbox.moe/user/api.php",
@@ -302,6 +362,9 @@ export async function publicUrl(
       errors.push((err as Error).message);
     }
   }
+  if (!uploaded && driveDirectUrl) {
+    uploaded = { url: driveDirectUrl };
+  }
   if (!uploaded) {
     throw new Error(`Public upload failed (${errors.join(" | ")})`);
   }
@@ -310,9 +373,24 @@ export async function publicUrl(
     url: uploaded.url,
     size: info.size,
     ...(uploaded.ttlMs ? { expiresAt: Date.now() + uploaded.ttlMs } : {}),
+    ...(driveFileId ? { driveFileId, driveViewUrl, driveDirectUrl } : {}),
   };
   await writeFile(cacheFile, JSON.stringify(cache, null, 2), "utf8").catch(() => {});
-  return uploaded.url;
+  return {
+    url: uploaded.url,
+    ...(driveFileId ? { driveFileId, driveViewUrl, driveUrl: driveDirectUrl } : {}),
+  };
+}
+
+/** Returns a public HTTPS URL for one file inside out/<folder>/. */
+export async function publicUrl(
+  file: string,
+  folder: string,
+  outRoot: string,
+  options: { permanent?: boolean; gdrive?: Partial<GDriveConfig> | null } = {},
+): Promise<string> {
+  const asset = await publicMediaAsset(file, folder, outRoot, options);
+  return asset.url;
 }
 
 /** Short, stable fingerprint used for logging only. */
