@@ -5,7 +5,8 @@ on:
     inputs:
       asins:
         description: "Comma-separated Amazon ASINs (e.g. B0HS9XKTQT)"
-        required: true
+        required: false
+        default: ""
       country:
         description: "Amazon marketplace code (IN, US, UK...)"
         required: false
@@ -18,6 +19,10 @@ on:
         description: "Comma-separated Cloud Worker job IDs"
         required: false
         default: ""
+      warmup_only:
+        description: "Populate/verify runner cache without running generation"
+        required: false
+        default: "false"
 
 jobs:
   generate:
@@ -30,17 +35,51 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Install dependencies
+      - name: Restore cached dependencies and Chromium
+        id: runner-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            node_modules
+            ~/.cache/ms-playwright
+          key: aureon-runner-${{ runner.os }}-${{ hashFiles('package.json', 'bun.lock') }}-v2
+          restore-keys: |
+            aureon-runner-${{ runner.os }}-v2
+
+      - name: Install dependencies (cache miss only)
+        if: steps.runner-cache.outputs.cache-hit != 'true'
         run: bun install --frozen-lockfile || bun install
 
-      - name: Install Playwright Chromium & FFmpeg
+      - name: Install Playwright Chromium (cache miss only)
+        if: steps.runner-cache.outputs.cache-hit != 'true'
+        run: bunx playwright install chromium --with-deps
+
+      - name: Link cached FFmpeg binary
         run: |
-          bunx playwright install chromium --with-deps
           if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y ffmpeg
+            FF=$(find "$HOME/.cache/ms-playwright" -name "ffmpeg-linux" -type f 2>/dev/null | head -n1 || true)
+            if [ -n "$FF" ]; then
+              sudo ln -sf "$FF" /usr/local/bin/ffmpeg
+            fi
           fi
 
+      - name: Verify headless Chromium smoke launch
+        if: inputs.warmup_only == 'true'
+        run: |
+          bun -e '
+            import { chromium } from "playwright";
+            const browser = await chromium.launch({
+              headless: true,
+              args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]
+            });
+            const page = await browser.newPage();
+            await page.setContent("<h1>ok</h1>");
+            console.log("Chromium verified:", browser.version(), await page.locator("h1").innerText());
+            await browser.close();
+          '
+
       - name: Run Aureon Cloud ASIN Generator
+        if: inputs.warmup_only != 'true'
         env:
           ASINS: ${{ github.event.inputs.asins }}
           COUNTRY: ${{ github.event.inputs.country }}
