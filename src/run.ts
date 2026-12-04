@@ -124,10 +124,13 @@ export async function ensurePixiiLogin(
 }
 
 /** Turn one selector spec piece into a locator (`role=`, `text=`, or CSS). */
-function toLocator(page: Page, spec: string): Locator {
+function toLocator(page: Page, spec: string, exact = false): Locator {
   const role = /^role=([a-z]+):(.+)$/i.exec(spec);
   if (role) {
-    return page.getByRole(role[1] as Parameters<Page["getByRole"]>[0], { name: role[2].trim() });
+    return page.getByRole(role[1] as Parameters<Page["getByRole"]>[0], {
+      name: role[2].trim(),
+      ...(exact ? { exact: true } : {}),
+    });
   }
   return page.locator(spec);
 }
@@ -180,6 +183,12 @@ async function pick(page: Page, spec: string, label: string, timeoutMs = 45_000,
   while (Date.now() < deadline) {
     for (const one of list) {
       try {
+        if (/^role=/i.test(one)) {
+          const exactLoc = toLocator(page, one, true).first();
+          if ((await exactLoc.count()) > 0 && (await exactLoc.isVisible().catch(() => false))) {
+            return exactLoc;
+          }
+        }
         const locator = toLocator(page, one).first();
         if ((await locator.count()) > 0) return locator;
       } catch (err) {
@@ -593,7 +602,12 @@ async function runVideoStage(page: Page, cfg: SiteConfig, prompt: string, onEven
       }
     }
     if (!genVisible) {
-      await clickSpec(page, cfg.selectors.videoTile, "Video tile", dir);
+      const exactVideoTile = page.getByRole("button", { name: "Video", exact: true }).first();
+      if (await exactVideoTile.isVisible().catch(() => false)) {
+        await exactVideoTile.click({ timeout: 20_000 });
+      } else {
+        await clickSpec(page, cfg.selectors.videoTile, "Video tile", dir);
+      }
       await page.waitForTimeout(1_800);
     }
 

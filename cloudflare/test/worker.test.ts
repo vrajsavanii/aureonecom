@@ -1126,4 +1126,87 @@ describe("Cloudflare 24/7 Auto-DM Worker", () => {
     );
     expect(ssrfRes.status).toBe(400);
   });
+
+  test("never hijacks newly dispatched Cloud jobs with stale failed GitHub runs and clears stale errors on running update", async () => {
+    const kv = new MemoryKv();
+    const env = makeEnv(kv, { GITHUB_TOKEN: "ghp_mock_secret" } as any);
+
+    globalThis.fetch = (async (input) => {
+      const u = String(input);
+      if (u.includes("/dispatches")) {
+        return new Response(null, { status: 204 });
+      }
+      if (u.includes("/actions/workflows/") && u.includes("/runs")) {
+        // GitHub API initially returns only a 5-hour-old failed run while the new run is still registering
+        return new Response(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 99901,
+                status: "completed",
+                conclusion: "failure",
+                created_at: new Date(Date.now() - 5 * 3600_000).toISOString(),
+                html_url: "https://github.com/vrajsavanii/aureonecom/actions/runs/99901",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch;
+
+    const gen = (await (
+      await worker.fetch(
+        new Request("https://example.workers.dev/api/cloud/generate", {
+          method: "POST",
+          headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+          body: JSON.stringify({ asins: ["B0GUARD123"], country: "IN" }),
+        }),
+        env,
+        makeCtx(),
+      )
+    ).json()) as { enqueued: Array<{ id: string }> };
+    const jobId = gen.enqueued[0].id;
+
+    // Overview right after dispatch must NOT mark the new job as failed from the 5h-old run
+    const ov1 = (await (
+      await worker.fetch(
+        new Request("https://example.workers.dev/api/mobile/overview", {
+          headers: { authorization: "Bearer admin_secret_123" },
+        }),
+        env,
+        makeCtx(),
+      )
+    ).json()) as { snapshot: { jobs: Array<{ id: string; phase: string; error: string | null; finishedAt: string | null }> } };
+    const j1 = ov1.snapshot.jobs.find((j) => j.id === jobId)!;
+    expect(j1.phase).toBe("running");
+    expect(j1.error).toBeNull();
+    expect(j1.finishedAt).toBeNull();
+
+    // Even if a transient error was recorded earlier, an incoming phase:"running" update clears stale error & finishedAt
+    await worker.fetch(
+      new Request("https://example.workers.dev/api/cloud/job-update", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ jobId, phase: "error", error: "Temporary glitch", finishedAt: new Date().toISOString() }),
+      }),
+      env,
+      makeCtx(),
+    );
+    const updRes = (await (
+      await worker.fetch(
+        new Request("https://example.workers.dev/api/cloud/job-update", {
+          method: "POST",
+          headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+          body: JSON.stringify({ jobId, phase: "running", note: "Generating Carousel Images" }),
+        }),
+        env,
+        makeCtx(),
+      )
+    ).json()) as { job: { phase: string; error: string | null; finishedAt: string | null } };
+    expect(updRes.job.phase).toBe("running");
+    expect(updRes.job.error).toBeNull();
+    expect(updRes.job.finishedAt).toBeNull();
+  });
 });

@@ -1186,9 +1186,12 @@ export async function applyCloudJobUpdate(
   const idx = jobs.findIndex((j) => j.id === id);
   if (idx < 0) return null;
   const prev = jobs[idx];
+  const isResuming = body.phase === "running" || body.phase === "queued";
   jobs[idx] = {
     ...prev,
     ...(body.phase ? { phase: body.phase } : {}),
+    ...(isResuming && body.error === undefined ? { error: null } : {}),
+    ...(isResuming && body.finishedAt === undefined ? { finishedAt: null } : {}),
     ...(typeof body.note === "string" ? { note: body.note } : {}),
     ...(Array.isArray(body.steps) ? { steps: body.steps } : {}),
     ...(typeof body.accountLabel === "string" ? { accountLabel: body.accountLabel } : {}),
@@ -1355,8 +1358,14 @@ async function refreshBootingGithubJobs(kv: KVNamespace, env: CloudEnv, jobs: Cl
       jobs.map(async (job) => {
         if (!booting.some((b) => b.id === job.id)) return job;
         const jobStart = Date.parse(job.startedAt);
+        const ownedByOthers = new Set(jobs.filter((other) => other.id !== job.id && other.ghRunUrl).map((other) => other.ghRunUrl!));
         const match =
-          runsList.find((r) => Math.abs(Date.parse(r.created_at) - jobStart) < 90_000) ?? runsList[0];
+          (job.ghRunUrl ? runsList.find((r) => r.html_url === job.ghRunUrl) : undefined) ??
+          runsList.find((r) => {
+            if (ownedByOthers.has(r.html_url)) return false;
+            const createdMs = Date.parse(r.created_at);
+            return Number.isFinite(createdMs) && createdMs >= jobStart - 15_000 && createdMs <= jobStart + 120_000;
+          });
         if (!match) return job;
 
         let nextNote = job.note;
@@ -1366,7 +1375,11 @@ async function refreshBootingGithubJobs(kv: KVNamespace, env: CloudEnv, jobs: Cl
 
         if (match.status === "queued") {
           nextNote = "Waiting for free 7 GB Ubuntu runner on GitHub…";
+          nextErr = null;
+          nextFin = null;
         } else if (match.status === "in_progress") {
+          nextErr = null;
+          nextFin = null;
           const jRes = await fetch(`https://api.github.com/repos/${repo}/actions/runs/${match.id}/jobs`, {
             headers,
             signal: AbortSignal.timeout(3_000),
@@ -1383,7 +1396,7 @@ async function refreshBootingGithubJobs(kv: KVNamespace, env: CloudEnv, jobs: Cl
             else if (/checkout|bun|dependencies/i.test(activeStep.name)) nextNote = `${activeStep.name} on Cloud VM…`;
             else nextNote = `Cloud VM: ${activeStep.name}…`;
           }
-        } else if (match.status === "completed" && match.conclusion && match.conclusion !== "success") {
+        } else if (match.status === "completed" && match.conclusion && match.conclusion !== "success" && nowMs - jobStart > 12_000) {
           nextPhase = "error";
           nextErr = `GitHub runner stopped (${match.conclusion})`;
           nextNote = nextErr;

@@ -131,6 +131,9 @@ function startMockPixii(assets: { png: Buffer; jpg: Buffer; mp4: Buffer }) {
     if (u.pathname === "/campaign") {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(`<!doctype html><html><body>
+        <nav id="recent">
+          <button type="button" onclick="location.href='/wrong-sidebar-video'">Video - B0OLD0001</button>
+        </nav>
         <main>
           <img src="/assets/logo.svg" />
           <img src="https://m.media-amazon.com/images/I/ignored.jpg" />
