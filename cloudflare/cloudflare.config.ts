@@ -29,6 +29,7 @@ const workerConfig = defineWorker({
     GEMINI_API_KEY: bindings.secret(),
     GROQ_API_KEY: bindings.secret(),
     APIFY_TOKEN: bindings.secret(),
+    GITHUB_TOKEN: bindings.secret(),
     GITHUB_REPO: bindings.text("vrajsavanii/aureonecom"),
     GITHUB_WORKFLOW_ID: bindings.text("generate.yml"),
   },
