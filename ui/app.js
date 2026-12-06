@@ -62,7 +62,7 @@ function extractAsin(raw) {
 }
 
 const DEFAULT_VIDEO_PROMPT =
-  'Generate Product Video in Hindi. End the 8s video by clearly saying in Hindi: "प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें" ("comment anything to get the product link").';
+  'Create a 10s max Hindi product Reel using the auto-fetched listing details (strictly <=10 seconds, fast pacing, no filler): [0-2s Hook] Instant close-up solving a real daily problem in natural Hindi; [2-7s Demo] Show real usage, hand size context, and top 2 product benefits; [7-10s CTA] Clean hero shot ending clearly in Hindi: "प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें" ("comment anything to get the product link").';
 const runAsinKey = (run) =>
   extractAsin(run?.asin) ||
   extractAsin(run?.item) ||

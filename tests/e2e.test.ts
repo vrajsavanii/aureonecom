@@ -309,13 +309,11 @@ describe("E2E: src/run.ts Playwright automation + account login + cookie persist
       expect(pixii.stats().videoPrompts).toEqual([
         {
           format: "Talking UGC",
-          prompt:
-            'Generate Product Video in Hindi. End the 8s video by clearly saying in Hindi: "प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें" ("comment anything to get the product link").',
+          prompt: cfg.videoPrompt,
         },
         {
           format: "Listing Video",
-          prompt:
-            'Generate Product Video in Hindi. End the 8s video by clearly saying in Hindi: "प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें" ("comment anything to get the product link").',
+          prompt: cfg.videoPrompt,
         },
       ]);
     } finally {
@@ -737,7 +735,7 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
       // 5. Settings drawer: Save button is directly visible WITHOUT opening Advanced
       await page.click("#openSettings");
       await page.waitForSelector("#drawer:not([hidden])");
-      expect(await page.inputValue("#fVideoPrompt")).toContain("Generate Product Video in Hindi");
+      expect(await page.inputValue("#fVideoPrompt")).toContain("10s max");
       expect(await page.inputValue("#fVideoPrompt")).toContain("प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें");
       await page.fill("#fVideoFormats", "Listing Video");
       expect(await page.isVisible("#saveCfg")).toBe(true);

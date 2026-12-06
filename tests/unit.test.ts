@@ -40,7 +40,10 @@ describe("src/config.ts", () => {
     expect(b.selectors.listingsTile).not.toBe("");
     expect(b.videoFormats).toEqual(["Talking UGC", "Talking UGC", "Listing Video"]);
     expect(b.videoPrompt).toBe(mod.DEFAULT_VIDEO_PROMPT);
-    expect(b.videoPrompt).toContain("Generate Product Video in Hindi");
+    expect(b.videoPrompt).toContain("10s max");
+    expect(b.videoPrompt).toContain("0-2s Hook");
+    expect(b.videoPrompt).toContain("2-7s Demo");
+    expect(b.videoPrompt).toContain("7-10s CTA");
     expect(b.videoPrompt).toContain("प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें");
     expect(b.videoPrompt).toContain("comment anything to get the product link");
     expect(mod.configProblems(b)).toEqual([]);
