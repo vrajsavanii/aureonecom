@@ -19,6 +19,14 @@ on:
         description: "Comma-separated Cloud Worker job IDs"
         required: false
         default: ""
+      targetIgUserId:
+        description: "Optional assigned Instagram user ID for per-page branding"
+        required: false
+        default: ""
+      targetUsername:
+        description: "Optional assigned Instagram username for per-page branding"
+        required: false
+        default: ""
       warmup_only:
         description: "Populate/verify runner cache without running generation"
         required: false
@@ -85,6 +93,8 @@ jobs:
           COUNTRY: ${{ github.event.inputs.country }}
           PROMPT: ${{ github.event.inputs.prompt }}
           GITHUB_JOB_IDS: ${{ github.event.inputs.jobIds }}
+          TARGET_IG_USER_ID: ${{ github.event.inputs.targetIgUserId }}
+          TARGET_USERNAME: ${{ github.event.inputs.targetUsername }}
           CLOUDFLARE_WORKER_URL: ${{ secrets.CLOUDFLARE_WORKER_URL }}
           CLOUDFLARE_WORKER_ADMIN_KEY: ${{ secrets.CLOUDFLARE_WORKER_ADMIN_KEY }}
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}

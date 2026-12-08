@@ -4,6 +4,13 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { chromium, type BrowserContext, type Locator, type Page } from "playwright";
 import { hydrateContextFromSession, type PixiiAccount } from "./accounts";
+import {
+  applyBrandingToRunMedia,
+  buildBrandedVideoPrompt,
+  buildPixiiVisualPrompt,
+  normalizeBrandProfile,
+  type IgBrandProfile,
+} from "./branding";
 import { DEFAULT_VIDEO_PROMPT, type SiteConfig } from "./config";
 
 /** Persistent profile: log in once, every later run reuses the session. */
@@ -34,6 +41,11 @@ export type RunResult = {
   newVideos: number;
   didGenerate: boolean;
   verification: RunVerification;
+  targetIgUserId?: string | null;
+  targetUsername?: string | null;
+  brandName?: string | null;
+  watermarkApplied?: boolean;
+  watermarkedFor?: string | null;
 };
 
 /** Step updates the UI turns into the progress list. */
@@ -754,10 +766,42 @@ export async function generateOne(
   prompt = "",
   onEvent: ProgressFn = () => {},
   account?: Pick<PixiiAccount, "id" | "label" | "email" | "password"> | null,
-  options: { skipRecentWork?: boolean } = {},
+  options: {
+    skipRecentWork?: boolean;
+    targetIgUserId?: string | null;
+    targetUsername?: string | null;
+    brandProfile?: Partial<IgBrandProfile> | null;
+  } = {},
 ): Promise<RunResult> {
   const page = context.pages()[0] ?? (await context.newPage());
   page.setDefaultTimeout(45_000);
+
+  const targetIgUserId = options.targetIgUserId?.trim() || null;
+  const targetUsername = options.targetUsername?.trim().replace(/^@+/, "") || null;
+  const hasBranding = Boolean(
+    targetIgUserId ||
+      targetUsername ||
+      options.brandProfile?.brandName?.trim() ||
+      options.brandProfile?.niche?.trim() ||
+      options.brandProfile?.visualStyle?.trim() ||
+      options.brandProfile?.watermarkText?.trim() ||
+      options.brandProfile?.videoBrandNote?.trim(),
+  );
+  const brandProfile = hasBranding ? normalizeBrandProfile(options.brandProfile, targetUsername) : null;
+  const visualPrompt = brandProfile
+    ? buildPixiiVisualPrompt({ userPrompt: prompt, profile: brandProfile, username: targetUsername })
+    : prompt;
+  const effectiveCfg = brandProfile
+    ? {
+        ...cfg,
+        videoPrompt: buildBrandedVideoPrompt({
+          baseVideoPrompt: cfg.videoPrompt,
+          profile: brandProfile,
+          username: targetUsername,
+          userPrompt: prompt,
+        }),
+      }
+    : cfg;
 
   const asin = asinFolderName(item);
   const { dir, generationId } = uniqueGenerationDir(outRoot, asin);
@@ -765,17 +809,17 @@ export async function generateOne(
   await mkdir(path.join(dir, "reels"), { recursive: true });
 
   onEvent({ kind: "step", step: "open" });
-  await page.goto(cfg.url, { waitUntil: "domcontentloaded" });
-  await ensurePixiiLogin(page, cfg.url, account, `${cfg.selectors.listingsTile} | ${cfg.selectors.recentWorkItem}`);
-  console.log(`  · opened ${cfg.url}${account ? ` (${account.label})` : ""}`);
+  await page.goto(effectiveCfg.url, { waitUntil: "domcontentloaded" });
+  await ensurePixiiLogin(page, effectiveCfg.url, account, `${effectiveCfg.selectors.listingsTile} | ${effectiveCfg.selectors.recentWorkItem}`);
+  console.log(`  · opened ${effectiveCfg.url}${account ? ` (${account.label})` : ""}${targetUsername ? ` [for @${targetUsername}]` : ""}`);
   onEvent({ kind: "finish", step: "open" });
   onEvent({ kind: "step", step: "images" });
 
   // Sidebar -> Recent Work keeps earlier generations: opening one skips the ASIN
   // step and the ~2 min analysis entirely, and spends no credits.
   let reused = false;
-  if (!options.skipRecentWork && cfg.selectors.recentWorkItem.trim()) {
-    const spec = cfg.selectors.recentWorkItem.replace(/\{item\}/g, item);
+  if (!options.skipRecentWork && effectiveCfg.selectors.recentWorkItem.trim()) {
+    const spec = effectiveCfg.selectors.recentWorkItem.replace(/\{item\}/g, item);
     let existing = await pickOptional(page, spec, 20_000);
     if (!existing) {
       // The sidebar fills in late on a cold load; one reload usually brings it back.
@@ -798,42 +842,42 @@ export async function generateOne(
     onEvent({ kind: "note", detail: "Running a fresh full generation…" });
   }
 
-  const baseline = reused ? 0 : await runFreshFlow(page, cfg, item, prompt);
+  const baseline = reused ? 0 : await runFreshFlow(page, effectiveCfg, item, visualPrompt);
 
   // The arrow runs the product analysis (~2 min) and lands on the strategy page.
   // Its "Go to Visuals" button opens the gallery — nothing to download before that.
   // Recent Work already opens the gallery itself, so the button only matters fresh.
-  if (!reused && cfg.selectors.visualsButton.trim()) {
+  if (!reused && effectiveCfg.selectors.visualsButton.trim()) {
     await page
       .getByText(/analyzing your product/i)
       .first()
-      .waitFor({ state: "hidden", timeout: cfg.timing.resultTimeoutMs })
+      .waitFor({ state: "hidden", timeout: effectiveCfg.timing.resultTimeoutMs })
       .catch(() => {});
-    await clickSpec(page, cfg.selectors.visualsButton, "Go to Visuals button", dir);
+    await clickSpec(page, effectiveCfg.selectors.visualsButton, "Go to Visuals button", dir);
     console.log(`  · clicked Go to Visuals (${page.url()})`);
     await page.waitForTimeout(2_500);
   }
 
   let mediaUrls: string[];
-  if (cfg.selectors.readyMarker.trim()) {
-    await page.waitForSelector(cfg.selectors.readyMarker, {
+  if (effectiveCfg.selectors.readyMarker.trim()) {
+    await page.waitForSelector(effectiveCfg.selectors.readyMarker, {
       state: "visible",
-      timeout: cfg.timing.resultTimeoutMs,
+      timeout: effectiveCfg.timing.resultTimeoutMs,
     });
-    mediaUrls = await collectMedia(page, cfg.selectors.resultMedia);
+    mediaUrls = await collectMedia(page, effectiveCfg.selectors.resultMedia);
   } else {
-    mediaUrls = await waitForMedia(page, cfg.selectors.resultMedia, baseline, cfg.timing.resultTimeoutMs);
+    mediaUrls = await waitForMedia(page, effectiveCfg.selectors.resultMedia, baseline, effectiveCfg.timing.resultTimeoutMs);
   }
 
   onEvent({ kind: "finish", step: "images" });
 
-  await page.waitForTimeout(cfg.timing.settleMs);
+  await page.waitForTimeout(effectiveCfg.timing.settleMs);
   await scrollThrough(page);
 
   // The right-hand Video panel generates the UGC / listing videos, one per format.
   let newVideos = 0;
-  if (cfg.videoFormats.length > 0 && cfg.selectors.videoGenerateButton.trim()) {
-    newVideos = await runVideoStage(page, cfg, prompt, onEvent, dir);
+  if (effectiveCfg.videoFormats.length > 0 && effectiveCfg.selectors.videoGenerateButton.trim()) {
+    newVideos = await runVideoStage(page, effectiveCfg, visualPrompt, onEvent, dir);
     await page.waitForTimeout(3_000);
     await scrollThrough(page);
   }
@@ -841,7 +885,7 @@ export async function generateOne(
   // Results stream in one by one: keep sampling until the count stops changing.
   let stable = 0;
   for (let attempt = 0; attempt < 25 && stable < 3; attempt++) {
-    const now = await collectMedia(page, cfg.selectors.resultMedia);
+    const now = await collectMedia(page, effectiveCfg.selectors.resultMedia);
     stable = now.length === mediaUrls.length ? stable + 1 : 0;
     mediaUrls = now;
     await page.waitForTimeout(2_000);
@@ -859,7 +903,7 @@ export async function generateOne(
     for (const url of urlsToTry) {
       if (savedByUrl[url]) continue;
       try {
-        const saved = await saveMedia(context, page, url, dir, counters, cfg.output.minBytes);
+        const saved = await saveMedia(context, page, url, dir, counters, effectiveCfg.output.minBytes);
         if (saved) {
           savedByUrl[url] = saved.path;
           files.push(saved.path);
@@ -884,29 +928,29 @@ export async function generateOne(
     onEvent({ kind: "note", detail: `Retrying ${retryUrls.length} missed download(s)…` });
     await page.waitForTimeout(2_500);
     await scrollThrough(page);
-    const refreshed = await collectMedia(page, cfg.selectors.resultMedia);
+    const refreshed = await collectMedia(page, effectiveCfg.selectors.resultMedia);
     const merged = [...new Set([...retryUrls, ...refreshed.filter((u) => !savedByUrl[u])])];
     mediaUrls = [...new Set([...mediaUrls, ...refreshed])];
     await trySaveBatch(merged);
   }
 
   // Ensure missing videos are generated/collected before closing the listing page.
-  if (cfg.videoFormats.length > 0 && cfg.selectors.videoGenerateButton.trim() && reels.length < cfg.videoFormats.length) {
+  if (effectiveCfg.videoFormats.length > 0 && effectiveCfg.selectors.videoGenerateButton.trim() && reels.length < effectiveCfg.videoFormats.length) {
     const domVideos = await page.locator("video").count().catch(() => 0);
-    if (domVideos < cfg.videoFormats.length) {
-      console.log(`  · ${domVideos}/${cfg.videoFormats.length} video(s) on page — completing missing video(s)…`);
-      const extraVideos = await runVideoStage(page, cfg, prompt, onEvent, dir);
+    if (domVideos < effectiveCfg.videoFormats.length) {
+      console.log(`  · ${domVideos}/${effectiveCfg.videoFormats.length} video(s) on page — completing missing video(s)…`);
+      const extraVideos = await runVideoStage(page, effectiveCfg, visualPrompt, onEvent, dir);
       newVideos += extraVideos;
       await page.waitForTimeout(3_000);
     }
     await scrollThrough(page);
-    const refreshed = await collectMedia(page, cfg.selectors.resultMedia);
+    const refreshed = await collectMedia(page, effectiveCfg.selectors.resultMedia);
     mediaUrls = [...new Set([...mediaUrls, ...refreshed])];
     await trySaveBatch(refreshed.filter((u) => !savedByUrl[u]));
   }
 
-  if (cfg.selectors.downloadButton.trim()) {
-    for (const one of candidates(cfg.selectors.downloadButton)) {
+  if (effectiveCfg.selectors.downloadButton.trim()) {
+    for (const one of candidates(effectiveCfg.selectors.downloadButton)) {
       const buttons = await page.locator(one).all().catch(() => []);
       if (buttons.length === 0) continue;
       for (const [i, button] of buttons.entries()) {
@@ -929,6 +973,30 @@ export async function generateOne(
     }
   }
 
+  let watermarkRes: { stampedImages: number; stampedVideos: number; watermarkText: string | null } = {
+    stampedImages: 0,
+    stampedVideos: 0,
+    watermarkText: null,
+  };
+  if (brandProfile && brandProfile.watermarkEnabled && (carousels.length > 0 || reels.length > 0)) {
+    onEvent({
+      kind: "note",
+      detail: `Applying ${brandProfile.watermarkText || (targetUsername ? `@${targetUsername}` : "page")} brand watermark…`,
+    });
+    watermarkRes = await applyBrandingToRunMedia(dir, {
+      carousels,
+      reels,
+      profile: brandProfile,
+      username: targetUsername,
+      browser: context.browser() ?? undefined,
+    }).catch(() => ({ stampedImages: 0, stampedVideos: 0, watermarkText: null }));
+    if (watermarkRes.watermarkText) {
+      console.log(
+        `  · watermarked ${watermarkRes.stampedImages} image(s), ${watermarkRes.stampedVideos} reel(s) with "${watermarkRes.watermarkText}"`,
+      );
+    }
+  }
+
   onEvent({ kind: "finish", step: "save" });
 
   await writeFile(
@@ -939,8 +1007,13 @@ export async function generateOne(
         asin,
         generationId,
         prompt: prompt.trim() || item,
-        country: cfg.country,
-        site: cfg.name,
+        country: effectiveCfg.country,
+        site: effectiveCfg.name,
+        targetIgUserId,
+        targetUsername,
+        brandName: brandProfile?.brandName || targetUsername || null,
+        watermarkApplied: Boolean(watermarkRes.watermarkText),
+        watermarkedFor: watermarkRes.watermarkText,
         account: account ? { id: account.id, label: account.label, email: account.email } : null,
         pageUrl: page.url(),
         savedAt: new Date().toISOString(),
@@ -963,7 +1036,7 @@ export async function generateOne(
     console.warn("  no files saved — a screenshot was written to debug.png");
   }
 
-  const verification = await verifyRunCompleteness(dir, cfg);
+  const verification = await verifyRunCompleteness(dir, effectiveCfg);
   if (existsSync(path.join(dir, "meta.json"))) {
     try {
       const updatedMeta = JSON.parse(await readFile(path.join(dir, "meta.json"), "utf8")) as Record<string, unknown>;
@@ -977,7 +1050,24 @@ export async function generateOne(
   await dedupeAsinGenerations(outRoot, { onlyAsin: asin });
 
   const didGenerate = !reused || newVideos > 0;
-  return { dir, asin, generationId, carousels, reels, files, mediaUrls, reused, newVideos, didGenerate, verification };
+  return {
+    dir,
+    asin,
+    generationId,
+    carousels,
+    reels,
+    files,
+    mediaUrls,
+    reused,
+    newVideos,
+    didGenerate,
+    verification,
+    targetIgUserId,
+    targetUsername,
+    brandName: brandProfile?.brandName || targetUsername || null,
+    watermarkApplied: Boolean(watermarkRes.watermarkText),
+    watermarkedFor: watermarkRes.watermarkText,
+  };
 }
 
 type DiskScanItem = {
@@ -1247,7 +1337,7 @@ export async function repairRunFromMetaUrls(
   return { repaired, verification, errors };
 }
 
-async function mediaSummaryForDedupe(dir: string): Promise<{ hasMedia: boolean; score: number; sortHintComplete: number }> {
+async function mediaSummaryForDedupe(dir: string): Promise<{ hasMedia: boolean; score: number; sortHintComplete: number; pubRank: number }> {
   const disk = await scanRunMediaOnDisk(dir);
   const count = disk.carousels.length + disk.reels.length;
   let completeRank = 0;
@@ -1258,7 +1348,8 @@ async function mediaSummaryForDedupe(dir: string): Promise<{ hasMedia: boolean; 
   } catch {
     // No meta verification recorded.
   }
-  return { hasMedia: count > 0, score: count, sortHintComplete: completeRank };
+  const pubRank = existsSync(path.join(dir, "published.json")) ? 1 : 0;
+  return { hasMedia: count > 0, score: count, sortHintComplete: completeRank, pubRank };
 }
 
 export type DedupeReport = {
@@ -1289,6 +1380,7 @@ export async function dedupeAsinGenerations(
     hasMedia: boolean;
     mediaScore: number;
     completeRank: number;
+    pubRank: number;
     hasMeta: boolean;
   };
 
@@ -1345,6 +1437,7 @@ export async function dedupeAsinGenerations(
           hasMedia: summary.hasMedia,
           mediaScore: summary.score,
           completeRank: summary.sortHintComplete,
+          pubRank: summary.pubRank,
           hasMeta: info.hasMeta,
         });
       }
@@ -1364,6 +1457,7 @@ export async function dedupeAsinGenerations(
         hasMedia: summary.hasMedia,
         mediaScore: summary.score,
         completeRank: summary.sortHintComplete,
+        pubRank: summary.pubRank,
         hasMeta: info.hasMeta,
       });
     }
@@ -1399,7 +1493,7 @@ export async function dedupeAsinGenerations(
   for (const [asin, group] of byAsin) {
     const populated = group
       .filter((g) => g.hasMedia)
-      .sort((a, b) => b.completeRank - a.completeRank || b.mediaScore - a.mediaScore || b.sortKey.localeCompare(a.sortKey));
+      .sort((a, b) => b.pubRank - a.pubRank || b.completeRank - a.completeRank || b.mediaScore - a.mediaScore || b.sortKey.localeCompare(a.sortKey));
     const emptyDone = group.filter((g) => !g.hasMedia && g.hasMeta).sort((a, b) => b.sortKey.localeCompare(a.sortKey));
 
     let keeper: Candidate | null = null;

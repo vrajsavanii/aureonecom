@@ -22,6 +22,7 @@ import {
 } from "./accounts";
 import { mapWithConcurrency } from "./instagram";
 import { publicMediaAsset, toJpeg } from "./mediahost";
+import type { IgBrandProfile } from "./branding";
 import type { GDriveConfig } from "./gdrive";
 import { launch } from "./run";
 
@@ -50,6 +51,11 @@ export type SyncedRunRecord = {
   generationId: string;
   item: string | null;
   savedAt: string;
+  targetIgUserId?: string | null;
+  targetUsername?: string | null;
+  brandName?: string | null;
+  watermarkApplied?: boolean;
+  watermarkedFor?: string | null;
   carousels: SyncedMediaItem[];
   reels: SyncedMediaItem[];
   published: Array<{
@@ -69,6 +75,7 @@ type SyncedIgAccount = {
   token: string;
   loginType: "facebook" | "instagram";
   addedAt: string;
+  brandProfile?: Partial<IgBrandProfile> | null;
 };
 
 function readDotEnvFallback(): void {
@@ -125,6 +132,11 @@ type LocalRunCandidate = {
   dir: string;
   item: string | null;
   savedAt: string;
+  targetIgUserId: string | null;
+  targetUsername: string | null;
+  brandName: string | null;
+  watermarkApplied: boolean;
+  watermarkedFor: string | null;
   carouselFiles: string[];
   reelFiles: string[];
   published: SyncedRunRecord["published"];
@@ -188,6 +200,16 @@ async function readLocalRunCandidate(
         ? new Date(dirStat.mtimeMs).toISOString()
         : new Date().toISOString();
 
+  const firstPub = published[0];
+  const targetIgUserId =
+    typeof meta.targetIgUserId === "string" && meta.targetIgUserId.trim()
+      ? meta.targetIgUserId.trim()
+      : firstPub?.igUserId ?? null;
+  const targetUsername =
+    typeof meta.targetUsername === "string" && meta.targetUsername.trim()
+      ? meta.targetUsername.trim().replace(/^@+/, "")
+      : firstPub?.username?.replace(/^@+/, "") ?? null;
+
   return {
     id,
     asin,
@@ -195,6 +217,11 @@ async function readLocalRunCandidate(
     dir,
     item: typeof meta.input === "string" && meta.input.trim() ? meta.input.trim() : asin,
     savedAt,
+    targetIgUserId,
+    targetUsername,
+    brandName: typeof meta.brandName === "string" && meta.brandName.trim() ? meta.brandName.trim() : null,
+    watermarkApplied: meta.watermarkApplied === true,
+    watermarkedFor: typeof meta.watermarkedFor === "string" && meta.watermarkedFor.trim() ? meta.watermarkedFor.trim() : null,
     carouselFiles,
     reelFiles,
     published,
@@ -315,6 +342,11 @@ export async function buildCloudRunRecord(
     generationId: candidate.generationId,
     item: candidate.item,
     savedAt: candidate.savedAt,
+    targetIgUserId: candidate.targetIgUserId,
+    targetUsername: candidate.targetUsername,
+    brandName: candidate.brandName,
+    watermarkApplied: candidate.watermarkApplied,
+    watermarkedFor: candidate.watermarkedFor,
     carousels,
     reels,
     published: candidate.published,

@@ -664,8 +664,8 @@ describe("Cloudflare 24/7 Auto-DM Worker", () => {
         makeCtx(),
       )
     ).json()) as { versionCode: number; versionName: string };
-    expect(verJson.versionCode).toBe(7);
-    expect(verJson.versionName).toBe("3.4");
+    expect(verJson.versionCode).toBe(8);
+    expect(verJson.versionName).toBe("3.5");
 
     // Newer stored versionCode overrides bundled version cleanly
     await worker.fetch(
@@ -1208,5 +1208,203 @@ describe("Cloudflare 24/7 Auto-DM Worker", () => {
     expect(updRes.job.phase).toBe("running");
     expect(updRes.job.error).toBeNull();
     expect(updRes.job.finishedAt).toBeNull();
+  });
+
+  test("manages per-page Brand Profiles, 1-product-1-page enforcement, and isolates primary Auto-DM state", async () => {
+    const kv = new MemoryKv();
+    const env = makeEnv(kv, {
+      GITHUB_TOKEN: "ghp_mock_secret",
+      META_IG_USER_ID: "17841422567308341",
+    } as any);
+    let dispatchedInputs: Record<string, string> | null = null;
+    const publishedCalls: Array<{ url: string; body: any }> = [];
+
+    globalThis.fetch = (async (input, init) => {
+      const u = String(input);
+      if (u.includes("me/accounts")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: "pg_1", name: "Page Alpha", instagram_business_account: { id: "17841422567308341", username: "page_alpha" } },
+              { id: "pg_2", name: "Page Beta", instagram_business_account: { id: "17841499999999999", username: "page_beta" } },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes("/dispatches")) {
+        dispatchedInputs = JSON.parse(String(init?.body ?? "{}")).inputs;
+        return new Response(null, { status: 204 });
+      }
+      if (u.includes("/media_publish")) {
+        return new Response(JSON.stringify({ id: "ig_media_901" }), { status: 200 });
+      }
+      if (u.includes("/media")) {
+        publishedCalls.push({ url: u, body: String(init?.body ?? "") });
+        return new Response(JSON.stringify({ id: `cont_${publishedCalls.length}` }), { status: 200 });
+      }
+      if (u.includes("cont_")) {
+        return new Response(JSON.stringify({ status_code: "FINISHED", status: "FINISHED" }), { status: 200 });
+      }
+      if (u.includes("ig_media_901")) {
+        return new Response(JSON.stringify({ permalink: "https://www.instagram.com/reel/MOCK901/" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch;
+
+    // 1. Connect 1 Facebook token -> discovers BOTH pages
+    const connRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/instagram/connect", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ token: "EAA_MULTI_PAGE_TOKEN" }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(connRes.status).toBe(200);
+    const connJson = (await connRes.json()) as { igAccounts: { accounts: Array<{ igUserId: string; username: string }> } };
+    expect(connJson.igAccounts.accounts.map((a) => a.username)).toEqual(["page_alpha", "page_beta"]);
+
+    // 2. Configure Brand Profile for @page_beta
+    const brandRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/instagram/accounts/branding", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({
+          igUserId: "17841499999999999",
+          brandName: "Beta Gadgets",
+          niche: "Kitchen Tech",
+          visualStyle: "Warm oak tabletop",
+          watermarkText: "@page_beta",
+          watermarkPosition: "top-right",
+          watermarkEnabled: true,
+          hashtags: "#betagadgets #kitchentools",
+        }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(brandRes.status).toBe(200);
+
+    // Reconnecting the FB token preserves saved brandProfile
+    await worker.fetch(
+      new Request("https://example.workers.dev/api/instagram/connect", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ token: "EAA_REFRESHED_TOKEN" }),
+      }),
+      env,
+      makeCtx(),
+    );
+
+    // 3. Runner bundle returns non-secret public IG branding with zero OAuth tokens
+    const bundleRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/cloud/runner-bundle", {
+        headers: { authorization: "Bearer admin_secret_123" },
+      }),
+      env,
+      makeCtx(),
+    );
+    const bundleJson = (await bundleRes.json()) as {
+      igAccounts: { accounts: Array<{ username: string; token?: string; brandProfile: { brandName: string; watermarkPosition: string } }> };
+    };
+    const betaBundle = bundleJson.igAccounts.accounts.find((a) => a.username === "page_beta")!;
+    expect(betaBundle.token).toBeUndefined();
+    expect(betaBundle.brandProfile.brandName).toBe("Beta Gadgets");
+    expect(betaBundle.brandProfile.watermarkPosition).toBe("top-right");
+
+    // 4. Cloud generation dispatch targets @page_beta and tags job
+    const genBeta = (await (
+      await worker.fetch(
+        new Request("https://example.workers.dev/api/cloud/generate", {
+          method: "POST",
+          headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+          body: JSON.stringify({ asins: ["B0BETA0001"], country: "IN", targetIgUserId: "17841499999999999" }),
+        }),
+        env,
+        makeCtx(),
+      )
+    ).json()) as { enqueued: Array<{ targetIgUserId: string; targetUsername: string }> };
+    expect(genBeta.enqueued[0].targetUsername).toBe("page_beta");
+    expect(dispatchedInputs?.targetIgUserId).toBe("17841499999999999");
+    expect(dispatchedInputs?.targetUsername).toBe("page_beta");
+
+    // 5. Seed a run assigned to @page_beta and verify 1-product-1-page lock prevents posting to @page_alpha
+    await worker.fetch(
+      new Request("https://example.workers.dev/api/cloud/sync-state", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({
+          runs: [
+            {
+              id: "B0BETA0001/20261209-010000",
+              asin: "B0BETA0001",
+              generationId: "20261209-010000",
+              item: "Smart Garlic Chopper",
+              savedAt: "2026-12-09T01:00:00.000Z",
+              targetIgUserId: "17841499999999999",
+              targetUsername: "page_beta",
+              brandName: "Beta Gadgets",
+              watermarkApplied: true,
+              watermarkedFor: "@page_beta",
+              carousels: [{ name: "carousels/01.jpg", label: "01.jpg", url: "https://files.catbox.moe/c1.jpg", size: 12000, kind: "image" }],
+              reels: [{ name: "reels/01.mp4", label: "01.mp4", url: "https://files.catbox.moe/r1.mp4", size: 95000, kind: "video" }],
+              published: [],
+            },
+          ],
+        }),
+      }),
+      env,
+      makeCtx(),
+    );
+
+    const wrongPagePub = await worker.fetch(
+      new Request("https://example.workers.dev/api/instagram/publish", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ runId: "B0BETA0001/20261209-010000", asin: "B0BETA0001", mode: "reel", igUserId: "17841422567308341" }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(wrongPagePub.status).toBe(400);
+    const wrongJson = (await wrongPagePub.json()) as { error: string };
+    expect(wrongJson.error).toContain("locked to @page_beta");
+
+    // 6. Publishing Reel to @page_beta succeeds and does NOT hijack primary @page_alpha Auto-DM state
+    const rightPagePub = await worker.fetch(
+      new Request("https://example.workers.dev/api/instagram/publish", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ runId: "B0BETA0001/20261209-010000", asin: "B0BETA0001", mode: "reel", igUserId: "17841499999999999" }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(rightPagePub.status).toBe(202);
+
+    // Advance DO alarm so container finalizes & records publish
+    const id = { toString: () => "global" } as unknown as DurableObjectId;
+    const poller = new AutoDmPoller({ id, storage: { setAlarm: async () => {}, get: async () => null, put: async () => {} } } as any, env);
+    await poller.alarm();
+
+    const dmStateAfter = await kv.get<{ igUserId?: string; rules?: Record<string, unknown> }>("autodm:state", "json");
+    expect(dmStateAfter?.rules?.ig_media_901).toBeUndefined();
+    expect((dmStateAfter?.igUserId ?? env.META_IG_USER_ID)).toBe("17841422567308341");
+
+    // 7. Re-generating already-published ASIN B0BETA0001 for @page_alpha is rejected
+    const dupGenRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/cloud/generate", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ asins: ["B0BETA0001"], country: "IN", targetIgUserId: "17841422567308341" }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(dupGenRes.status).toBe(400);
+    const dupErr = (await dupGenRes.json()) as { error: string };
+    expect(dupErr.error).toContain("already published on @page_beta");
   });
 });

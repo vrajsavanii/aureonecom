@@ -1,7 +1,7 @@
 {
-  "versionCode": 7,
-  "versionName": "3.4",
-  "notes": "24/7 Cloud Gallery previews & downloads on any device, Google Drive cloud storage integration, live cold-start VM progress, and historical timing estimates.",
+  "versionCode": 8,
+  "versionName": "3.5",
+  "notes": "Multi-page Instagram manager: per-page Brand Profiles, Pixii branding + @handle watermarks on Reels & Carousels, Page filters in Gallery, and 1-product-to-1-page lock.",
   "apkUrl": "https://github.com/vrajsavanii/aureonecom/raw/main/Aureon-Studio.apk",
   "minSupportedVersion": 1
 }

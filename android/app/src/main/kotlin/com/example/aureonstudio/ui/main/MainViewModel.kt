@@ -437,7 +437,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // -------------------------------- Studio Generation
 
-    fun generateAsins(rawInput: String, country: String, prompt: String, concurrency: Int) {
+    fun generateAsins(
+        rawInput: String,
+        country: String,
+        prompt: String,
+        concurrency: Int,
+        targetIgUserId: String? = null,
+        targetUsername: String? = null,
+    ) {
         val tokens = rawInput.split(Regex("[\\s,;]+")).map { it.trim().uppercase() }.filter { it.isNotBlank() }.distinct()
         if (tokens.isEmpty()) {
             _ui.update { it.copy(error = "Enter one or more Amazon ASINs (e.g. B0HS9XKTQT)") }
@@ -462,6 +469,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     prompt,
                     concurrency,
                     cloudDirect = cloudMode,
+                    targetIgUserId = targetIgUserId,
+                    targetUsername = targetUsername,
                 )
                 _ui.update { it.copy(busyAction = null, notice = msg) }
                 refresh(silent = true)
@@ -550,6 +559,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 refresh(silent = true)
             } catch (err: Exception) {
                 _ui.update { it.copy(busyAction = null, error = err.message ?: "Switch failed") }
+            }
+        }
+    }
+
+    fun saveIgBrandProfile(igUserId: String, username: String, profile: com.example.aureonstudio.data.IgBrandProfile) {
+        viewModelScope.launch {
+            _ui.update { it.copy(busyAction = "Saving branding for @$username…", error = null) }
+            try {
+                val s = _ui.value
+                client.saveIgBrandProfile(s.config, s.overview.activePcUrl, igUserId, profile, cloudDirect = isCloudDirect(s.overview))
+                _ui.update { it.copy(busyAction = null, notice = "Saved branding & watermark for @$username") }
+                refresh(silent = true)
+            } catch (err: Exception) {
+                _ui.update { it.copy(busyAction = null, error = err.message ?: "Could not save branding") }
+            }
+        }
+    }
+
+    fun assignRunToAccount(runId: String, igUserId: String, username: String) {
+        viewModelScope.launch {
+            _ui.update { it.copy(busyAction = "Assigning product to @$username…", error = null) }
+            try {
+                val s = _ui.value
+                client.assignRunAccount(s.config, s.overview.activePcUrl, runId, igUserId, username, cloudDirect = isCloudDirect(s.overview))
+                _ui.update { it.copy(busyAction = null, notice = "Assigned run to @$username") }
+                refresh(silent = true)
+            } catch (err: Exception) {
+                _ui.update { it.copy(busyAction = null, error = err.message ?: "Assign failed") }
             }
         }
     }

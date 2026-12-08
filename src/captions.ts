@@ -6,6 +6,7 @@
  * Amazon CTA. Tries Gemini first, then Groq, then a built-in template.
  */
 import { amazonDomain, type ScrapeRecord } from "./amazon";
+import { parseBrandHashtags, type IgBrandProfile } from "./branding";
 
 export type CaptionResult = {
   text: string;
@@ -20,6 +21,7 @@ type Input = {
   asin: string;
   product?: string;
   brand: string;
+  brandProfile?: Partial<IgBrandProfile> | null;
   count: number;
   marketplace?: string;
   mode?: "carousel" | "reel";
@@ -116,6 +118,7 @@ function buildPrompt(
     domain: string;
     mode: "carousel" | "reel";
     scrape?: ScrapeRecord | null;
+    brandProfile?: Partial<IgBrandProfile> | null;
   },
 ) {
   const formatLine =
@@ -132,11 +135,20 @@ function buildPrompt(
     ? "- Highlight real benefits and specs strictly from the Product title and Verified Amazon product facts above. Never invent unverified claims, ratings, or guarantees."
     : "- Only mention what the product name itself says. Never invent specs, prices, discounts, ratings or reviews.";
 
+  const brandName = String(input.brandProfile?.brandName ?? "").trim();
+  const niche = String(input.brandProfile?.niche ?? "").trim();
+  const brandContext = [
+    brandName && brandName.toLowerCase() !== input.brand.toLowerCase() ? `Page display name: ${brandName}` : "",
+    niche ? `Page niche & voice: ${niche}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
   return `Write one Instagram caption for a product featured by @${input.brand} (${input.marketplace}).
 
 Product: ${input.product || `Featured product`}
 Brand handle: @${input.brand}
-${formatLine}${factSection}
+${brandContext ? `${brandContext}\n` : ""}${formatLine}${factSection}
 Rules:
 ${styleRule}
 ${groundingRule}
@@ -314,6 +326,7 @@ export async function writeCaption(input: Input): Promise<CaptionResult> {
   const domain = amazonDomain(market);
   const usedScrape = Boolean(input.scrape);
 
+  const extraTags = parseBrandHashtags(input.brandProfile?.hashtags);
   const prompt = buildPrompt({
     asin: input.asin,
     brand,
@@ -323,6 +336,7 @@ export async function writeCaption(input: Input): Promise<CaptionResult> {
     product,
     mode,
     scrape: input.scrape,
+    brandProfile: input.brandProfile,
   });
 
   const ai = await askAiJson(
@@ -332,7 +346,7 @@ export async function writeCaption(input: Input): Promise<CaptionResult> {
       if (!caption) return null;
       const hashtags = Array.isArray(raw.hashtags) ? raw.hashtags.filter((tag): tag is string => typeof tag === "string") : [];
       const cta = typeof raw.cta === "string" ? raw.cta.trim() : "";
-      return { caption, cta, hashtags };
+      return { caption, cta, hashtags: [...extraTags, ...hashtags] };
     },
     0.9,
   );
@@ -342,6 +356,7 @@ export async function writeCaption(input: Input): Promise<CaptionResult> {
   }
 
   const tpl = templateCaption(product, input.asin, brand, mode, domain);
+  tpl.hashtags = [...extraTags, ...tpl.hashtags];
   return { text: assemble(tpl), cta: tpl.cta, provider: "template", product: product || null, usedScrape };
 }
 

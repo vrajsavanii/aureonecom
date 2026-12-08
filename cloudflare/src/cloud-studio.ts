@@ -91,12 +91,30 @@ export type CloudPublishedItem = {
   caption: string;
 };
 
+export type CloudWatermarkPosition = "bottom-right" | "bottom-left" | "top-right" | "top-left";
+
+export type CloudIgBrandProfile = {
+  brandName: string;
+  niche: string;
+  visualStyle: string;
+  watermarkText: string;
+  watermarkEnabled: boolean;
+  watermarkPosition: CloudWatermarkPosition;
+  videoBrandNote: string;
+  hashtags: string;
+};
+
 export type CloudRunRecord = {
   id: string;
   asin: string;
   generationId: string;
   item: string | null;
   savedAt: string;
+  targetIgUserId?: string | null;
+  targetUsername?: string | null;
+  brandName?: string | null;
+  watermarkApplied?: boolean;
+  watermarkedFor?: string | null;
   carousels: CloudMediaItem[];
   reels: CloudMediaItem[];
   published: CloudPublishedItem[];
@@ -112,6 +130,9 @@ export type CloudGenJob = {
   note: string;
   steps: CloudJobStep[];
   accountLabel: string | null;
+  targetIgUserId?: string | null;
+  targetUsername?: string | null;
+  brandName?: string | null;
   startedAt: string;
   finishedAt: string | null;
   runId: string | null;
@@ -151,6 +172,7 @@ export type StoredCloudIgAccount = {
   token: string;
   loginType: "facebook" | "instagram";
   addedAt: string;
+  brandProfile?: Partial<CloudIgBrandProfile> | null;
 };
 
 export type CloudIgStore = {
@@ -301,6 +323,29 @@ export async function loadCloudIgStore(kv: KVNamespace, env: CloudEnv): Promise<
   return { activeIgUserId, accounts };
 }
 
+const VALID_WM_POS = new Set<CloudWatermarkPosition>(["bottom-right", "bottom-left", "top-right", "top-left"]);
+
+export function normalizeCloudBrandProfile(raw: unknown, username?: string | null): CloudIgBrandProfile {
+  const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const handle = String(username ?? "").trim().replace(/^@+/, "");
+  const rawBrand = typeof obj.brandName === "string" ? obj.brandName.trim() : "";
+  const rawWm = typeof obj.watermarkText === "string" ? obj.watermarkText.trim() : "";
+  const rawPos = typeof obj.watermarkPosition === "string" ? obj.watermarkPosition.trim().toLowerCase() : "";
+  const pos: CloudWatermarkPosition = VALID_WM_POS.has(rawPos as CloudWatermarkPosition)
+    ? (rawPos as CloudWatermarkPosition)
+    : "bottom-right";
+  return {
+    brandName: rawBrand || handle,
+    niche: typeof obj.niche === "string" ? obj.niche.trim() : "",
+    visualStyle: typeof obj.visualStyle === "string" ? obj.visualStyle.trim() : "",
+    watermarkText: rawWm || (handle ? `@${handle}` : rawBrand || ""),
+    watermarkEnabled: obj.watermarkEnabled !== false,
+    watermarkPosition: pos,
+    videoBrandNote: typeof obj.videoBrandNote === "string" ? obj.videoBrandNote.trim() : "",
+    hashtags: typeof obj.hashtags === "string" ? obj.hashtags.trim() : "",
+  };
+}
+
 export async function publicIgAccountsSnapshot(kv: KVNamespace, env: CloudEnv) {
   const store = await loadCloudIgStore(kv, env);
   return {
@@ -311,23 +356,48 @@ export async function publicIgAccountsSnapshot(kv: KVNamespace, env: CloudEnv) {
       loginType: a.loginType,
       active: Boolean(store.activeIgUserId && a.igUserId === store.activeIgUserId),
       addedAt: a.addedAt,
+      brandProfile: normalizeCloudBrandProfile(a.brandProfile, a.username),
     })),
   };
 }
 
-function resolveCloudIgCredentials(store: CloudIgStore, env: CloudEnv, target?: string | null): { token: string; igUserId: string; username: string } {
+function resolveCloudIgCredentials(
+  store: CloudIgStore,
+  env: CloudEnv,
+  target?: string | null,
+): { token: string; igUserId: string; username: string; brandProfile: CloudIgBrandProfile } {
   const q = (target ?? "").trim().replace(/^@+/, "");
   if (q) {
     const match = store.accounts.find((a) => a.igUserId === q || a.username.toLowerCase() === q.toLowerCase());
-    if (match) return { token: match.token, igUserId: match.igUserId, username: match.username };
+    if (match) {
+      return {
+        token: match.token,
+        igUserId: match.igUserId,
+        username: match.username,
+        brandProfile: normalizeCloudBrandProfile(match.brandProfile, match.username),
+      };
+    }
     throw new Error(`Instagram account "${target}" is not connected — check Settings -> Instagram Accounts.`);
   }
   const active = store.accounts.find((a) => a.igUserId === store.activeIgUserId) ?? store.accounts[0];
-  if (active) return { token: active.token, igUserId: active.igUserId, username: active.username };
+  if (active) {
+    return {
+      token: active.token,
+      igUserId: active.igUserId,
+      username: active.username,
+      brandProfile: normalizeCloudBrandProfile(active.brandProfile, active.username),
+    };
+  }
   const envToken = (env.META_ACCESS_TOKEN ?? "").trim();
   const envIgId = (env.META_IG_USER_ID ?? "").trim();
   if (envToken && envIgId) {
-    return { token: envToken, igUserId: envIgId, username: (env.BRAND_HANDLE || "aurnecom").replace(/^@+/, "") };
+    const username = (env.BRAND_HANDLE || "aurnecom").replace(/^@+/, "");
+    return {
+      token: envToken,
+      igUserId: envIgId,
+      username,
+      brandProfile: normalizeCloudBrandProfile(null, username),
+    };
   }
   throw new Error("Connect an Instagram account first before publishing.");
 }
@@ -390,12 +460,14 @@ export async function connectCloudIgToken(
   const store = await loadCloudIgStore(kv, env);
   for (const acc of accounts) {
     const idx = store.accounts.findIndex((a) => a.igUserId === acc.igUserId);
+    const existingBrand = idx >= 0 ? store.accounts[idx].brandProfile : undefined;
     const entry: StoredCloudIgAccount = {
       igUserId: acc.igUserId,
       username: acc.username,
       token: input.token.trim(),
       loginType: acc.loginType,
       addedAt: idx >= 0 ? store.accounts[idx].addedAt : new Date().toISOString(),
+      brandProfile: existingBrand ?? normalizeCloudBrandProfile(null, acc.username),
     };
     if (idx >= 0) store.accounts[idx] = entry;
     else store.accounts.push(entry);
@@ -408,6 +480,59 @@ export async function connectCloudIgToken(
     igUserId: accounts[0].igUserId,
     igAccounts: await publicIgAccountsSnapshot(kv, env),
   };
+}
+
+export async function updateCloudIgBrandProfile(
+  kv: KVNamespace,
+  env: CloudEnv,
+  input: Record<string, unknown>,
+) {
+  const store = await loadCloudIgStore(kv, env);
+  const q = String(input.igUserId ?? input.username ?? store.activeIgUserId ?? "").trim().replace(/^@+/, "");
+  const idx = store.accounts.findIndex((a) => a.igUserId === q || a.username.toLowerCase() === q.toLowerCase());
+  if (idx < 0) throw new Error("Instagram account not found");
+
+  const target = store.accounts[idx];
+  const merged = normalizeCloudBrandProfile(
+    { ...(target.brandProfile ?? {}), ...input },
+    target.username,
+  );
+  store.accounts[idx] = { ...target, brandProfile: merged };
+  await kv.put(KV_IG, JSON.stringify(store));
+  return {
+    ok: true,
+    igUserId: target.igUserId,
+    username: target.username,
+    brandProfile: merged,
+    igAccounts: await publicIgAccountsSnapshot(kv, env),
+  };
+}
+
+export async function assignCloudRunAccount(
+  kv: KVNamespace,
+  env: CloudEnv,
+  input: { runId?: string; igUserId?: string; targetAccount?: string },
+) {
+  const runId = String(input.runId ?? "").trim();
+  if (!runId) throw new Error("Missing runId");
+  const runs = await loadCloudRuns(kv);
+  const idx = runs.findIndex((r) => r.id === runId);
+  if (idx < 0) throw new Error("Generated run not found");
+  const run = runs[idx];
+  if (run.published.length > 0) {
+    const pub = run.published[0];
+    throw new Error(`${run.asin} is already published to @${pub.username} and cannot be reassigned.`);
+  }
+  const igStore = await loadCloudIgStore(kv, env);
+  const creds = resolveCloudIgCredentials(igStore, env, input.igUserId || input.targetAccount);
+  runs[idx] = {
+    ...run,
+    targetIgUserId: creds.igUserId,
+    targetUsername: creds.username,
+    brandName: creds.brandProfile.brandName || creds.username,
+  };
+  await saveCloudRuns(kv, runs);
+  return { ok: true, run: runs[idx] };
 }
 
 export async function selectCloudIgAccount(kv: KVNamespace, env: CloudEnv, igUserId: string) {
@@ -865,11 +990,26 @@ async function callGroqJson(key: string, prompt: string): Promise<Record<string,
 export async function writeCloudCaption(
   kv: KVNamespace,
   env: CloudEnv,
-  input: { asin: string; mode: "carousel" | "reel"; count: number; product?: string; brand?: string },
+  input: {
+    asin: string;
+    mode: "carousel" | "reel";
+    count: number;
+    product?: string;
+    brand?: string;
+    brandProfile?: Partial<CloudIgBrandProfile> | null;
+  },
 ): Promise<{ text: string; provider: string }> {
   const scrape = await scrapeAsinInCloud(kv, env, input.asin).catch(() => null);
   const product = scrape?.title || input.product || "Featured product";
   const brand = (input.brand || env.BRAND_HANDLE || "aurnecom").replace(/^@+/, "");
+  const displayBrand = String(input.brandProfile?.brandName ?? "").trim();
+  const niche = String(input.brandProfile?.niche ?? "").trim();
+  const extraTags = String(input.brandProfile?.hashtags ?? "")
+    .split(/[\s,;]+/)
+    .map((t) => t.trim().replace(/^#+/, "").replace(/[^a-z0-9_]/gi, ""))
+    .filter((t) => t.length > 1 && !/^b0[a-z0-9]{8}$/i.test(t))
+    .slice(0, 6)
+    .map((t) => `#${t}`);
   const facts = scrape
     ? [
         scrape.brand ? `Brand: ${scrape.brand}` : "",
@@ -881,8 +1021,15 @@ export async function writeCloudCaption(
         .join("\n")
     : "";
 
+  const brandMeta = [
+    displayBrand && displayBrand.toLowerCase() !== brand.toLowerCase() ? `Page display name: ${displayBrand}` : "",
+    niche ? `Page niche & voice: ${niche}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
   const prompt = `Write one Instagram caption for @${brand}.
-Product: ${product}
+${brandMeta ? `${brandMeta}\n` : ""}Product: ${product}
 Format: ${input.mode === "reel" ? "Short-form Reel" : `${input.count}-slide Carousel`}
 ${facts ? `Verified facts:\n${facts}` : ""}
 Rules:
@@ -903,21 +1050,77 @@ Reply with JSON only: {"caption":"...","cta":"...","hashtags":["..."]}`;
 
   if (parsed && typeof parsed.caption === "string" && parsed.caption.trim()) {
     const cta = typeof parsed.cta === "string" && /\b(dm|link|comment)\b/i.test(parsed.cta) ? parsed.cta.trim() : DEFAULT_DM_CTA;
-    const tags = Array.isArray(parsed.hashtags)
-      ? [...new Set(parsed.hashtags.map((t: unknown) => `#${String(t).replace(/^#+/, "").replace(/[^a-z0-9_]/gi, "")}`))]
-          .filter((t) => t.length > 1 && !/^#b0[a-z0-9]{8}$/i.test(t))
-          .slice(0, 10)
-      : ["#amazonfinds", `#${brand}`];
+    const rawTags = Array.isArray(parsed.hashtags) ? parsed.hashtags : [];
+    const tags = [
+      ...new Set([
+        ...extraTags,
+        ...rawTags.map((t: unknown) => `#${String(t).replace(/^#+/, "").replace(/[^a-z0-9_]/gi, "")}`),
+      ]),
+    ]
+      .filter((t) => t.length > 1 && !/^#b0[a-z0-9]{8}$/i.test(t))
+      .slice(0, 10);
     return {
-      text: [parsed.caption.trim(), cta, tags.join(" ")].filter(Boolean).join("\n\n").slice(0, 2200),
+      text: [parsed.caption.trim(), cta, (tags.length > 0 ? tags : ["#amazonfinds", `#${brand}`]).join(" ")].filter(Boolean).join("\n\n").slice(0, 2200),
       provider,
     };
   }
 
+  const fallbackTags = [...new Set([...extraTags, "#amazonfinds", "#musthaves", `#${brand.toLowerCase()}`])].slice(0, 10);
   return {
-    text: `${product}\n\n${DEFAULT_DM_CTA}\n\n#amazonfinds #musthaves #${brand.toLowerCase()}`,
+    text: `${product}\n\n${DEFAULT_DM_CTA}\n\n${fallbackTags.join(" ")}`,
     provider: "template",
   };
+}
+
+function sameIgPage(a?: { igUserId?: string | null; username?: string | null }, b?: { igUserId?: string | null; username?: string | null }): boolean {
+  const idA = (a?.igUserId ?? "").trim();
+  const idB = (b?.igUserId ?? "").trim();
+  if (idA && idB) return idA === idB;
+  const uA = (a?.username ?? "").trim().replace(/^@+/, "").toLowerCase();
+  const uB = (b?.username ?? "").trim().replace(/^@+/, "").toLowerCase();
+  return Boolean(uA && uB && uA === uB);
+}
+
+function resolveRunAssignedAccount(run: CloudRunRecord): { igUserId: string | null; username: string | null } {
+  const pub = run.published?.[0];
+  if (pub) {
+    return {
+      igUserId: pub.igUserId ?? run.targetIgUserId ?? null,
+      username: pub.username ?? run.targetUsername ?? null,
+    };
+  }
+  return {
+    igUserId: run.targetIgUserId ?? null,
+    username: run.targetUsername ?? null,
+  };
+}
+
+function assertExclusiveProductPage(
+  runs: CloudRunRecord[],
+  asin: string,
+  targetRun: CloudRunRecord | null,
+  target: { igUserId: string; username: string },
+  allowCrossPost = false,
+): void {
+  if (allowCrossPost) return;
+  if (targetRun) {
+    const owner = resolveRunAssignedAccount(targetRun);
+    if ((owner.igUserId || owner.username) && !sameIgPage(owner, target)) {
+      const label = owner.username ? `@${owner.username}` : owner.igUserId;
+      throw new Error(`${asin} is locked to ${label} (1 product = 1 page). Publish to ${label} or reassign it first.`);
+    }
+  }
+  const cleanAsin = asin.trim().toUpperCase();
+  for (const r of runs) {
+    if (r.asin.trim().toUpperCase() !== cleanAsin) continue;
+    for (const p of r.published ?? []) {
+      const pAcc = { igUserId: p.igUserId ?? null, username: p.username ?? null };
+      if ((pAcc.igUserId || pAcc.username) && !sameIgPage(pAcc, target)) {
+        const label = p.username ? `@${p.username}` : p.igUserId;
+        throw new Error(`${cleanAsin} was already published on ${label} (1 product = 1 page).`);
+      }
+    }
+  }
 }
 
 // -------------------------------- Async Cloud Instagram Publish + DO Finalizer
@@ -945,7 +1148,10 @@ export async function startCloudPublishJob(
   }
 
   const igStore = await loadCloudIgStore(kv, env);
-  const creds = resolveCloudIgCredentials(igStore, env, String(body.igUserId ?? body.targetAccount ?? ""));
+  const explicitTarget = String(body.igUserId ?? body.targetAccount ?? "").trim();
+  const fallbackOwner = !explicitTarget ? resolveRunAssignedAccount(targetRun) : null;
+  const creds = resolveCloudIgCredentials(igStore, env, explicitTarget || fallbackOwner?.igUserId || fallbackOwner?.username || "");
+  assertExclusiveProductPage(runs, targetRun.asin, targetRun, creds, body.allowCrossPost === true);
   const version = env.META_GRAPH_VERSION || "v23.0";
 
   let caption = typeof body.caption === "string" ? body.caption.trim() : "";
@@ -956,6 +1162,7 @@ export async function startCloudPublishJob(
       count: selected.length,
       product: targetRun.item ?? undefined,
       brand: creds.username,
+      brandProfile: creds.brandProfile,
     });
     caption = drafted.text;
   }
@@ -1060,10 +1267,13 @@ export async function advanceCloudPublishJobs(kv: KVNamespace, env: CloudEnv): P
         job.finishedAt = new Date().toISOString();
         changed = true;
 
-        // Record into cloud:runs
+        // Record into cloud:runs and lock product owner if neutral
         const runs = await loadCloudRuns(kv);
         const run = runs.find((r) => r.id === job.runId);
         if (run) {
+          if (!run.targetIgUserId) run.targetIgUserId = creds.igUserId;
+          if (!run.targetUsername) run.targetUsername = creds.username;
+          if (!run.brandName) run.brandName = creds.brandProfile.brandName || creds.username;
           run.published.unshift({
             publishedAt: job.finishedAt,
             mode: job.mode,
@@ -1076,29 +1286,34 @@ export async function advanceCloudPublishJobs(kv: KVNamespace, env: CloudEnv): P
           await saveCloudRuns(kv, runs);
         }
 
-        // Auto-enable 24/7 Auto-DM rule for newly published Reel
+        // Only auto-enable 24/7 Auto-DM rule when the Reel was published on the configured primary Auto-DM account
         if (job.mode === "reel") {
-          const link = `https://www.amazon.in/dp/${job.asin}`;
-          await syncStateFromLocal(kv, { brand: creds.username, igUserId: creds.igUserId }, {
-            pollingEnabled: true,
-            rules: {
-              [mediaId]: {
-                mediaId,
-                permalink,
-                asin: job.asin,
-                link,
-                variations: [
-                  `Hi {name}, thanks for commenting! Grab yours directly here: {link}\n\nRegards,\n@${creds.username}`,
-                  `Hey {name}! Here is your direct Amazon link: {link}\n\nRegards,\n@${creds.username}`,
-                ],
-                commentReplies: [
-                  "Hi {name}, check your DM — just sent the link!",
-                  "Sent the direct link to your inbox {name}!",
-                ],
-                enabled: true,
+          const defaultBrand = (env.BRAND_HANDLE || "aurnecom").replace(/^@+/, "");
+          const dmState = await loadWorkerState(kv, { brand: defaultBrand, igUserId: env.META_IG_USER_ID || "" }).catch(() => null);
+          const primaryAutoDmId = (dmState?.igUserId || env.META_IG_USER_ID || "").trim();
+          if (primaryAutoDmId && creds.igUserId === primaryAutoDmId) {
+            const link = `https://www.amazon.in/dp/${job.asin}`;
+            await syncStateFromLocal(kv, { brand: creds.username, igUserId: creds.igUserId }, {
+              pollingEnabled: true,
+              rules: {
+                [mediaId]: {
+                  mediaId,
+                  permalink,
+                  asin: job.asin,
+                  link,
+                  variations: [
+                    `Hi {name}, thanks for commenting! Grab yours directly here: {link}\n\nRegards,\n@${creds.username}`,
+                    `Hey {name}! Here is your direct Amazon link: {link}\n\nRegards,\n@${creds.username}`,
+                  ],
+                  commentReplies: [
+                    "Hi {name}, check your DM — just sent the link!",
+                    "Sent the direct link to your inbox {name}!",
+                  ],
+                  enabled: true,
+                },
               },
-            },
-          }).catch(() => {});
+            }).catch(() => {});
+          }
         }
       }
     } catch (err) {
@@ -1119,7 +1334,14 @@ export async function advanceCloudPublishJobs(kv: KVNamespace, env: CloudEnv): P
 export async function dispatchGithubGeneration(
   kv: KVNamespace,
   env: CloudEnv,
-  input: { asins: string[]; country?: string; prompt?: string },
+  input: {
+    asins: string[];
+    country?: string;
+    prompt?: string;
+    targetIgUserId?: string;
+    targetUsername?: string;
+    allowCrossPost?: boolean;
+  },
 ): Promise<{ enqueued: CloudGenJob[]; ghDispatched: boolean }> {
   const ghToken = (env.GITHUB_TOKEN ?? "").trim();
   if (!ghToken) {
@@ -1130,16 +1352,37 @@ export async function dispatchGithubGeneration(
   const asins = parseAsinList(input.asins);
   if (asins.length === 0) throw new Error("Provide at least one valid Amazon ASIN (e.g. B0HS9XKTQT).");
 
-  const existingJobs = await loadCloudJobs(kv);
-    const now = new Date().toISOString();
-    const created: CloudGenJob[] = asins.map((asin) => ({
+  const [igStore, runs, existingJobs] = await Promise.all([
+    loadCloudIgStore(kv, env),
+    loadCloudRuns(kv),
+    loadCloudJobs(kv),
+  ]);
+  const explicitTarget = String(input.targetIgUserId ?? input.targetUsername ?? "").trim();
+  const targetCreds =
+    explicitTarget || igStore.accounts.length > 0
+      ? resolveCloudIgCredentials(igStore, env, explicitTarget || undefined)
+      : null;
+
+  if (targetCreds && !input.allowCrossPost) {
+    for (const asin of asins) {
+      assertExclusiveProductPage(runs, asin, null, targetCreds, false);
+    }
+  }
+
+  const now = new Date().toISOString();
+  const created: CloudGenJob[] = asins.map((asin) => ({
     id: `gh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     asin,
     item: asin,
     phase: "running",
-    note: "Starting GitHub 7 GB Ubuntu runner…",
+    note: targetCreds
+      ? `Starting Cloud Runner for @${targetCreds.username}…`
+      : "Starting GitHub 7 GB Ubuntu runner…",
     steps: defaultPixiiSteps().map((s, idx) => (idx === 0 ? { ...s, state: "active" } : s)),
     accountLabel: "Cloud Runner",
+    targetIgUserId: targetCreds?.igUserId ?? null,
+    targetUsername: targetCreds?.username ?? null,
+    brandName: targetCreds?.brandProfile.brandName ?? targetCreds?.username ?? null,
     startedAt: now,
     finishedAt: null,
     runId: null,
@@ -1162,6 +1405,8 @@ export async function dispatchGithubGeneration(
         country: (input.country || "IN").toUpperCase().slice(0, 2),
         prompt: input.prompt || "",
         jobIds: created.map((j) => j.id).join(","),
+        targetIgUserId: targetCreds?.igUserId ?? "",
+        targetUsername: targetCreds?.username ?? "",
       },
     }),
     signal: AbortSignal.timeout(12_000),
@@ -1709,7 +1954,16 @@ export async function upsertCloudRuns(kv: KVNamespace, incomingRuns: CloudRunRec
     if (!r?.id || !r?.asin) continue;
     const prev = byId.get(r.id);
     const mergedPublished = prev && r.published.length === 0 ? prev.published : r.published ?? [];
-    byId.set(r.id, { ...r, published: mergedPublished });
+    byId.set(r.id, {
+      ...prev,
+      ...r,
+      targetIgUserId: r.targetIgUserId ?? prev?.targetIgUserId ?? mergedPublished[0]?.igUserId ?? null,
+      targetUsername: r.targetUsername ?? prev?.targetUsername ?? mergedPublished[0]?.username ?? null,
+      brandName: r.brandName ?? prev?.brandName ?? null,
+      watermarkApplied: r.watermarkApplied ?? prev?.watermarkApplied ?? false,
+      watermarkedFor: r.watermarkedFor ?? prev?.watermarkedFor ?? null,
+      published: mergedPublished,
+    });
   }
   const sorted = [...byId.values()].sort((a, b) => (b.savedAt || "").localeCompare(a.savedAt || ""));
   await saveCloudRuns(kv, sorted);
@@ -1719,10 +1973,10 @@ export async function upsertCloudRuns(kv: KVNamespace, incomingRuns: CloudRunRec
 // -------------------------------- Cloud Overview & Assistant Chat
 
 export const BUNDLED_APP_VERSION = {
-  versionCode: 7,
-  versionName: "3.4",
+  versionCode: 8,
+  versionName: "3.5",
   notes:
-    "24/7 Cloud Gallery previews & downloads on any device, Google Drive cloud storage integration, live cold-start VM progress, and historical timing estimates.",
+    "Multi-page Instagram manager: per-page Brand Profiles, Pixii branding + @handle watermarks on Reels & Carousels, Page filters in Gallery, and 1-product-to-1-page lock.",
   apkUrl: "https://github.com/vrajsavanii/aureonecom/raw/main/Aureon-Studio.apk",
   minSupportedVersion: 1,
 };
@@ -1879,9 +2133,12 @@ export async function executeCloudChatTurn(
       actions.push({ tool: "scrape_asin", summary: sc ? `Scraped ${sc.title}` : `Could not scrape ${asins[0]}`, ok: Boolean(sc) });
       replyText = sc ? `Scraped **${sc.asin}**: ${sc.title}${sc.price ? ` (${sc.currency ?? ""}${sc.price})` : ""}` : `Scrape failed — verify APIFY_TOKEN in Cloudflare secrets.`;
     } else if (asins.length > 0 && (wantsGen || asins.length >= 1)) {
-      const gen = await dispatchGithubGeneration(kv, env, { asins });
+      const targetMatch = /(?:^|\s)@([A-Za-z0-9._]{2,40})\b/.exec(text);
+      const targetAcc = targetMatch ? targetMatch[1] : undefined;
+      const gen = await dispatchGithubGeneration(kv, env, { asins, ...(targetAcc ? { targetUsername: targetAcc } : {}) });
+      const pageLabel = gen.enqueued[0]?.targetUsername ? ` for **@${gen.enqueued[0].targetUsername}** (branded + watermarked)` : "";
       actions.push({ tool: "dispatch_github_generation", summary: `Dispatched Cloud generation for ${asins.join(", ")}`, ok: true });
-      replyText = `Started Cloud Runner (GitHub 7 GB Ubuntu) for **${asins.join(", ")}**! Open the **Studio** tab to watch live step progress — media will appear automatically in **Gallery** when finished.`;
+      replyText = `Started Cloud Runner (GitHub 7 GB Ubuntu) for **${asins.join(", ")}**${pageLabel}! Open the **Studio** tab to watch live step progress — media will appear automatically in **Gallery** when finished.`;
     } else if (/\bauto-?dm\b|\bcomments?\b|\breply\b/.test(lower)) {
       const token = (env.META_ACCESS_TOKEN ?? "").trim();
       const report = token

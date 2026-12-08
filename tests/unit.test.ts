@@ -1806,3 +1806,129 @@ describe("src/audio.ts + parallel Instagram publish + agent batch publish", () =
     }
   });
 });
+
+describe("src/branding.ts", () => {
+  let sandbox = "";
+
+  beforeEach(async () => {
+    sandbox = await makeSandbox();
+  });
+
+  afterEach(async () => {
+    if (sandbox) await rm(sandbox, { recursive: true, force: true });
+  });
+
+  test("normalizes brand profiles, Pixii visual/video prompts, and page hashtags", async () => {
+    const branding = await import(`${pathToFileURL(path.join(sandbox, "src", "branding.ts")).href}?t=${Date.now()}`);
+    const prof = branding.normalizeBrandProfile(
+      {
+        brandName: "HomeSpark Finds",
+        niche: "Smart Kitchen & Home Tools",
+        visualStyle: "Bright clean minimalist aesthetic",
+        watermarkText: "@homespark.in",
+        watermarkPosition: "top-left",
+        videoBrandNote: "Crisp upbeat Hindi demo",
+        hashtags: "homespark smartkitchen #B0IGNOREME #kitchengadgets",
+      },
+      "@homespark.in",
+    );
+    expect(prof.brandName).toBe("HomeSpark Finds");
+    expect(prof.watermarkText).toBe("@homespark.in");
+    expect(prof.watermarkPosition).toBe("top-left");
+    expect(branding.parseBrandHashtags(prof.hashtags)).toEqual(["#homespark", "#smartkitchen", "#kitchengadgets"]);
+
+    const vp = branding.buildPixiiVisualPrompt({
+      userPrompt: "Highlight silicone grip",
+      profile: prof,
+      username: "homespark.in",
+    });
+    expect(vp).toContain("Highlight silicone grip");
+    expect(vp).toContain("Brand page: HomeSpark Finds (@homespark.in)");
+    expect(vp).toContain("Smart Kitchen & Home Tools");
+    expect(vp).toContain("Bright clean minimalist aesthetic");
+
+    const vidPrompt = branding.buildBrandedVideoPrompt({
+      baseVideoPrompt: "10s max Hindi product Reel",
+      profile: prof,
+      username: "homespark.in",
+    });
+    expect(vidPrompt).toContain("10s max Hindi product Reel");
+    expect(vidPrompt).toContain("HomeSpark Finds (@homespark.in)");
+    expect(vidPrompt).toContain("Crisp upbeat Hindi demo");
+  });
+
+  test("stamps frosted @handle watermarks onto Carousel images and MP4 Reels", async () => {
+    const branding = await import(`${pathToFileURL(path.join(sandbox, "src", "branding.ts")).href}?t=${Date.now()}`);
+    const audio = await import(`${pathToFileURL(path.join(sandbox, "src", "audio.ts")).href}?t=${Date.now()}`);
+
+    const runDir = path.join(sandbox, "out", "B0BRAND123", "20261209-010000");
+    await mkdir(path.join(runDir, "carousels"), { recursive: true });
+    await mkdir(path.join(runDir, "reels"), { recursive: true });
+
+    const browser = await chromium.launch({ headless: true });
+    try {
+      // Create a 640x800 PNG carousel image
+      const page = await browser.newPage();
+      const pngB64 = await page.evaluate(() => {
+        const c = document.createElement("canvas");
+        c.width = 640;
+        c.height = 800;
+        const ctx = c.getContext("2d")!;
+        ctx.fillStyle = "#f1f5f9";
+        ctx.fillRect(0, 0, 640, 800);
+        ctx.fillStyle = "#2563eb";
+        ctx.fillRect(80, 120, 480, 480);
+        return c.toDataURL("image/png").split(",")[1];
+      });
+      await page.close();
+
+      const imgPath = path.join(runDir, "carousels", "01-carousel.png");
+      const rawBuf = Buffer.from(pngB64, "base64");
+      await writeFile(imgPath, rawBuf);
+
+      const reels: string[] = [];
+      const ffmpegPath = await audio.findFfmpeg().catch(() => null);
+      if (ffmpegPath) {
+        const { execFile } = await import("node:child_process");
+        const { promisify } = await import("node:util");
+        const execAsync = promisify(execFile);
+        const vidPath = path.join(runDir, "reels", "01-reel.mp4");
+        await execAsync(ffmpegPath, [
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=white:s=360x640:d=1",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          vidPath,
+        ]);
+        reels.push("reels/01-reel.mp4");
+      }
+
+      const res = await branding.applyBrandingToRunMedia(runDir, {
+        carousels: ["carousels/01-carousel.png"],
+        reels,
+        username: "page_two",
+        profile: { watermarkText: "@page_two", watermarkEnabled: true, watermarkPosition: "bottom-right" },
+        browser,
+      });
+
+      expect(res.watermarkText).toBe("@page_two");
+      expect(res.stampedImages).toBe(1);
+      const afterImg = await readFile(imgPath);
+      expect(afterImg.subarray(0, 4).toString("hex")).toBe("89504e47");
+      expect(afterImg.equals(rawBuf)).toBe(false);
+
+      if (reels.length === 1) {
+        expect(res.stampedVideos).toBe(1);
+        const vidStat = await stat(path.join(runDir, "reels", "01-reel.mp4"));
+        expect(vidStat.size).toBeGreaterThan(2000);
+      }
+    } finally {
+      await browser.close();
+    }
+  }, 45_000);
+});

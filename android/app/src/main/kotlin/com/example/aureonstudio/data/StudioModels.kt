@@ -34,6 +34,9 @@ data class JobItem(
     val note: String,
     val fileCount: Int,
     val accountLabel: String?,
+    val targetIgUserId: String? = null,
+    val targetUsername: String? = null,
+    val brandName: String? = null,
     val error: String?,
     val steps: List<JobStepItem> = emptyList(),
     val startedAt: String? = null,
@@ -72,6 +75,14 @@ data class MediaFileItem(
     val driveViewUrl: String? = null,
 )
 
+data class PublishedPostItem(
+    val mode: String,
+    val username: String,
+    val igUserId: String? = null,
+    val permalink: String? = null,
+    val publishedAt: String? = null,
+)
+
 data class RunItem(
     val asin: String,
     val runId: String,
@@ -85,9 +96,21 @@ data class RunItem(
     val carouselPublished: Boolean,
     val reelPublished: Boolean,
     val permalink: String?,
+    val targetIgUserId: String? = null,
+    val targetUsername: String? = null,
+    val brandName: String? = null,
+    val watermarkApplied: Boolean = false,
+    val watermarkedFor: String? = null,
+    val publishedEntries: List<PublishedPostItem> = emptyList(),
 ) {
     val carouselFiles: List<String> get() = carouselItems.map { it.name }
     val reelFiles: List<String> get() = reelItems.map { it.name }
+    val assignedIgUserId: String?
+        get() = publishedEntries.firstOrNull { !it.igUserId.isNullOrBlank() }?.igUserId
+            ?: targetIgUserId?.takeIf { it.isNotBlank() }
+    val assignedUsername: String?
+        get() = publishedEntries.firstOrNull { it.username.isNotBlank() }?.username
+            ?: targetUsername?.takeIf { it.isNotBlank() }
 }
 
 data class ChatActionItem(
@@ -124,11 +147,23 @@ data class PixiiAccountItem(
     val isNext: Boolean,
 )
 
+data class IgBrandProfile(
+    val brandName: String = "",
+    val niche: String = "",
+    val visualStyle: String = "",
+    val watermarkText: String = "",
+    val watermarkEnabled: Boolean = true,
+    val watermarkPosition: String = "bottom-right",
+    val videoBrandNote: String = "",
+    val hashtags: String = "",
+)
+
 data class IgAccountItem(
     val igUserId: String,
     val username: String,
     val loginType: String,
     val active: Boolean,
+    val brandProfile: IgBrandProfile? = null,
 )
 
 data class AutoDmLogItem(

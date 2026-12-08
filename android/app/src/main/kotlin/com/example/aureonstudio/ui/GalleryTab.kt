@@ -53,9 +53,27 @@ fun GalleryTab(
 ) {
     var section by remember { mutableStateOf(GallerySection.POSTS) }
     var inspectedRun by remember { mutableStateOf<Pair<RunItem, GallerySection>?>(null) }
+    var pageFilter by remember { mutableStateOf("__ALL__") }
 
-    val postRuns = remember(ui.overview.runs) { ui.overview.runs.filter { it.imageCount > 0 } }
-    val reelRuns = remember(ui.overview.runs) { ui.overview.runs.filter { it.reelCount > 0 } }
+    val pageHandles = remember(ui.overview.igAccounts, ui.overview.igUsername, ui.overview.runs) {
+        linkedSetOf<String>().apply {
+            ui.overview.igAccounts.forEach { if (it.username.isNotBlank()) add(it.username) }
+            ui.overview.igUsername?.takeIf { it.isNotBlank() }?.let { add(it) }
+            ui.overview.runs.forEach { it.assignedUsername?.takeIf { u -> u.isNotBlank() }?.let { u -> add(u) } }
+        }.toList()
+    }
+    val hasUnassigned = remember(ui.overview.runs) { ui.overview.runs.any { it.assignedUsername.isNullOrBlank() } }
+
+    val filteredByPage = remember(ui.overview.runs, pageFilter) {
+        when (pageFilter) {
+            "__ALL__" -> ui.overview.runs
+            "__NONE__" -> ui.overview.runs.filter { it.assignedUsername.isNullOrBlank() }
+            else -> ui.overview.runs.filter { it.assignedUsername.equals(pageFilter, ignoreCase = true) }
+        }
+    }
+
+    val postRuns = remember(filteredByPage) { filteredByPage.filter { it.imageCount > 0 } }
+    val reelRuns = remember(filteredByPage) { filteredByPage.filter { it.reelCount > 0 } }
     val displayed = if (section == GallerySection.POSTS) postRuns else reelRuns
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -65,7 +83,7 @@ fun GalleryTab(
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 10.dp),
+                .padding(top = 10.dp, bottom = if (pageHandles.size > 1 || (pageHandles.isNotEmpty() && hasUnassigned)) 6.dp else 10.dp),
         ) {
             Row(modifier = Modifier.fillMaxWidth().padding(4.dp)) {
                 GallerySection.entries.forEach { tab ->
@@ -105,6 +123,49 @@ fun GalleryTab(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        if (pageHandles.size > 1 || (pageHandles.isNotEmpty() && hasUnassigned)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = pageFilter == "__ALL__",
+                    onClick = { pageFilter = "__ALL__" },
+                    label = { Text("All Pages", fontSize = 11.5.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = AureonPrimary,
+                        selectedLabelColor = Color.White,
+                    ),
+                )
+                pageHandles.forEach { handle ->
+                    FilterChip(
+                        selected = pageFilter.equals(handle, ignoreCase = true),
+                        onClick = { pageFilter = handle },
+                        label = { Text("@$handle", fontSize = 11.5.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = AureonSecondarySoft,
+                            selectedLabelColor = AureonSecondary,
+                        ),
+                    )
+                }
+                if (hasUnassigned) {
+                    FilterChip(
+                        selected = pageFilter == "__NONE__",
+                        onClick = { pageFilter = "__NONE__" },
+                        label = { Text("Unassigned", fontSize = 11.5.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = AureonSecondarySoft,
+                            selectedLabelColor = AureonSecondary,
+                        ),
+                    )
                 }
             }
         }
@@ -263,16 +324,22 @@ private fun GallerySquareCard(
                     )
                 }
 
-                if (isPosted) {
+                if (isPosted || !run.assignedUsername.isNullOrBlank()) {
                     Surface(
-                        color = AureonSecondary,
+                        color = if (isPosted) AureonSecondary else AureonPrimary.copy(alpha = 0.88f),
                         shape = RoundedCornerShape(50),
                     ) {
                         Text(
-                            text = "Posted",
+                            text = when {
+                                isPosted && !run.assignedUsername.isNullOrBlank() -> "Posted · @${run.assignedUsername}"
+                                isPosted -> "Posted"
+                                else -> "@${run.assignedUsername}"
+                            },
                             color = Color.White,
-                            fontSize = 10.sp,
+                            fontSize = 9.5.sp,
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                         )
                     }
@@ -361,13 +428,50 @@ private fun GalleryPreviewModal(
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(run.asin, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = AureonPrimary)
                             StatusPill(text = if (isReel) "Reel" else "Carousel", highlighted = true)
+                            run.assignedUsername?.let { StatusPill(text = "@$it", highlighted = false) }
                         }
                         if (!run.product.isNullOrBlank()) {
                             Text(run.product, color = AureonMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
+                        if (run.watermarkApplied && !run.watermarkedFor.isNullOrBlank()) {
+                            Text("Branded watermark: ${run.watermarkedFor}", color = AureonSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        }
                     }
                     IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp)) {
                         Icon(AppIcons.Close, contentDescription = "Close", tint = AureonPrimary, modifier = Modifier.size(18.dp))
+                    }
+                }
+
+                if (run.publishedEntries.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        run.publishedEntries.forEach { pub ->
+                            val link = pub.permalink
+                            Surface(
+                                color = AureonSecondarySoft,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !link.isNullOrBlank()) {
+                                        if (!link.isNullOrBlank()) runCatching { uriHandler.openUri(link) }
+                                    },
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "Posted ${pub.mode.uppercase()} on @${pub.username}",
+                                        color = AureonSecondary,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    if (!link.isNullOrBlank()) {
+                                        Text("Open ->", color = AureonPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -681,10 +785,20 @@ private fun GalleryPreviewModal(
 
     if (showAccountChooser) {
         val uriHandler = LocalUriHandler.current
+        val sameAsinPublished = remember(run.asin, ui.overview.runs) {
+            ui.overview.runs
+                .filter { it.asin.equals(run.asin, ignoreCase = true) }
+                .flatMap { it.publishedEntries }
+                .firstOrNull()
+        }
+        val lockedIgUserId = run.assignedIgUserId ?: sameAsinPublished?.igUserId
+        val lockedUsername = run.assignedUsername ?: sameAsinPublished?.username
         InstagramAccountPickerDialog(
             accounts = ui.overview.igAccounts,
             fallbackUsername = ui.overview.igUsername,
             fallbackIgUserId = ui.overview.igUserId,
+            lockedIgUserId = lockedIgUserId,
+            lockedUsername = lockedUsername,
             oauthAvailable = ui.overview.igOAuth.instagramReady || ui.overview.igOAuth.facebookReady,
             onConfirm = { pickedId, pickedUsername ->
                 showAccountChooser = false
@@ -723,6 +837,8 @@ private fun InstagramAccountPickerDialog(
     accounts: List<IgAccountItem>,
     fallbackUsername: String?,
     fallbackIgUserId: String?,
+    lockedIgUserId: String?,
+    lockedUsername: String?,
     oauthAvailable: Boolean,
     onConfirm: (igUserId: String?, username: String?) -> Unit,
     onLoginWithInstagram: () -> Unit,
@@ -737,8 +853,21 @@ private fun InstagramAccountPickerDialog(
             emptyList()
         }
     }
-    var selectedId by remember(effectiveAccounts) {
-        mutableStateOf(effectiveAccounts.firstOrNull { it.active }?.igUserId ?: effectiveAccounts.firstOrNull()?.igUserId)
+    val hasPageLock = !lockedIgUserId.isNullOrBlank() || !lockedUsername.isNullOrBlank()
+    fun matchesLock(acc: IgAccountItem): Boolean {
+        if (!hasPageLock) return true
+        if (!lockedIgUserId.isNullOrBlank() && acc.igUserId.isNotBlank()) return acc.igUserId == lockedIgUserId
+        if (!lockedUsername.isNullOrBlank()) return acc.username.equals(lockedUsername, ignoreCase = true)
+        return true
+    }
+
+    var selectedId by remember(effectiveAccounts, lockedIgUserId, lockedUsername) {
+        val lockMatch = effectiveAccounts.firstOrNull { matchesLock(it) }
+        mutableStateOf(
+            lockMatch?.igUserId
+                ?: effectiveAccounts.firstOrNull { it.active }?.igUserId
+                ?: effectiveAccounts.firstOrNull()?.igUserId,
+        )
     }
 
     AlertDialog(
@@ -746,7 +875,13 @@ private fun InstagramAccountPickerDialog(
         containerColor = AureonSurface,
         titleContentColor = AureonText,
         textContentColor = AureonText,
-        title = { Text("Choose Instagram Account", fontWeight = FontWeight.SemiBold, fontSize = 17.sp) },
+        title = {
+            Text(
+                text = if (hasPageLock) "Assigned Page · @${lockedUsername ?: lockedIgUserId}" else "Choose Instagram Account",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 17.sp,
+            )
+        },
         text = {
             if (effectiveAccounts.isEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -769,17 +904,28 @@ private fun InstagramAccountPickerDialog(
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Select which Instagram account will receive this post with auto-generated DM-link caption:",
+                        text = if (hasPageLock) {
+                            "1 product = 1 page enforced: this product is branded & locked for @${lockedUsername ?: lockedIgUserId}."
+                        } else {
+                            "Select which Instagram account will receive this post with auto-generated DM-link caption:"
+                        },
                         color = AureonMuted,
                         fontSize = 12.5.sp,
                     )
                     effectiveAccounts.forEach { acc ->
-                        val isSelected = acc.igUserId == selectedId
+                        val allowed = matchesLock(acc)
+                        val isSelected = acc.igUserId == selectedId && allowed
                         Surface(
-                            color = if (isSelected) AureonSecondarySoft else AureonBg,
+                            color = when {
+                                isSelected -> AureonSecondarySoft
+                                !allowed -> AureonSurfaceAlt.copy(alpha = 0.6f)
+                                else -> AureonBg
+                            },
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(1.dp, if (isSelected) AureonSecondary else AureonLine),
-                            modifier = Modifier.fillMaxWidth().clickable { selectedId = acc.igUserId },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = allowed) { selectedId = acc.igUserId },
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
@@ -789,12 +935,20 @@ private fun InstagramAccountPickerDialog(
                                 Column {
                                     Text(
                                         text = "@${acc.username}",
-                                        color = if (isSelected) AureonSecondary else AureonText,
+                                        color = when {
+                                            !allowed -> AureonMuted
+                                            isSelected -> AureonSecondary
+                                            else -> AureonText
+                                        },
                                         fontWeight = FontWeight.SemiBold,
                                         fontSize = 14.sp,
                                     )
                                     Text(
-                                        text = if (acc.active) "Default account · ${acc.loginType}" else acc.loginType,
+                                        text = when {
+                                            !allowed -> "Locked to @${lockedUsername ?: lockedIgUserId}"
+                                            acc.active -> "Default account · ${acc.loginType}"
+                                            else -> acc.loginType
+                                        },
                                         color = AureonMuted,
                                         fontSize = 11.sp,
                                     )
@@ -816,11 +970,14 @@ private fun InstagramAccountPickerDialog(
         },
         confirmButton = {
             if (effectiveAccounts.isNotEmpty()) {
-                val chosen = effectiveAccounts.firstOrNull { it.igUserId == selectedId } ?: effectiveAccounts.first()
-                Button(
-                    onClick = { onConfirm(chosen.igUserId.ifBlank { null }, chosen.username) },
-                    colors = ButtonDefaults.buttonColors(containerColor = AureonPrimary, contentColor = Color.White),
-                ) { Text("Post Now") }
+                val chosen = effectiveAccounts.firstOrNull { it.igUserId == selectedId && matchesLock(it) }
+                    ?: effectiveAccounts.firstOrNull { matchesLock(it) }
+                if (chosen != null) {
+                    Button(
+                        onClick = { onConfirm(chosen.igUserId.ifBlank { null }, chosen.username) },
+                        colors = ButtonDefaults.buttonColors(containerColor = AureonPrimary, contentColor = Color.White),
+                    ) { Text("Post to @${chosen.username}") }
+                }
             }
         },
         dismissButton = {

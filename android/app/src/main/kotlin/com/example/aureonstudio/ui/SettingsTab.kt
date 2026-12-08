@@ -2,6 +2,7 @@ package com.example.aureonstudio.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -23,6 +24,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.aureonstudio.data.IgAccountItem
+import com.example.aureonstudio.data.IgBrandProfile
 import com.example.aureonstudio.data.PixiiAccountItem
 import com.example.aureonstudio.ui.main.AppUiState
 import com.example.aureonstudio.ui.main.MainViewModel
@@ -388,6 +390,7 @@ private fun BulkAddPixiiDialog(onSubmit: (String) -> Unit, onDismiss: () -> Unit
 private fun InstagramAccountsModal(ui: AppUiState, vm: MainViewModel, onDismiss: () -> Unit) {
     var showAddToken by remember { mutableStateOf(false) }
     var showSetupIgOAuth by remember { mutableStateOf(false) }
+    var editingBrandAccount by remember { mutableStateOf<IgAccountItem?>(null) }
     val uriHandler = LocalUriHandler.current
     val oauth = ui.overview.igOAuth
 
@@ -407,6 +410,8 @@ private fun InstagramAccountsModal(ui: AppUiState, vm: MainViewModel, onDismiss:
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 list.forEach { acc ->
+                    val bp = acc.brandProfile ?: IgBrandProfile(brandName = acc.username, watermarkText = "@${acc.username}")
+                    val wmNote = if (bp.watermarkEnabled) bp.watermarkText.ifBlank { "@${acc.username}" } else "Watermark OFF"
                     Surface(
                         color = if (acc.active) AureonSecondarySoft else AureonBg,
                         shape = RoundedCornerShape(12.dp),
@@ -425,18 +430,33 @@ private fun InstagramAccountsModal(ui: AppUiState, vm: MainViewModel, onDismiss:
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("@${acc.username}", color = AureonText, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                                 Text(
-                                    "${acc.loginType} · ${if (acc.active) "Default account" else "Tap to make default"}",
+                                    "${acc.loginType} · ${if (acc.active) "Default" else "Tap to default"} · $wmNote",
                                     color = AureonMuted,
                                     fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
+                                if (bp.niche.isNotBlank()) {
+                                    Text(bp.niche, color = AureonSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
-                            if (acc.active) StatusPill(text = "Active", highlighted = true)
-                            if (canDirectOrCloudIg && acc.igUserId.isNotBlank()) {
-                                IconButton(
-                                    onClick = { vm.removeInstagramAccount(acc.igUserId, acc.username) },
-                                    modifier = Modifier.size(32.dp),
-                                ) {
-                                    Icon(AppIcons.Trash, contentDescription = "Remove", tint = AureonMuted, modifier = Modifier.size(16.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (ui.overview.canOperateStudio && acc.igUserId.isNotBlank()) {
+                                    OutlinedButton(
+                                        onClick = { editingBrandAccount = acc },
+                                        border = BorderStroke(1.dp, AureonSecondary),
+                                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 2.dp),
+                                        modifier = Modifier.height(30.dp),
+                                    ) { Text("Brand", fontSize = 11.sp, color = AureonSecondary) }
+                                }
+                                if (acc.active) StatusPill(text = "Active", highlighted = true)
+                                if (canDirectOrCloudIg && acc.igUserId.isNotBlank()) {
+                                    IconButton(
+                                        onClick = { vm.removeInstagramAccount(acc.igUserId, acc.username) },
+                                        modifier = Modifier.size(32.dp),
+                                    ) {
+                                        Icon(AppIcons.Trash, contentDescription = "Remove", tint = AureonMuted, modifier = Modifier.size(16.dp))
+                                    }
                                 }
                             }
                         }
@@ -491,6 +511,17 @@ private fun InstagramAccountsModal(ui: AppUiState, vm: MainViewModel, onDismiss:
                 Text("Paste Token Manually", color = AureonMuted, fontSize = 12.sp)
             }
         }
+    }
+
+    editingBrandAccount?.let { acc ->
+        IgBrandProfileDialog(
+            account = acc,
+            onSave = { prof ->
+                vm.saveIgBrandProfile(acc.igUserId, acc.username, prof)
+                editingBrandAccount = null
+            },
+            onDismiss = { editingBrandAccount = null },
+        )
     }
 
     if (showSetupIgOAuth) {
@@ -596,6 +627,153 @@ private fun InstagramAccountsModal(ui: AppUiState, vm: MainViewModel, onDismiss:
             },
         )
     }
+}
+
+@Composable
+private fun IgBrandProfileDialog(
+    account: IgAccountItem,
+    onSave: (IgBrandProfile) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val init = account.brandProfile ?: IgBrandProfile(
+        brandName = account.username,
+        watermarkText = "@${account.username}",
+    )
+    var brandName by remember(account.igUserId) { mutableStateOf(init.brandName.ifBlank { account.username }) }
+    var niche by remember(account.igUserId) { mutableStateOf(init.niche) }
+    var visualStyle by remember(account.igUserId) { mutableStateOf(init.visualStyle) }
+    var videoBrandNote by remember(account.igUserId) { mutableStateOf(init.videoBrandNote) }
+    var hashtags by remember(account.igUserId) { mutableStateOf(init.hashtags) }
+    var watermarkEnabled by remember(account.igUserId) { mutableStateOf(init.watermarkEnabled) }
+    var watermarkText by remember(account.igUserId) { mutableStateOf(init.watermarkText.ifBlank { "@${account.username}" }) }
+    var watermarkPosition by remember(account.igUserId) { mutableStateOf(init.watermarkPosition.ifBlank { "bottom-right" }) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = AureonSurface,
+        title = {
+            Text(
+                text = "Branding · @${account.username}",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 16.sp,
+                color = AureonText,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "Applied automatically to Pixii AI Carousel/Reel prompts, media watermarks, captions, and hashtags when generating for @${account.username}.",
+                    color = AureonMuted,
+                    fontSize = 11.5.sp,
+                )
+                OutlinedTextField(
+                    value = brandName,
+                    onValueChange = { brandName = it },
+                    label = { Text("Brand Display Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = niche,
+                    onValueChange = { niche = it },
+                    label = { Text("Page Niche / Audience") },
+                    placeholder = { Text("e.g. Smart Home & Tech Gadgets") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = visualStyle,
+                    onValueChange = { visualStyle = it },
+                    label = { Text("Pixii Visual Style (Carousels)") },
+                    placeholder = { Text("e.g. Clean studio white, crisp cobalt accents") },
+                    minLines = 2,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = videoBrandNote,
+                    onValueChange = { videoBrandNote = it },
+                    label = { Text("10s Reel Video Style Note") },
+                    placeholder = { Text("e.g. Energetic creator voiceover") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = hashtags,
+                    onValueChange = { hashtags = it },
+                    label = { Text("Page Brand Hashtags") },
+                    placeholder = { Text("#${account.username.lowercase()} #amazonfinds") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                HorizontalDivider(color = AureonLine)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Carousel & Reel Watermark", color = AureonText, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                        Text("Stamps @handle pill onto generated posts & reels", color = AureonMuted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = watermarkEnabled,
+                        onCheckedChange = { watermarkEnabled = it },
+                        colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = AureonSecondary),
+                    )
+                }
+                if (watermarkEnabled) {
+                    OutlinedTextField(
+                        value = watermarkText,
+                        onValueChange = { watermarkText = it },
+                        label = { Text("Watermark Label") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf("bottom-right", "bottom-left", "top-right", "top-left").forEach { pos ->
+                            FilterChip(
+                                selected = watermarkPosition == pos,
+                                onClick = { watermarkPosition = pos },
+                                label = { Text(pos, fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AureonSecondarySoft,
+                                    selectedLabelColor = AureonSecondary,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onSave(
+                        IgBrandProfile(
+                            brandName = brandName.ifBlank { account.username },
+                            niche = niche,
+                            visualStyle = visualStyle,
+                            watermarkText = watermarkText.ifBlank { "@${account.username}" },
+                            watermarkEnabled = watermarkEnabled,
+                            watermarkPosition = watermarkPosition,
+                            videoBrandNote = videoBrandNote,
+                            hashtags = hashtags,
+                        ),
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = AureonPrimary, contentColor = Color.White),
+            ) { Text("Save Branding") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = AureonMuted) }
+        },
+    )
 }
 
 @Composable

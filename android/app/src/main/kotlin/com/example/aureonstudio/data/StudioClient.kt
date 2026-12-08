@@ -771,6 +771,8 @@ class StudioClient {
         prompt: String,
         concurrency: Int,
         cloudDirect: Boolean = false,
+        targetIgUserId: String? = null,
+        targetUsername: String? = null,
     ): String = withContext(Dispatchers.IO) {
         val body = JSONObject()
             .put("asins", JSONArray(asins))
@@ -778,6 +780,8 @@ class StudioClient {
             .put("prompt", prompt)
             .put("concurrency", concurrency)
             .put("autoVerify", true)
+        if (!targetIgUserId.isNullOrBlank()) body.put("targetIgUserId", targetIgUserId)
+        if (!targetUsername.isNullOrBlank()) body.put("targetUsername", targetUsername)
         val res = when {
             directUrl != null -> {
                 httpRequest("$directUrl/api/run", method = "POST", token = cfg.token, jsonBody = body, readTimeoutMs = 20_000)
@@ -791,10 +795,11 @@ class StudioClient {
             }
         }
         val enq = res.optJSONArray("enqueued")?.length() ?: asins.size
+        val targetSuffix = targetUsername?.takeIf { it.isNotBlank() }?.let { " for @$it" }.orEmpty()
         if (directUrl == null && cloudDirect) {
-            "Dispatched $enq ASIN(s) to GitHub Cloud Runner (${asins.joinToString(", ")})"
+            "Dispatched $enq ASIN(s)$targetSuffix to GitHub Cloud Runner (${asins.joinToString(", ")})"
         } else {
-            "Started $enq generation job(s) (${asins.joinToString(", ")})"
+            "Started $enq generation job(s)$targetSuffix (${asins.joinToString(", ")})"
         }
     }
 
@@ -892,6 +897,51 @@ class StudioClient {
                 callBridge(cfg, "ig_select", body)
             }
         }
+
+    suspend fun saveIgBrandProfile(
+        cfg: ConnConfig,
+        directUrl: String?,
+        igUserId: String,
+        profile: IgBrandProfile,
+        cloudDirect: Boolean = false,
+    ) = withContext(Dispatchers.IO) {
+        val body = JSONObject()
+            .put("igUserId", igUserId)
+            .put("brandName", profile.brandName.trim())
+            .put("niche", profile.niche.trim())
+            .put("visualStyle", profile.visualStyle.trim())
+            .put("watermarkText", profile.watermarkText.trim())
+            .put("watermarkEnabled", profile.watermarkEnabled)
+            .put("watermarkPosition", profile.watermarkPosition)
+            .put("videoBrandNote", profile.videoBrandNote.trim())
+            .put("hashtags", profile.hashtags.trim())
+        val base = directOrCloudBase(cfg, directUrl, cloudDirect)
+        if (base != null) {
+            httpRequest("$base/api/instagram/accounts/branding", method = "POST", token = cfg.token, jsonBody = body)
+        } else {
+            callBridge(cfg, "ig_branding", body)
+        }
+    }
+
+    suspend fun assignRunAccount(
+        cfg: ConnConfig,
+        directUrl: String?,
+        runId: String,
+        igUserId: String,
+        targetUsername: String,
+        cloudDirect: Boolean = false,
+    ) = withContext(Dispatchers.IO) {
+        val body = JSONObject()
+            .put("runId", runId)
+            .put("igUserId", igUserId)
+            .put("targetAccount", targetUsername)
+        val base = directOrCloudBase(cfg, directUrl, cloudDirect)
+        if (base != null) {
+            httpRequest("$base/api/runs/assign", method = "POST", token = cfg.token, jsonBody = body)
+        } else {
+            callBridge(cfg, "assign_run", body)
+        }
+    }
 
     suspend fun connectInstagramAccount(directUrl: String, token: String, igToken: String, igUserIdHint: String = ""): String =
         withContext(Dispatchers.IO) {
@@ -1202,6 +1252,9 @@ class StudioClient {
                         note = o.optString("note", ""),
                         fileCount = o.optInt("fileCount", 0),
                         accountLabel = o.optString("accountLabel").takeIf { it.isNotBlank() && it != "null" },
+                        targetIgUserId = o.optString("targetIgUserId").takeIf { it.isNotBlank() && it != "null" },
+                        targetUsername = o.optString("targetUsername").takeIf { it.isNotBlank() && it != "null" },
+                        brandName = o.optString("brandName").takeIf { it.isNotBlank() && it != "null" },
                         error = o.optString("error").takeIf { it.isNotBlank() && it != "null" },
                         steps = parsedSteps,
                         startedAt = o.optString("startedAt").takeIf { it.isNotBlank() && it != "null" },
@@ -1272,12 +1325,29 @@ class StudioClient {
                 val o = arr.optJSONObject(i) ?: continue
                 val id = o.optString("igUserId", "")
                 if (id.isBlank()) continue
+                val username = o.optString("username", "instagram")
+                val bp = o.optJSONObject("brandProfile")
+                val profile = if (bp != null) {
+                    IgBrandProfile(
+                        brandName = bp.optString("brandName", username),
+                        niche = bp.optString("niche", ""),
+                        visualStyle = bp.optString("visualStyle", ""),
+                        watermarkText = bp.optString("watermarkText", "@$username"),
+                        watermarkEnabled = bp.optBoolean("watermarkEnabled", true),
+                        watermarkPosition = bp.optString("watermarkPosition", "bottom-right").ifBlank { "bottom-right" },
+                        videoBrandNote = bp.optString("videoBrandNote", ""),
+                        hashtags = bp.optString("hashtags", ""),
+                    )
+                } else {
+                    IgBrandProfile(brandName = username, watermarkText = "@$username")
+                }
                 add(
                     IgAccountItem(
                         igUserId = id,
-                        username = o.optString("username", "instagram"),
+                        username = username,
                         loginType = o.optString("loginType", "instagram"),
                         active = o.optBoolean("active", false),
+                        brandProfile = profile,
                     ),
                 )
             }
@@ -1323,15 +1393,30 @@ class StudioClient {
                 var reelPub = false
                 var lastPermalink: String? = null
                 var lastCap: String? = null
-                if (pubArr != null) {
-                    for (j in 0 until pubArr.length()) {
-                        val p = pubArr.optJSONObject(j) ?: continue
-                        if (p.optString("mode") == "carousel") carPub = true
-                        if (p.optString("mode") == "reel") reelPub = true
-                        val link = p.optString("permalink").takeIf { it.isNotBlank() && it != "null" }
-                        if (link != null) lastPermalink = link
-                        val cap = p.optString("caption").takeIf { it.isNotBlank() && it != "null" }
-                        if (cap != null) lastCap = cap
+                val pubEntries = buildList {
+                    if (pubArr != null) {
+                        for (j in 0 until pubArr.length()) {
+                            val p = pubArr.optJSONObject(j) ?: continue
+                            val mode = p.optString("mode")
+                            if (mode == "carousel") carPub = true
+                            if (mode == "reel") reelPub = true
+                            val link = p.optString("permalink").takeIf { it.isNotBlank() && it != "null" }
+                            if (link != null) lastPermalink = link
+                            val cap = p.optString("caption").takeIf { it.isNotBlank() && it != "null" }
+                            if (cap != null) lastCap = cap
+                            val uname = p.optString("username", "").trim().removePrefix("@")
+                            if (uname.isNotBlank() && uname != "null") {
+                                add(
+                                    PublishedPostItem(
+                                        mode = mode.ifBlank { "carousel" },
+                                        username = uname,
+                                        igUserId = p.optString("igUserId").takeIf { it.isNotBlank() && it != "null" },
+                                        permalink = link,
+                                        publishedAt = p.optString("publishedAt").takeIf { it.isNotBlank() && it != "null" },
+                                    ),
+                                )
+                            }
+                        }
                     }
                 }
                 add(
@@ -1348,6 +1433,12 @@ class StudioClient {
                         carouselPublished = carPub,
                         reelPublished = reelPub,
                         permalink = lastPermalink,
+                        targetIgUserId = o.optString("targetIgUserId").takeIf { it.isNotBlank() && it != "null" },
+                        targetUsername = o.optString("targetUsername").takeIf { it.isNotBlank() && it != "null" }?.removePrefix("@"),
+                        brandName = o.optString("brandName").takeIf { it.isNotBlank() && it != "null" },
+                        watermarkApplied = o.optBoolean("watermarkApplied", false),
+                        watermarkedFor = o.optString("watermarkedFor").takeIf { it.isNotBlank() && it != "null" },
+                        publishedEntries = pubEntries,
                     ),
                 )
             }

@@ -20,6 +20,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.aureonstudio.data.IgAccountItem
+import com.example.aureonstudio.data.IgBrandProfile
 import com.example.aureonstudio.data.JobItem
 import com.example.aureonstudio.data.PublishJobItem
 import com.example.aureonstudio.data.StudioClient
@@ -35,6 +37,51 @@ fun StudioTab(ui: AppUiState, vm: MainViewModel) {
     var country by remember { mutableStateOf("IN") }
     var concurrency by remember { mutableStateOf(3) }
     var promptText by remember { mutableStateOf("") }
+
+    val igAccountsList = remember(ui.overview.igAccounts, ui.overview.igConnected, ui.overview.igUsername, ui.overview.igUserId) {
+        if (ui.overview.igAccounts.isNotEmpty()) {
+            ui.overview.igAccounts
+        } else if (ui.overview.igConnected && !ui.overview.igUsername.isNullOrBlank()) {
+            listOf(
+                IgAccountItem(
+                    igUserId = ui.overview.igUserId.orEmpty(),
+                    username = ui.overview.igUsername,
+                    loginType = "instagram",
+                    active = true,
+                    brandProfile = IgBrandProfile(brandName = ui.overview.igUsername, watermarkText = "@${ui.overview.igUsername}"),
+                ),
+            )
+        } else {
+            emptyList()
+        }
+    }
+    var selectedIgId by remember(igAccountsList) {
+        mutableStateOf(
+            igAccountsList.firstOrNull { it.active }?.igUserId
+                ?: igAccountsList.firstOrNull()?.igUserId
+                ?: ui.overview.igUserId.orEmpty(),
+        )
+    }
+    val selectedIg = igAccountsList.firstOrNull { it.igUserId == selectedIgId }
+        ?: igAccountsList.firstOrNull { it.active }
+        ?: igAccountsList.firstOrNull()
+
+    val enteredAsins = remember(asinText) {
+        asinText.split(Regex("[\\s,;]+")).map { it.trim().uppercase() }.filter { it.length >= 8 }
+    }
+    val crossPageConflicts = remember(enteredAsins, ui.overview.runs, selectedIg?.igUserId, selectedIg?.username) {
+        if (selectedIg == null || enteredAsins.isEmpty()) emptyList()
+        else enteredAsins.mapNotNull { code ->
+            val conflictRun = ui.overview.runs.firstOrNull { run ->
+                run.asin.equals(code, ignoreCase = true) && run.publishedEntries.any { pub ->
+                    (!pub.igUserId.isNullOrBlank() && selectedIg.igUserId.isNotBlank() && pub.igUserId != selectedIg.igUserId) ||
+                        (pub.username.isNotBlank() && !pub.username.equals(selectedIg.username, ignoreCase = true))
+                }
+            }
+            val ownerName = conflictRun?.assignedUsername
+            if (ownerName != null) "$code -> @$ownerName" else null
+        }
+    }
 
     val runningJobs = ui.overview.jobs.filter { it.phase == "running" || it.phase == "queued" }
     val finishedJobs = ui.overview.jobs.filter { it.phase == "done" || it.phase == "error" }
@@ -111,6 +158,59 @@ fun StudioTab(ui: AppUiState, vm: MainViewModel) {
                     }
                 }
 
+                if (igAccountsList.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Target Instagram Page (1 Product = 1 Page):", color = AureonMuted, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            igAccountsList.forEach { acc ->
+                                val picked = selectedIg?.igUserId == acc.igUserId && selectedIg.username == acc.username
+                                FilterChip(
+                                    selected = picked,
+                                    onClick = { selectedIgId = acc.igUserId },
+                                    label = { Text("@${acc.username}", fontSize = 12.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = AureonSecondarySoft,
+                                        selectedLabelColor = AureonSecondary,
+                                    ),
+                                )
+                            }
+                        }
+                        selectedIg?.let { acc ->
+                            val bp = acc.brandProfile ?: IgBrandProfile(brandName = acc.username, watermarkText = "@${acc.username}")
+                            val wmText = if (bp.watermarkEnabled) {
+                                "${bp.watermarkText.ifBlank { "@${acc.username}" }} (${bp.watermarkPosition})"
+                            } else {
+                                "Watermark OFF"
+                            }
+                            Text(
+                                text = "Brand: ${bp.brandName.ifBlank { acc.username }} · $wmText${if (bp.niche.isNotBlank()) " · ${bp.niche}" else ""}",
+                                color = AureonMuted,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                }
+
+                if (crossPageConflicts.isNotEmpty()) {
+                    Surface(
+                        color = AureonSurfaceAlt,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, AureonPrimary),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "Already posted on another page: ${crossPageConflicts.joinToString(", ")} (1 product = 1 page).",
+                            color = AureonPrimary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        )
+                    }
+                }
+
                 OutlinedTextField(
                     value = promptText,
                     onValueChange = { promptText = it },
@@ -125,7 +225,14 @@ fun StudioTab(ui: AppUiState, vm: MainViewModel) {
 
                 Button(
                     onClick = {
-                        vm.generateAsins(asinText, country, promptText, concurrency)
+                        vm.generateAsins(
+                            asinText,
+                            country,
+                            promptText,
+                            concurrency,
+                            targetIgUserId = selectedIg?.igUserId?.ifBlank { null },
+                            targetUsername = selectedIg?.username?.ifBlank { null },
+                        )
                         asinText = ""
                     },
                     enabled = ui.overview.canOperateStudio && ui.busyAction == null,
@@ -249,6 +356,9 @@ private fun LiveJobCard(job: JobItem, nowMs: Long) {
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(job.asin, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = AureonText)
+                if (!job.targetUsername.isNullOrBlank()) {
+                    StatusPill(text = "@${job.targetUsername}", highlighted = false)
+                }
                 if (!job.accountLabel.isNullOrBlank()) {
                     Text(job.accountLabel, color = AureonMuted, fontSize = 11.5.sp)
                 }

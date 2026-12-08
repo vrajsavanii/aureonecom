@@ -10,6 +10,7 @@ import type { Env } from "../cloudflare.config";
 import {
   advanceCloudPublishJobs,
   applyCloudJobUpdate,
+  assignCloudRunAccount,
   buildCloudOverviewPayload,
   connectCloudIgToken,
   dispatchGithubGeneration,
@@ -23,6 +24,7 @@ import {
   loadCloudIgStore,
   loadCloudPixiiPool,
   mutateCloudPixiiPool,
+  normalizeCloudBrandProfile,
   publicIgAccountsSnapshot,
   publicPixiiPoolSnapshot,
   removeCloudIgAccount,
@@ -33,6 +35,7 @@ import {
   startCloudGDriveOAuth,
   startCloudIgOAuth,
   startCloudPublishJob,
+  updateCloudIgBrandProfile,
   upsertCloudRuns,
   upsertCloudTimingRecords,
   type CloudEnv,
@@ -572,11 +575,22 @@ export default {
         }
 
         if (request.method === "POST" && url.pathname === "/api/cloud/generate") {
-          const body = (await request.json().catch(() => ({}))) as { asins?: string[]; country?: string; prompt?: string };
+          const body = (await request.json().catch(() => ({}))) as {
+            asins?: string[];
+            country?: string;
+            prompt?: string;
+            targetIgUserId?: string;
+            targetUsername?: string;
+            targetAccount?: string;
+            allowCrossPost?: boolean;
+          };
           const out = await dispatchGithubGeneration(env.AUTODM_KV, env as CloudEnv, {
             asins: Array.isArray(body.asins) ? body.asins : [],
             country: body.country,
             prompt: body.prompt,
+            targetIgUserId: typeof body.targetIgUserId === "string" ? body.targetIgUserId : undefined,
+            targetUsername: typeof body.targetUsername === "string" ? body.targetUsername : typeof body.targetAccount === "string" ? body.targetAccount : undefined,
+            allowCrossPost: body.allowCrossPost === true,
           });
           return Response.json(out);
         }
@@ -609,9 +623,19 @@ export default {
           if (body.igAccounts && Array.isArray(body.igAccounts.accounts)) {
             const valid = body.igAccounts.accounts.filter((a) => a && a.igUserId && a.token);
             if (valid.length > 0) {
+              const existingStore = await loadCloudIgStore(env.AUTODM_KV, env as CloudEnv);
+              const mergedAccounts = valid.map((a) => {
+                const prev = existingStore.accounts.find((x) => x.igUserId === a.igUserId);
+                return {
+                  ...a,
+                  brandProfile: a.brandProfile
+                    ? normalizeCloudBrandProfile(a.brandProfile, a.username)
+                    : prev?.brandProfile ?? normalizeCloudBrandProfile(null, a.username),
+                };
+              });
               await env.AUTODM_KV.put(
                 "cloud:ig:accounts",
-                JSON.stringify({ activeIgUserId: body.igAccounts.activeIgUserId ?? valid[0].igUserId, accounts: valid }),
+                JSON.stringify({ activeIgUserId: body.igAccounts.activeIgUserId ?? mergedAccounts[0].igUserId, accounts: mergedAccounts }),
               );
             }
           }
@@ -623,11 +647,12 @@ export default {
         }
 
         if (request.method === "GET" && url.pathname === "/api/cloud/runner-bundle") {
-          const [pixiiPool, gdrive] = await Promise.all([
+          const [pixiiPool, gdrive, igAccounts] = await Promise.all([
             loadCloudPixiiPool(env.AUTODM_KV),
             getGDriveRunnerBundle(env.AUTODM_KV, env as CloudEnv),
+            publicIgAccountsSnapshot(env.AUTODM_KV, env as CloudEnv),
           ]);
-          return Response.json({ pixiiPool, gdrive });
+          return Response.json({ pixiiPool, gdrive, igAccounts });
         }
 
         if (request.method === "GET" && url.pathname === "/api/gdrive/status") {
@@ -718,6 +743,16 @@ export default {
         if (request.method === "POST" && url.pathname === "/api/instagram/accounts/select") {
           const body = (await request.json().catch(() => ({}))) as { igUserId?: string };
           return Response.json(await selectCloudIgAccount(env.AUTODM_KV, env as CloudEnv, String(body.igUserId ?? "")));
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/instagram/accounts/branding") {
+          const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+          return Response.json(await updateCloudIgBrandProfile(env.AUTODM_KV, env as CloudEnv, body));
+        }
+
+        if (request.method === "POST" && url.pathname === "/api/runs/assign") {
+          const body = (await request.json().catch(() => ({}))) as { runId?: string; igUserId?: string; targetAccount?: string };
+          return Response.json(await assignCloudRunAccount(env.AUTODM_KV, env as CloudEnv, body));
         }
 
         if (request.method === "POST" && url.pathname === "/api/instagram/disconnect") {

@@ -20,6 +20,7 @@ import {
   type PixiiAccount,
 } from "./accounts";
 import { amazonDomain, scrapeAsin } from "./amazon";
+import { normalizeBrandProfile, type IgBrandProfile } from "./branding";
 import { readSessionJson, type SyncedMediaItem, type SyncedRunRecord } from "./cloud-sync";
 import { loadConfig } from "./config";
 import { mapWithConcurrency } from "./instagram";
@@ -34,6 +35,14 @@ type CloudJobStep = { id: string; label: string; state: "pending" | "active" | "
 
 type RunnerBundle = {
   gdrive?: Partial<GDriveConfig> | null;
+  igAccounts?: {
+    activeIgUserId?: string | null;
+    accounts?: Array<{
+      igUserId: string;
+      username: string;
+      brandProfile?: Partial<IgBrandProfile> | null;
+    }>;
+  };
   pixiiPool?: {
     rotateAfterNewGeneration?: boolean;
     cursor?: number;
@@ -204,6 +213,13 @@ async function uploadGeneratedRun(
   carousels: string[],
   reels: string[],
   gdrive?: Partial<GDriveConfig> | null,
+  brandingMeta?: {
+    targetIgUserId?: string | null;
+    targetUsername?: string | null;
+    brandName?: string | null;
+    watermarkApplied?: boolean;
+    watermarkedFor?: string | null;
+  },
 ): Promise<SyncedRunRecord> {
   const runId = `${asin}/${generationId}`;
   const outCarousels: SyncedMediaItem[] = [];
@@ -247,6 +263,11 @@ async function uploadGeneratedRun(
     generationId,
     item: itemTitle,
     savedAt: new Date().toISOString(),
+    targetIgUserId: brandingMeta?.targetIgUserId ?? null,
+    targetUsername: brandingMeta?.targetUsername ?? null,
+    brandName: brandingMeta?.brandName ?? null,
+    watermarkApplied: brandingMeta?.watermarkApplied === true,
+    watermarkedFor: brandingMeta?.watermarkedFor ?? null,
     carousels: outCarousels,
     reels: outReels,
     published: [],
@@ -284,6 +305,30 @@ async function main() {
 
   const bundle = await fetchRunnerBundle(wCfg);
   const sessionMap = hydrateLocalPoolFromBundle(bundle);
+
+  const reqTargetIgId = (process.env.TARGET_IG_USER_ID || "").trim();
+  const reqTargetUsername = (process.env.TARGET_USERNAME || "").trim().replace(/^@+/, "");
+  const bundleAccounts = bundle.igAccounts?.accounts ?? [];
+  const matchedIg =
+    (reqTargetIgId ? bundleAccounts.find((a) => a.igUserId === reqTargetIgId) : undefined) ??
+    (reqTargetUsername ? bundleAccounts.find((a) => a.username.toLowerCase() === reqTargetUsername.toLowerCase()) : undefined) ??
+    (!reqTargetIgId && !reqTargetUsername && bundle.igAccounts?.activeIgUserId
+      ? bundleAccounts.find((a) => a.igUserId === bundle.igAccounts?.activeIgUserId)
+      : undefined) ??
+    (!reqTargetIgId && !reqTargetUsername ? bundleAccounts[0] : undefined);
+
+  const targetIgUserId = matchedIg?.igUserId || reqTargetIgId || null;
+  const targetUsername = matchedIg?.username || reqTargetUsername || null;
+  const targetBrandProfile =
+    targetIgUserId || targetUsername || matchedIg?.brandProfile
+      ? normalizeBrandProfile(matchedIg?.brandProfile, targetUsername)
+      : null;
+
+  if (targetUsername) {
+    console.log(
+      `  · target page: @${targetUsername}${targetBrandProfile?.watermarkEnabled ? ` (watermark "${targetBrandProfile.watermarkText}")` : ""}`,
+    );
+  }
 
   const siteCfg = loadConfig();
   if (/^[A-Z]{2}$/.test(country)) siteCfg.country = country;
@@ -389,7 +434,11 @@ async function main() {
       let context: Awaited<ReturnType<typeof launch>> | null = null;
       try {
         context = await launch(false, 1440, 900, profileDir);
-        const result = await generateOne(context, siteCfg, asin, OUT_ROOT, false, prompt, onProgress, account);
+        const result = await generateOne(context, siteCfg, asin, OUT_ROOT, false, prompt, onProgress, account, {
+          targetIgUserId,
+          targetUsername,
+          brandProfile: targetBrandProfile,
+        });
         await extendContextCookies25Years(context, profileDir);
         await context.close();
         context = null;
@@ -411,6 +460,13 @@ async function main() {
           result.carousels,
           result.reels,
           bundle.gdrive,
+          {
+            targetIgUserId: result.targetIgUserId ?? targetIgUserId,
+            targetUsername: result.targetUsername ?? targetUsername,
+            brandName: result.brandName ?? targetBrandProfile?.brandName ?? null,
+            watermarkApplied: result.watermarkApplied === true,
+            watermarkedFor: result.watermarkedFor ?? null,
+          },
         );
 
         if (account) {

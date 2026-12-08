@@ -1782,6 +1782,66 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
         body: JSON.stringify({}),
       });
       expect(igSelBad.status).toBe(400);
+
+      // Seed 2 IG accounts in ig-accounts.local.json and verify branding, run assignment & 1-product-1-page lock on PC server
+      await writeFile(
+        path.join(crudBox, "ig-accounts.local.json"),
+        JSON.stringify({
+          activeIgUserId: "ig_e2e_1",
+          accounts: [
+            { igUserId: "ig_e2e_1", username: "alpha_shop", token: "EAA_ALPHA", loginType: "facebook", addedAt: "2026-12-09T00:00:00.000Z" },
+            { igUserId: "ig_e2e_2", username: "beta_shop", token: "EAA_BETA", loginType: "facebook", addedAt: "2026-12-09T00:00:00.000Z" },
+          ],
+        }),
+      );
+      const brandUpdRes = await fetch(`${base}/api/instagram/accounts/branding`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          igUserId: "ig_e2e_2",
+          brandName: "Beta Shop Studio",
+          niche: "Kitchen Finds",
+          watermarkText: "@beta_shop",
+          watermarkPosition: "bottom-left",
+          hashtags: "#betashop #kitchendecor",
+        }),
+      });
+      expect(brandUpdRes.status).toBe(200);
+      const brandUpdJson = await brandUpdRes.json();
+      expect(brandUpdJson.brandProfile?.brandName).toBe("Beta Shop Studio");
+      expect(brandUpdJson.brandProfile?.watermarkPosition).toBe("bottom-left");
+
+      const capBetaRes = await fetch(`${base}/api/caption`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ asin: "B0CRUD0001", product: "Smart Mini Sealer", mode: "carousel", useApify: false, igUserId: "ig_e2e_2" }),
+      });
+      expect(capBetaRes.status).toBe(200);
+      const capBetaJson = await capBetaRes.json();
+      expect(capBetaJson.text).toContain("#betashop");
+
+      const runAssignDir = path.join(crudBox, "out", "B0PAGE0001", "20261209-010000");
+      await mkdir(path.join(runAssignDir, "carousels"), { recursive: true });
+      await writeFile(path.join(runAssignDir, "carousels", "01.png"), Buffer.from("89504e470d0a1a0a", "hex"));
+      await writeFile(path.join(runAssignDir, "meta.json"), JSON.stringify({ asin: "B0PAGE0001", generationId: "20261209-010000", savedAt: "2026-12-09T01:00:00.000Z" }));
+
+      const assignRes = await fetch(`${base}/api/runs/assign`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ runId: "B0PAGE0001/20261209-010000", igUserId: "ig_e2e_2" }),
+      });
+      expect(assignRes.status).toBe(200);
+      expect((await assignRes.json()).targetUsername).toBe("beta_shop");
+
+      const crossPubRes = await fetch(`${base}/api/instagram/publish`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ runId: "B0PAGE0001/20261209-010000", asin: "B0PAGE0001", mode: "carousel", files: ["carousels/01.png"], caption: "Test", igUserId: "ig_e2e_1", wait: false }),
+      });
+      expect(crossPubRes.status).toBe(409);
+      const crossPubJson = await crossPubRes.json();
+      expect(crossPubJson.error).toContain("locked to @beta_shop");
+
       const proxiedDenied = await fetch(`${base}/api/mobile/overview`, { headers: { "cf-connecting-ip": "8.8.8.8" } });
       expect(proxiedDenied.status).toBe(401);
       const healthRes = await fetch(`${base}/api/health`, { headers: { "cf-connecting-ip": "8.8.8.8" } });

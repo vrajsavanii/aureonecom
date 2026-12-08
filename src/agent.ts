@@ -91,6 +91,7 @@ export type AgentDeps = {
     concurrency?: number;
     autoVerify?: boolean;
     forceFresh?: boolean;
+    targetAccount?: string;
   }) => Promise<{
     queued: boolean;
     asin: string;
@@ -237,6 +238,7 @@ const AGENT_TOOLS: ToolSpec[] = [
         concurrency: { type: "number", description: "Max parallel workers (1–5, default 5)" },
         autoVerify: { type: "boolean", description: "Verify completed files and auto-rerun if images/reels are missing (default true)" },
         forceFresh: { type: "boolean", description: "Force a fresh full generation instead of opening Recent Work" },
+        targetAccount: { type: "string", description: "Optional target Instagram @username or igUserId for per-page branding & watermark" },
       },
       required: [],
     },
@@ -523,6 +525,7 @@ export async function executeAgentTool(
         const single = args.asin ? normalizeAsin(args.asin) : "";
         const asins = [...new Set([...rawList, ...(single ? [single] : [])])];
         if (asins.length === 0) throw new Error("Provide at least one 10-character Amazon ASIN");
+        const targetAccount = typeof args.targetAccount === "string" && args.targetAccount.trim() ? args.targetAccount.trim() : undefined;
         const res = await deps.startGeneration({
           asin: asins[0],
           ...(asins.length > 1 ? { asins } : {}),
@@ -531,6 +534,7 @@ export async function executeAgentTool(
           ...(typeof args.concurrency === "number" ? { concurrency: args.concurrency } : {}),
           ...(typeof args.autoVerify === "boolean" ? { autoVerify: args.autoVerify } : {}),
           ...(typeof args.forceFresh === "boolean" ? { forceFresh: args.forceFresh } : {}),
+          ...(targetAccount ? { targetAccount } : {}),
         });
         const label = res.queuedAsins && res.queuedAsins.length > 1 ? res.queuedAsins.join(", ") : res.asin;
         return {
@@ -949,9 +953,14 @@ async function runDeterministicFallback(
     }
 
     if (wantsGen) {
+      const targetMatch = /(?:^|\s)@([A-Za-z0-9._]{2,40})\b/.exec(trimmed);
+      const targetAccount = targetMatch ? targetMatch[1] : undefined;
       const r = await executeAgentTool(
         "start_generation",
-        allAsins.length > 1 ? { asin: allAsins[0], asins: allAsins } : { asin },
+        {
+          ...(allAsins.length > 1 ? { asin: allAsins[0], asins: allAsins } : { asin }),
+          ...(targetAccount ? { targetAccount } : {}),
+        },
         deps,
       );
       actions.push({ tool: "start_generation", summary: r.summary, ok: r.ok });

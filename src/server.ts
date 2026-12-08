@@ -33,6 +33,7 @@ import {
   updateAccount,
 } from "./accounts";
 import { configProblems, loadConfig, saveConfig, type SiteConfig } from "./config";
+import { normalizeBrandProfile, type IgBrandProfile } from "./branding";
 import {
   asinFolderName,
   dedupeAsinGenerations,
@@ -165,6 +166,9 @@ export type GenerationJob = {
   asin: string;
   country: string;
   prompt: string;
+  targetIgUserId: string | null;
+  targetUsername: string | null;
+  brandName: string | null;
   phase: "queued" | "running" | "done" | "error";
   accountId: string | null;
   accountLabel: string | null;
@@ -314,6 +318,9 @@ function toPublicJob(job: GenerationJob, stats = computeLocalTimingStats()) {
     accountId: job.accountId,
     accountLabel: job.accountLabel,
     accountEmail: job.accountEmail,
+    targetIgUserId: job.targetIgUserId,
+    targetUsername: job.targetUsername,
+    brandName: job.brandName,
     steps: job.steps,
     note: job.note,
     startedAt: job.startedAt,
@@ -502,6 +509,7 @@ type PublishedEntry = {
   publishedAt: string;
   mode: "carousel" | "reel";
   username: string;
+  igUserId?: string;
   mediaId: string;
   permalink: string | null;
   files: string[];
@@ -527,6 +535,11 @@ type RunInfo = {
   prompt: string | null;
   savedAt: string | null;
   site: string | null;
+  targetIgUserId: string | null;
+  targetUsername: string | null;
+  brandName: string | null;
+  watermarkApplied: boolean;
+  watermarkedFor: string | null;
   carousels: FileInfo[];
   reels: FileInfo[];
   files: FileInfo[];
@@ -549,6 +562,8 @@ type AsinLibraryEntry = {
     reels: FileInfo[];
     published: PublishedEntry[];
     verification: RunVerification;
+    targetIgUserId?: string | null;
+    targetUsername?: string | null;
   }>;
 };
 
@@ -662,6 +677,17 @@ async function readGenerationRun(
       ? meta.generationId.trim()
       : fallbackGenId ?? (/^(\d{8}-\d{6})/.exec(path.basename(dir))?.[1] || path.basename(dir));
 
+  const published = await readPublished(dir);
+  const firstPub = published[0];
+  const targetIgUserId =
+    typeof meta.targetIgUserId === "string" && meta.targetIgUserId.trim()
+      ? meta.targetIgUserId.trim()
+      : firstPub?.igUserId ?? null;
+  const targetUsername =
+    typeof meta.targetUsername === "string" && meta.targetUsername.trim()
+      ? meta.targetUsername.trim().replace(/^@+/, "")
+      : firstPub?.username?.replace(/^@+/, "") ?? null;
+
   return {
     id,
     asin,
@@ -670,10 +696,15 @@ async function readGenerationRun(
     prompt: typeof meta.prompt === "string" ? meta.prompt : null,
     savedAt: typeof meta.savedAt === "string" ? meta.savedAt : null,
     site: typeof meta.site === "string" ? meta.site : null,
+    targetIgUserId,
+    targetUsername,
+    brandName: typeof meta.brandName === "string" && meta.brandName.trim() ? meta.brandName.trim() : null,
+    watermarkApplied: meta.watermarkApplied === true,
+    watermarkedFor: typeof meta.watermarkedFor === "string" && meta.watermarkedFor.trim() ? meta.watermarkedFor.trim() : null,
     carousels,
     reels,
     files,
-    published: await readPublished(dir),
+    published,
     verification: await verifyRunCompleteness(dir, cfg),
   };
 }
@@ -752,6 +783,8 @@ function buildLibrary(runs: RunInfo[]): AsinLibraryEntry[] {
       reels: run.reels,
       published: run.published,
       verification: run.verification,
+      ...(run.targetIgUserId ? { targetIgUserId: run.targetIgUserId } : {}),
+      ...(run.targetUsername ? { targetUsername: run.targetUsername } : {}),
     });
   }
   return [...byAsin.values()];
@@ -905,6 +938,7 @@ type StoredIgAccount = {
   token: string;
   loginType: "facebook" | "instagram";
   addedAt: string;
+  brandProfile?: Partial<IgBrandProfile> | null;
 };
 
 type IgAccountsStore = {
@@ -933,19 +967,25 @@ function saveIgAccountsStore(store: IgAccountsStore) {
 }
 
 function upsertStoredIgAccounts(
-  entries: Array<{ igUserId: string; username: string; token: string }>,
+  entries: Array<{ igUserId: string; username: string; token: string; brandProfile?: Partial<IgBrandProfile> | null }>,
   activeIgUserId?: string,
 ) {
   const store = loadIgAccountsStore();
   for (const e of entries) {
     const loginType: "facebook" | "instagram" = e.token.startsWith("IG") ? "instagram" : "facebook";
     const idx = store.accounts.findIndex((a) => a.igUserId === e.igUserId);
+    const prevBrand = idx >= 0 ? store.accounts[idx].brandProfile : undefined;
     const record: StoredIgAccount = {
       igUserId: e.igUserId,
       username: e.username,
       token: e.token,
       loginType,
       addedAt: idx >= 0 ? store.accounts[idx].addedAt : new Date().toISOString(),
+      brandProfile: e.brandProfile
+        ? normalizeBrandProfile(e.brandProfile, e.username)
+        : prevBrand
+          ? normalizeBrandProfile(prevBrand, e.username)
+          : normalizeBrandProfile(null, e.username),
     };
     if (idx >= 0) store.accounts[idx] = record;
     else store.accounts.push(record);
@@ -968,6 +1008,7 @@ async function igAccountsSnapshot(currentIg?: IgStatus) {
       token: envToken,
       loginType: envToken.startsWith("IG") ? "instagram" : "facebook",
       addedAt: new Date().toISOString(),
+      brandProfile: normalizeBrandProfile(null, status.username || brandName()),
     });
   }
   const activeId = status.igUserId || store.activeIgUserId || merged[0]?.igUserId || null;
@@ -979,31 +1020,181 @@ async function igAccountsSnapshot(currentIg?: IgStatus) {
       loginType: a.loginType,
       active: Boolean(activeId && a.igUserId === activeId),
       addedAt: a.addedAt,
+      brandProfile: normalizeBrandProfile(a.brandProfile, a.username),
     })),
   };
 }
 
-function resolveIgCredentials(target?: string | null): { token: string; igUserId: string | undefined } {
+function resolveIgCredentials(target?: string | null): {
+  token: string;
+  igUserId: string | undefined;
+  username: string | null;
+  brandProfile: IgBrandProfile;
+} {
   const q = (target ?? "").trim().replace(/^@/, "");
   const store = loadIgAccountsStore();
   if (q) {
     const match = store.accounts.find(
       (a) => a.igUserId === q || a.username.toLowerCase() === q.toLowerCase(),
     );
-    if (match) return { token: match.token, igUserId: match.igUserId };
+    if (match) {
+      return {
+        token: match.token,
+        igUserId: match.igUserId,
+        username: match.username,
+        brandProfile: normalizeBrandProfile(match.brandProfile, match.username),
+      };
+    }
     const envToken = (process.env.META_ACCESS_TOKEN ?? "").trim();
     const envId = (process.env.META_IG_USER_ID ?? "").trim();
-    if (envToken && (q === envId || (igCache?.status.username ?? "").toLowerCase() === q.toLowerCase())) {
-      return { token: envToken, igUserId: envId || undefined };
+    const cachedUser = (igCache?.status.username ?? "").trim();
+    if (envToken && (q === envId || cachedUser.toLowerCase() === q.toLowerCase())) {
+      const uname = cachedUser || brandName();
+      return {
+        token: envToken,
+        igUserId: envId || undefined,
+        username: uname,
+        brandProfile: normalizeBrandProfile(null, uname),
+      };
     }
     throw new HttpError(400, `Instagram account "${target}" is not connected — check Settings -> Instagram Accounts.`);
   }
+  const activeId = (process.env.META_IG_USER_ID ?? "").trim() || store.activeIgUserId || "";
+  const storedActive = store.accounts.find((a) => a.igUserId === activeId) ?? store.accounts[0];
   const envToken = (process.env.META_ACCESS_TOKEN ?? "").trim();
   const envId = (process.env.META_IG_USER_ID ?? "").trim();
-  if (envToken) return { token: envToken, igUserId: envId || undefined };
-  const fallback = store.accounts.find((a) => a.igUserId === store.activeIgUserId) ?? store.accounts[0];
-  if (fallback) return { token: fallback.token, igUserId: fallback.igUserId };
+  if (storedActive && (!envId || storedActive.igUserId === envId)) {
+    return {
+      token: envToken || storedActive.token,
+      igUserId: envId || storedActive.igUserId,
+      username: storedActive.username,
+      brandProfile: normalizeBrandProfile(storedActive.brandProfile, storedActive.username),
+    };
+  }
+  if (envToken) {
+    const uname = (igCache?.status.username ?? "").trim() || storedActive?.username || brandName();
+    return {
+      token: envToken,
+      igUserId: envId || undefined,
+      username: uname,
+      brandProfile: normalizeBrandProfile(storedActive?.brandProfile, uname),
+    };
+  }
+  if (storedActive) {
+    return {
+      token: storedActive.token,
+      igUserId: storedActive.igUserId,
+      username: storedActive.username,
+      brandProfile: normalizeBrandProfile(storedActive.brandProfile, storedActive.username),
+    };
+  }
   throw new HttpError(400, "Connect an Instagram account first");
+}
+
+function tryResolveOptionalIgTarget(target?: string | null): {
+  igUserId: string | null;
+  username: string | null;
+  brandProfile: IgBrandProfile | null;
+} {
+  const clean = (target ?? "").trim();
+  try {
+    const c = resolveIgCredentials(clean || undefined);
+    return { igUserId: c.igUserId ?? null, username: c.username, brandProfile: c.brandProfile };
+  } catch (err) {
+    if (clean) throw err;
+    return { igUserId: null, username: null, brandProfile: null };
+  }
+}
+
+function sameLocalIgPage(
+  a?: { igUserId?: string | null; username?: string | null },
+  b?: { igUserId?: string | null; username?: string | null },
+): boolean {
+  const idA = (a?.igUserId ?? "").trim();
+  const idB = (b?.igUserId ?? "").trim();
+  if (idA && idB) return idA === idB;
+  const uA = (a?.username ?? "").trim().replace(/^@+/, "").toLowerCase();
+  const uB = (b?.username ?? "").trim().replace(/^@+/, "").toLowerCase();
+  return Boolean(uA && uB && uA === uB);
+}
+
+function resolveLocalRunOwner(run: RunInfo): { igUserId: string | null; username: string | null } {
+  const pub = run.published?.[0];
+  if (pub) {
+    return {
+      igUserId: pub.igUserId ?? run.targetIgUserId ?? null,
+      username: pub.username ?? run.targetUsername ?? null,
+    };
+  }
+  return {
+    igUserId: run.targetIgUserId ?? null,
+    username: run.targetUsername ?? null,
+  };
+}
+
+function assertLocalExclusiveProductPage(
+  runs: RunInfo[],
+  asin: string,
+  targetRun: RunInfo | null,
+  target: { igUserId?: string | null; username?: string | null },
+  allowCrossPost = false,
+): void {
+  if (allowCrossPost || (!target.igUserId && !target.username)) return;
+  if (targetRun) {
+    const owner = resolveLocalRunOwner(targetRun);
+    if ((owner.igUserId || owner.username) && !sameLocalIgPage(owner, target)) {
+      const label = owner.username ? `@${owner.username}` : owner.igUserId;
+      throw new HttpError(409, `${asin} is locked to ${label} (1 product = 1 page). Publish to ${label} or reassign it first.`);
+    }
+  }
+  const cleanAsin = asin.trim().toUpperCase();
+  for (const r of runs) {
+    if (r.asin.trim().toUpperCase() !== cleanAsin) continue;
+    for (const p of r.published ?? []) {
+      const pAcc = { igUserId: p.igUserId ?? null, username: p.username ?? null };
+      if ((pAcc.igUserId || pAcc.username) && !sameLocalIgPage(pAcc, target)) {
+        const label = p.username ? `@${p.username}` : p.igUserId;
+        throw new HttpError(409, `${cleanAsin} was already published on ${label} (1 product = 1 page).`);
+      }
+    }
+  }
+}
+
+async function updateLocalIgBrandProfile(input: Record<string, unknown>) {
+  const q = String(input.igUserId ?? input.username ?? "").trim().replace(/^@+/, "");
+  const snap = await igAccountsSnapshot();
+  const targetMeta = q
+    ? snap.accounts.find((a) => a.igUserId === q || a.username.toLowerCase() === q.toLowerCase())
+    : snap.accounts.find((a) => a.active) ?? snap.accounts[0];
+  if (!targetMeta) throw new HttpError(404, "Instagram account not found");
+
+  const store = loadIgAccountsStore();
+  let idx = store.accounts.findIndex((a) => a.igUserId === targetMeta.igUserId);
+  if (idx < 0) {
+    const envToken = (process.env.META_ACCESS_TOKEN ?? "").trim();
+    if (!envToken) throw new HttpError(404, "Instagram account not found");
+    store.accounts.unshift({
+      igUserId: targetMeta.igUserId,
+      username: targetMeta.username,
+      token: envToken,
+      loginType: envToken.startsWith("IG") ? "instagram" : "facebook",
+      addedAt: new Date().toISOString(),
+    });
+    idx = 0;
+  }
+  const cur = store.accounts[idx];
+  const nextProfile = normalizeBrandProfile({ ...(cur.brandProfile ?? {}), ...input }, cur.username);
+  store.accounts[idx] = { ...cur, brandProfile: nextProfile };
+  saveIgAccountsStore(store);
+  broadcastState();
+  triggerBackgroundCloudSync();
+  return {
+    ok: true,
+    igUserId: cur.igUserId,
+    username: cur.username,
+    brandProfile: nextProfile,
+    igAccounts: await igAccountsSnapshot(),
+  };
 }
 
 function resolveSafeSubpath(baseDir: string, rel: string, minSegments = 1, maxSegments = 3): string | null {
@@ -1191,6 +1382,8 @@ async function executePublishJob(job: PublishJob) {
       count: job.files.length,
       mode: capMode,
       useApify: true,
+      igUserId: account.igUserId,
+      targetAccount: account.username,
     });
     job.caption = drafted.text.trim();
   }
@@ -1320,6 +1513,7 @@ async function executePublishJob(job: PublishJob) {
       publishedAt: new Date().toISOString(),
       mode: effectiveMode,
       username: account.username,
+      igUserId: account.igUserId,
       mediaId: result.mediaId,
       permalink: result.permalink,
       files: job.files,
@@ -1327,10 +1521,26 @@ async function executePublishJob(job: PublishJob) {
       ...(musicLabel ? { musicTitle: musicLabel, musicDelivery: music?.delivery ?? null } : {}),
     });
     await writeFile(path.join(job.runDir, "published.json"), `${JSON.stringify(history, null, 2)}\n`, "utf8").catch(() => {});
+
+    // Bind legacy neutral runs to the account that published them first
+    try {
+      const metaPath = path.join(job.runDir, "meta.json");
+      if (existsSync(metaPath)) {
+        const meta = JSON.parse(await readFile(metaPath, "utf8")) as Record<string, unknown>;
+        if (!meta.targetIgUserId && !meta.targetUsername) {
+          meta.targetIgUserId = account.igUserId;
+          meta.targetUsername = account.username;
+          await writeFile(metaPath, `${JSON.stringify(meta, null, 2)}\n`, "utf8").catch(() => {});
+        }
+      }
+    } catch {
+      // ignore meta update failure
+    }
   });
 
   broadcast("results");
-  if (effectiveMode === "reel" && job.autoDmEnabled) {
+  const activeAutoDmIgId = (process.env.META_IG_USER_ID ?? "").trim();
+  if (effectiveMode === "reel" && job.autoDmEnabled && (!activeAutoDmIgId || account.igUserId === activeAutoDmIgId)) {
     await autoEnableReelAutoDm({
       runDir: job.runDir,
       runId: job.runId,
@@ -1379,7 +1589,7 @@ function pumpPublishQueue() {
   }
 }
 
-function enqueuePublishJob(body: Record<string, unknown>): PublishJob {
+function enqueuePublishJob(body: Record<string, unknown>, runsSnapshot?: RunInfo[]): PublishJob {
   const runId = String(body.runId ?? "").trim();
   const names = Array.isArray(body.files) ? body.files.filter((f): f is string => typeof f === "string") : [];
   const caption = String(body.caption ?? "").trim();
@@ -1405,7 +1615,49 @@ function enqueuePublishJob(body: Record<string, unknown>): PublishJob {
     }
   }
   if (!caption && !autoCaption) throw new HttpError(400, "Add a caption before posting");
-  const creds = resolveIgCredentials(requestedIgUserId || requestedTarget);
+
+  let runOwnerId: string | null = null;
+  let runOwnerUsername: string | null = null;
+  const asin = String(body.asin ?? "").trim().toUpperCase() || extractAsinFromText(runId) || path.basename(path.dirname(runDir)) || runId;
+  if (runsSnapshot) {
+    const targetRun = runsSnapshot.find((r) => r.id === runId) ?? null;
+    if (targetRun) {
+      const owner = resolveLocalRunOwner(targetRun);
+      runOwnerId = owner.igUserId;
+      runOwnerUsername = owner.username;
+    }
+  } else {
+    try {
+      const metaPath = path.join(runDir, "meta.json");
+      if (existsSync(metaPath)) {
+        const meta = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+        if (typeof meta.targetIgUserId === "string" && meta.targetIgUserId.trim()) runOwnerId = meta.targetIgUserId.trim();
+        if (typeof meta.targetUsername === "string" && meta.targetUsername.trim()) runOwnerUsername = meta.targetUsername.trim().replace(/^@+/, "");
+      }
+      const pubPath = path.join(runDir, "published.json");
+      if (existsSync(pubPath)) {
+        const pub = JSON.parse(readFileSync(pubPath, "utf8")) as PublishedEntry[];
+        if (Array.isArray(pub) && pub[0]) {
+          if (pub[0].igUserId) runOwnerId = pub[0].igUserId;
+          if (pub[0].username) runOwnerUsername = pub[0].username;
+        }
+      }
+    } catch {
+      // ignore meta read errors
+    }
+  }
+
+  const creds = resolveIgCredentials(requestedIgUserId || requestedTarget || runOwnerId || runOwnerUsername);
+  if (runsSnapshot) {
+    const targetRun = runsSnapshot.find((r) => r.id === runId) ?? null;
+    assertLocalExclusiveProductPage(runsSnapshot, asin, targetRun, creds, body.allowCrossPost === true);
+  } else if (body.allowCrossPost !== true && (runOwnerId || runOwnerUsername)) {
+    const owner = { igUserId: runOwnerId, username: runOwnerUsername };
+    if (!sameLocalIgPage(owner, creds)) {
+      const label = runOwnerUsername ? `@${runOwnerUsername}` : runOwnerId;
+      throw new HttpError(409, `${asin} is locked to ${label} (1 product = 1 page). Publish to ${label} or reassign it first.`);
+    }
+  }
 
   const resolvedAccountKey = creds.igUserId || requestedIgUserId || requestedTarget || "default";
   const key = `${runId}:${mode}:${resolvedAccountKey}`;
@@ -1413,7 +1665,6 @@ function enqueuePublishJob(body: Record<string, unknown>): PublishJob {
     throw new HttpError(409, `${runId} (${mode}) is already queued or publishing`);
   }
 
-  const asin = String(body.asin ?? "").trim().toUpperCase() || extractAsinFromText(runId) || path.basename(path.dirname(runDir)) || runId;
   const job: PublishJob = {
     id: `pub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     runId,
@@ -1449,7 +1700,8 @@ function enqueuePublishJob(body: Record<string, unknown>): PublishJob {
 
 /** Queues & awaits a post publish to Instagram; supports concurrent parallel calls across ASINs & modes. */
 async function publishPost(body: Record<string, unknown>) {
-  const job = enqueuePublishJob(body);
+  const runsSnapshot = await listRuns().catch(() => undefined);
+  const job = enqueuePublishJob(body, runsSnapshot);
   const done = await waitForPublishJob(job.id);
   if (done.phase === "error") {
     throw new HttpError(500, done.error || "Instagram publish failed");
@@ -1488,7 +1740,8 @@ async function publishBatchQueue(params: {
   }
   resolveIgCredentials(params.targetAccount);
 
-  const library = buildLibrary(await listRuns());
+  const runsList = await listRuns();
+  const library = buildLibrary(runsList);
   const byRunId = new Map<string, { asin: string; carousels: FileInfo[]; reels: FileInfo[] }>();
   const latestByAsin = new Map<string, { runId: string; asin: string; carousels: FileInfo[]; reels: FileInfo[] }>();
   for (const entry of library) {
@@ -1565,6 +1818,7 @@ async function publishBatchQueue(params: {
       count: spec.files.length,
       mode: targetMode,
       useApify: spec.useApify,
+      ...(spec.targetAccount ? { targetAccount: spec.targetAccount } : {}),
     });
     return { ...spec, caption: cap.text };
   });
@@ -1580,7 +1834,7 @@ async function publishBatchQueue(params: {
         caption: spec.caption,
         music: spec.music,
         ...(spec.targetAccount ? { targetAccount: spec.targetAccount } : {}),
-      });
+      }, runsList);
       queuedJobs.push(job);
     } catch (err) {
       skipped.push({ asin: spec.asin, reason: (err as Error).message });
@@ -2027,10 +2281,31 @@ async function draftCaption(body: Record<string, unknown>) {
 
   if (!product && scraped?.summary?.title) product = scraped.summary.title;
 
+  const targetHint =
+    (typeof body.igUserId === "string" && body.igUserId.trim()) ||
+    (typeof body.targetAccount === "string" && body.targetAccount.trim()) ||
+    "";
+  let targetCreds = tryResolveOptionalIgTarget(targetHint || undefined);
+  if (!targetHint && runId) {
+    const runDir = resolveSafeSubpath(OUT_ROOT, runId, 1, 2);
+    if (runDir && existsSync(path.join(runDir, "meta.json"))) {
+      try {
+        const meta = JSON.parse(readFileSync(path.join(runDir, "meta.json"), "utf8")) as Record<string, unknown>;
+        const ownerHint = (typeof meta.targetIgUserId === "string" && meta.targetIgUserId) || (typeof meta.targetUsername === "string" && meta.targetUsername) || "";
+        if (ownerHint) targetCreds = tryResolveOptionalIgTarget(ownerHint);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  const explicitBrand = typeof body.brand === "string" ? body.brand.trim().replace(/^@+/, "") : "";
+  const resolvedBrand = explicitBrand || targetCreds.username || brandName();
+
   const caption = await writeCaption({
     asin: effectiveAsin,
     product,
-    brand: brandName(),
+    brand: resolvedBrand,
+    brandProfile: targetCreds.brandProfile,
     count,
     marketplace: market,
     mode,
@@ -2239,6 +2514,10 @@ async function runWorkerJob(job: GenerationJob, initialClaim: Extract<ClaimResul
 
       try {
         const ctx = await ensureContext(process.env.PIXII_HEADLESS !== "1", profileDir, active?.id ?? null);
+        const resolvedBrand =
+          job.targetIgUserId || job.targetUsername
+            ? tryResolveOptionalIgTarget(job.targetIgUserId || job.targetUsername).brandProfile
+            : null;
         const result = await generateOne(
           ctx,
           cfg,
@@ -2248,7 +2527,12 @@ async function runWorkerJob(job: GenerationJob, initialClaim: Extract<ClaimResul
           job.prompt,
           (e) => applyJobProgress(job, e),
           active,
-          { skipRecentWork: job.forceFresh || job.autoRerunUsed > 0 },
+          {
+            skipRecentWork: job.forceFresh || job.autoRerunUsed > 0,
+            targetIgUserId: job.targetIgUserId,
+            targetUsername: job.targetUsername,
+            brandProfile: resolvedBrand,
+          },
         );
         await extendContextCookies25Years(ctx, profileDir);
 
@@ -2463,12 +2747,32 @@ async function startRun(
   country: string,
   prompt: string,
   requestedConcurrency?: unknown,
-  options: { autoVerify?: boolean; forceFresh?: boolean } = {},
+  options: {
+    autoVerify?: boolean;
+    forceFresh?: boolean;
+    targetIgUserId?: string;
+    targetUsername?: string;
+    targetAccount?: string;
+    allowCrossPost?: boolean;
+  } = {},
 ): Promise<{ enqueued: GenerationJob[]; skippedActive: string[]; waitAll: Promise<GenerationJob[]> }> {
   const cfg = loadConfig();
   const problems = configProblems(cfg);
   if (problems.length) {
     throw new HttpError(400, `Config incomplete: ${problems.join("; ")}`);
+  }
+
+  const requestedTarget =
+    (options.targetIgUserId ?? "").trim() ||
+    (options.targetUsername ?? "").trim() ||
+    (options.targetAccount ?? "").trim();
+  const resolvedTarget = tryResolveOptionalIgTarget(requestedTarget || undefined);
+  if (resolvedTarget.igUserId || resolvedTarget.username) {
+    const existingRuns = await listRuns().catch(() => []);
+    for (const rawItem of items) {
+      const asin = asinFolderName(rawItem);
+      assertLocalExclusiveProductPage(existingRuns, asin, null, resolvedTarget, options.allowCrossPost === true);
+    }
   }
 
   if (requestedConcurrency !== undefined) {
@@ -2493,6 +2797,9 @@ async function startRun(
       asin,
       country: cleanCountry,
       prompt,
+      targetIgUserId: resolvedTarget.igUserId,
+      targetUsername: resolvedTarget.username,
+      brandName: resolvedTarget.brandProfile?.brandName ?? resolvedTarget.username ?? null,
       phase: "queued",
       accountId: null,
       accountLabel: null,
@@ -2792,7 +3099,7 @@ function buildAgentDeps(): AgentDeps {
         useApify,
       });
     },
-    startGeneration: async ({ asin, asins, country, prompt, concurrency, autoVerify, forceFresh }) => {
+    startGeneration: async ({ asin, asins, country, prompt, concurrency, autoVerify, forceFresh, targetAccount }) => {
       const list = Array.isArray(asins) && asins.length > 0 ? asins : asin ? [asin] : [];
       if (list.length === 0) throw new Error("Provide at least one 10-character Amazon ASIN");
       const cfg = loadConfig();
@@ -2811,6 +3118,7 @@ function buildAgentDeps(): AgentDeps {
         {
           autoVerify: autoVerify !== false,
           forceFresh: forceFresh === true,
+          ...(targetAccount ? { targetAccount } : {}),
         },
       );
       if (enqueued.length === 0) {
@@ -2931,7 +3239,13 @@ function buildAgentDeps(): AgentDeps {
       }
       resolveIgCredentials(targetAccount);
 
-      const { enqueued, waitAll } = await startRun([asin], (country ?? "").trim().toUpperCase().slice(0, 2), (prompt ?? "").trim());
+      const { enqueued, waitAll } = await startRun(
+        [asin],
+        (country ?? "").trim().toUpperCase().slice(0, 2),
+        (prompt ?? "").trim(),
+        undefined,
+        targetAccount ? { targetAccount } : {},
+      );
       const targetJob = enqueued[0] ?? jobs.find((j) => j.asin === asin && (j.phase === "queued" || j.phase === "running"));
       const activeAccountLabel = targetJob?.accountLabel ?? active?.email ?? active?.label ?? null;
       activePipeline = { asin, publishModes, stage: "generating" };
@@ -3712,13 +4026,49 @@ async function handleBridgeCommand(job: { id: string; action: string; payload?: 
         typeof p.country === "string" && p.country.trim() ? p.country.trim() : loadConfig().country,
         typeof p.prompt === "string" ? p.prompt : "",
         p.concurrency,
-        { autoVerify: p.autoVerify !== false, forceFresh: p.forceFresh === true },
+        {
+          autoVerify: p.autoVerify !== false,
+          forceFresh: p.forceFresh === true,
+          targetIgUserId: typeof p.targetIgUserId === "string" ? p.targetIgUserId : undefined,
+          targetUsername: typeof p.targetUsername === "string" ? p.targetUsername : undefined,
+          targetAccount: typeof p.targetAccount === "string" ? p.targetAccount : undefined,
+          allowCrossPost: p.allowCrossPost === true,
+        },
       );
       return { enqueued: out.enqueued.map((j) => ({ id: j.id, asin: j.asin, phase: j.phase })), skippedActive: out.skippedActive };
     }
     case "publish": {
-      const jobRes = enqueuePublishJob(p);
+      const runsSnapshot = await listRuns().catch(() => undefined);
+      const jobRes = enqueuePublishJob(p, runsSnapshot);
       return { queued: true, job: toPublicPublishJob(jobRes) };
+    }
+    case "ig_branding":
+      return await updateLocalIgBrandProfile(p);
+    case "assign_run": {
+      const runId = String(p.runId ?? "").trim();
+      const target = String(p.igUserId ?? p.targetAccount ?? "").trim();
+      if (!runId || !target) throw new Error("Missing runId or target Instagram account");
+      const runDir = resolveSafeSubpath(OUT_ROOT, runId, 1, 2);
+      if (!runDir || !existsSync(runDir)) throw new Error("Generated run not found");
+      const pub = await readPublished(runDir);
+      if (pub.length > 0) throw new Error(`Already published to @${pub[0].username} — cannot reassign.`);
+      const creds = resolveIgCredentials(target);
+      const metaPath = path.join(runDir, "meta.json");
+      let meta: Record<string, unknown> = {};
+      if (existsSync(metaPath)) {
+        try {
+          meta = JSON.parse(await readFile(metaPath, "utf8")) as Record<string, unknown>;
+        } catch {
+          meta = {};
+        }
+      }
+      meta.targetIgUserId = creds.igUserId ?? null;
+      meta.targetUsername = creds.username ?? null;
+      meta.brandName = creds.brandProfile.brandName || creds.username || null;
+      await writeFile(metaPath, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+      broadcast("results");
+      triggerBackgroundCloudSync();
+      return { ok: true, targetIgUserId: meta.targetIgUserId, targetUsername: meta.targetUsername };
     }
     case "ig_select": {
       const targetId = typeof p.igUserId === "string" ? p.igUserId.trim() : "";
@@ -4001,6 +4351,41 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, ig, igAccounts: await igAccountsSnapshot(ig) });
     }
 
+    if (route === "POST /api/instagram/accounts/branding") {
+      const body = await readJson(req);
+      return sendJson(res, 200, await updateLocalIgBrandProfile(body));
+    }
+
+    if (route === "POST /api/runs/assign") {
+      const body = await readJson(req);
+      const runId = String(body.runId ?? "").trim();
+      const target = String(body.igUserId ?? body.targetAccount ?? "").trim();
+      if (!runId || !target) return sendJson(res, 400, { error: "Missing runId or target Instagram account" });
+      const runDir = resolveSafeSubpath(OUT_ROOT, runId, 1, 2);
+      if (!runDir || !existsSync(runDir)) return sendJson(res, 404, { error: "Generated run not found" });
+      const pub = await readPublished(runDir);
+      if (pub.length > 0) {
+        return sendJson(res, 409, { error: `Already published to @${pub[0].username} — cannot reassign.` });
+      }
+      const creds = resolveIgCredentials(target);
+      const metaPath = path.join(runDir, "meta.json");
+      let meta: Record<string, unknown> = {};
+      if (existsSync(metaPath)) {
+        try {
+          meta = JSON.parse(await readFile(metaPath, "utf8")) as Record<string, unknown>;
+        } catch {
+          meta = {};
+        }
+      }
+      meta.targetIgUserId = creds.igUserId ?? null;
+      meta.targetUsername = creds.username ?? null;
+      meta.brandName = creds.brandProfile.brandName || creds.username || null;
+      await writeFile(metaPath, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+      broadcast("results");
+      triggerBackgroundCloudSync();
+      return sendJson(res, 200, { ok: true, targetIgUserId: meta.targetIgUserId, targetUsername: meta.targetUsername });
+    }
+
     if (route === "POST /api/instagram/connect") {
       const body = await readJson(req);
       let token = typeof body.token === "string" ? body.token.trim() : "";
@@ -4054,7 +4439,7 @@ const server = http.createServer(async (req, res) => {
       if (!pullRes.ok) throw new HttpError(502, `Cloudflare IG sync pull failed (${pullRes.status})`);
       const bundle = (await pullRes.json()) as {
         activeIgUserId?: string | null;
-        accounts?: Array<{ igUserId: string; username: string; token: string }>;
+        accounts?: Array<{ igUserId: string; username: string; token: string; brandProfile?: Partial<IgBrandProfile> | null }>;
       };
       const incoming = (bundle.accounts ?? []).filter((a) => a?.igUserId && a?.token);
       if (incoming.length > 0) {
@@ -4111,7 +4496,8 @@ const server = http.createServer(async (req, res) => {
     if (route === "POST /api/instagram/publish") {
       const body = await readJson(req);
       if (body.wait === false) {
-        const job = enqueuePublishJob(body);
+        const runsSnapshot = await listRuns().catch(() => undefined);
+        const job = enqueuePublishJob(body, runsSnapshot);
         return sendJson(res, 202, {
           queued: true,
           job: toPublicPublishJob(job),
@@ -4353,6 +4739,10 @@ const server = http.createServer(async (req, res) => {
       const { enqueued, skippedActive } = await startRun(items, country, prompt, body.concurrency, {
         autoVerify: body.autoVerify !== false,
         forceFresh: body.forceFresh === true,
+        targetIgUserId: typeof body.targetIgUserId === "string" ? body.targetIgUserId : undefined,
+        targetUsername: typeof body.targetUsername === "string" ? body.targetUsername : undefined,
+        targetAccount: typeof body.targetAccount === "string" ? body.targetAccount : undefined,
+        allowCrossPost: body.allowCrossPost === true,
       });
       if (enqueued.length === 0) {
         return sendJson(res, 409, { error: `${skippedActive.join(", ")} is already queued or running` });
@@ -4361,7 +4751,7 @@ const server = http.createServer(async (req, res) => {
         queued: enqueued.length,
         skippedActive,
         concurrency: maxConcurrency,
-        jobs: enqueued.map(toPublicJob),
+        jobs: enqueued.map((j) => toPublicJob(j)),
       });
     }
 
