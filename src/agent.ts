@@ -9,10 +9,13 @@
  * Supports native tool calling via Groq -> Gemini, with a deterministic command
  * router fallback so core workflows also work reliably offline / in tests.
  */
-import type { PublicAccountView, PublicPoolSnapshot } from "./accounts";
+import { extractSharedPasswordDirective, type PublicAccountView, type PublicPoolSnapshot } from "./accounts";
 import type { ScrapeRecord } from "./amazon";
 import type { CarouselMusicOption } from "./audio";
 import type { CaptionResult } from "./captions";
+import type { PublishTarget } from "./instagram";
+
+export type { PublishTarget };
 
 export type ChatAction = {
   tool: string;
@@ -61,6 +64,11 @@ export type PublishResult = {
   username: string;
   caption?: string;
   provider?: string;
+  platforms?: PublishTarget[];
+  fbPageName?: string | null;
+  fbPostId?: string | null;
+  fbPermalink?: string | null;
+  fbError?: string | null;
 };
 
 export type AgentDeps = {
@@ -68,9 +76,19 @@ export type AgentDeps = {
   addAccounts: (input: { bulk?: string; email?: string; password?: string; label?: string }) => Promise<{
     added: number;
     skipped: number;
+    updated?: number;
+    needsPasswordEmails?: string[];
+    nextAccountCanRun?: boolean;
     accounts: PublicAccountView[];
     nextAccountLabel: string | null;
     alreadyExisted?: boolean;
+  }>;
+  connectInstagram?: (input: { token: string; igUserId?: string }) => Promise<{
+    connected: boolean;
+    username: string | null;
+    igUserId: string | null;
+    accounts?: Array<{ igUserId: string; username: string; active: boolean }>;
+    days?: number | null;
   }>;
   manageAccount: (input: {
     action: "list" | "rotate" | "mark_used" | "mark_unused" | "enable" | "disable" | "remove" | "remove_used";
@@ -88,6 +106,10 @@ export type AgentDeps = {
     asins?: string[];
     country?: string;
     prompt?: string;
+    galleryPrompt?: string;
+    galleryImageCount?: number;
+    videoFormats?: string[] | string;
+    videoPrompt?: string;
     concurrency?: number;
     autoVerify?: boolean;
     forceFresh?: boolean;
@@ -118,6 +140,7 @@ export type AgentDeps = {
     useApify?: boolean;
     music?: CarouselMusicOption | null;
     targetAccount?: string;
+    platforms?: PublishTarget[];
   }) => Promise<{ runId: string; asin: string; published: PublishResult[]; captions: CaptionResult[] }>;
   publishBatch?: (input: {
     asins?: string[];
@@ -126,6 +149,7 @@ export type AgentDeps = {
     music?: CarouselMusicOption | null;
     useApify?: boolean;
     targetAccount?: string;
+    platforms?: PublishTarget[];
   }) => Promise<{
     queuedCount: number;
     skipped: Array<{ asin: string; reason: string }>;
@@ -137,6 +161,7 @@ export type AgentDeps = {
     country?: string;
     prompt?: string;
     targetAccount?: string;
+    platforms?: PublishTarget[];
   }) => Promise<
     | { stage: "published_existing"; runId: string; asin: string; published: PublishResult[] }
     | { stage: "started_background"; asin: string; accountLabel: string | null; publishModes: PublishMode[] }
@@ -170,15 +195,28 @@ const AGENT_TOOLS: ToolSpec[] = [
   {
     name: "add_accounts_pool",
     description:
-      "Add one or multiple Pixii email accounts to the pool. Accepts bulk multiline text (email:password, email,password, label | email | password, or bare email) or single email/password/label fields. Existing used mails stay marked used.",
+      "Add or update Pixii email accounts in the pool. Accepts bulk multiline text (email:password, email,password, email password, label | email | password, bare email, or shared-password lines/clauses like 'same password: <pw>') or single email/password/label fields. Updates missing/changed passwords on existing accounts and keeps used mails marked used.",
     parameters: {
       type: "object",
       properties: {
-        accountsText: { type: "string", description: "Multiline list or single account string (email:password)" },
+        accountsText: { type: "string", description: "Multiline list or single account string (email:password or email password)" },
         email: { type: "string" },
         password: { type: "string" },
         label: { type: "string" },
       },
+    },
+  },
+  {
+    name: "connect_instagram_account",
+    description:
+      "Connect or update a Meta/Instagram Page access token (EAA... or IG...) and optionally target a specific IG user ID.",
+    parameters: {
+      type: "object",
+      properties: {
+        token: { type: "string", description: "Meta/Instagram access token (never repeat it back in prose)" },
+        igUserId: { type: "string", description: "Optional specific IG user ID to select" },
+      },
+      required: ["token"],
     },
   },
   {
@@ -223,7 +261,7 @@ const AGENT_TOOLS: ToolSpec[] = [
   {
     name: "start_generation",
     description:
-      "Start Pixii image and video generation in the background for one or multiple ASINs in parallel using separate unused Pixii accounts. Automatically marks accounts used when done.",
+      "Start Pixii image & video generation in the background for one or multiple ASINs in parallel using separate unused Pixii accounts (generates default listing images + 3 high-conversion Gallery Image shots + 3 Hindi DM-link Reels). Automatically marks accounts used when done.",
     parameters: {
       type: "object",
       properties: {
@@ -235,6 +273,20 @@ const AGENT_TOOLS: ToolSpec[] = [
         },
         country: { type: "string", description: "Optional 2-letter marketplace (e.g. IN, US)" },
         prompt: { type: "string", description: "Optional creative instruction" },
+        galleryPrompt: {
+          type: "string",
+          description: "Optional prompt (single or 3 lines) for the 3 high-conversion Gallery Image shots generated after default images",
+        },
+        galleryImageCount: { type: "number", description: "Optional extra Gallery Image count (0–6, default 3)" },
+        videoFormats: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional Reel formats to generate (default ['Talking UGC','Talking UGC','Listing Video']; pass [] to skip videos)",
+        },
+        videoPrompt: {
+          type: "string",
+          description: "Optional prompt for Hindi DM-link Reels (defaults to 10s Hindi hook + demo + comment-for-DM-link CTA)",
+        },
         concurrency: { type: "number", description: "Max parallel workers (1–5, default 5)" },
         autoVerify: { type: "boolean", description: "Verify completed files and auto-rerun if images/reels are missing (default true)" },
         forceFresh: { type: "boolean", description: "Force a fresh full generation instead of opening Recent Work" },
@@ -246,7 +298,7 @@ const AGENT_TOOLS: ToolSpec[] = [
   {
     name: "publish_asin_to_instagram",
     description:
-      "Write Apify-grounded AI caption(s) and publish already-generated Carousel images and/or Reel video for an ASIN to the connected Instagram account. Carousel + Reel modes publish in parallel.",
+      "Write Apify-grounded AI caption(s) and publish already-generated Carousel images and/or Reel video for an ASIN to the connected Instagram account and optionally its linked Facebook Page. Carousel + Reel modes publish in parallel.",
     parameters: {
       type: "object",
       properties: {
@@ -254,7 +306,12 @@ const AGENT_TOOLS: ToolSpec[] = [
         modes: {
           type: "array",
           items: { type: "string", enum: ["carousel", "reel"] },
-          description: "Which Instagram formats to post. Default ['carousel'] unless user asks for reel or both.",
+          description: "Which formats to post. Default ['carousel'] unless user asks for reel or both.",
+        },
+        platforms: {
+          type: "array",
+          items: { type: "string", enum: ["instagram", "facebook"] },
+          description: "Target destinations (['instagram'], ['facebook'], or ['instagram','facebook']). Omit to default to ['instagram'].",
         },
         caption: { type: "string", description: "Optional custom caption; leave omitted to auto-generate AI caption from Apify" },
         targetAccount: { type: "string", description: "Optional connected Instagram @username or igUserId to publish onto instead of default" },
@@ -289,6 +346,11 @@ const AGENT_TOOLS: ToolSpec[] = [
           items: { type: "string", enum: ["carousel", "reel"] },
           description: "Formats to publish per ASIN (e.g. ['carousel'], ['reel'], or ['carousel','reel'])",
         },
+        platforms: {
+          type: "array",
+          items: { type: "string", enum: ["instagram", "facebook"] },
+          description: "Target destinations (['instagram'], ['facebook'], or ['instagram','facebook'])",
+        },
         concurrency: { type: "number", description: "Parallel publish workers (1–5, default 3)" },
         instrumentalPreset: {
           type: "string",
@@ -315,7 +377,12 @@ const AGENT_TOOLS: ToolSpec[] = [
         publishModes: {
           type: "array",
           items: { type: "string", enum: ["carousel", "reel"] },
-          description: "Formats to publish to Instagram once assets are ready (e.g. ['carousel'], ['reel'], or ['carousel','reel'])",
+          description: "Formats to publish once assets are ready (e.g. ['carousel'], ['reel'], or ['carousel','reel'])",
+        },
+        platforms: {
+          type: "array",
+          items: { type: "string", enum: ["instagram", "facebook"] },
+          description: "Optional destinations (['instagram'], ['facebook'], or ['instagram','facebook'])",
         },
         country: { type: "string" },
         prompt: { type: "string" },
@@ -366,11 +433,12 @@ const SYSTEM_PROMPT = `You are the Content Studio Assistant — an interactive o
 Capabilities via your tools:
 1. Pool management: add Pixii emails/passwords (add_accounts_pool), switch/rotate, mark used/unused, enable/disable, inspect status. Each Pixii mail runs 1 new generation, marks Used automatically, and switches to the next mail.
 2. Amazon Scraping & Reuse: fetch product facts/bullets/pricing via Apify (scrape_asin), or write captions directly with write_caption. Once an ASIN has been scraped once, write_caption and publishing automatically reuse its cached data from disk — NEVER call scrape_asin with refresh=true unless the user explicitly asks to re-scrape.
-3. Background Generation: start generating listing Carousel images & Reels via Pixii (start_generation). Runs in the background so the user can keep browsing Posts/Home/History.
+3. Background Generation: start generating default listing images + 3 high-conversion prompt images + 3 Hindi DM-link Reels via Pixii (start_generation). Runs in the background so the user can keep browsing Posts/Home/History.
 4. Instagram Publishing & End-to-End Pipeline: share an ASIN on Instagram by drafting grounded AI captions (from Apify) and posting Carousel and/or Reel (publish_asin_to_instagram when generated assets already exist, or run_asin_pipeline when user wants generate -> auto-post).
 
 Strict Rules:
 - Never expose or repeat passwords or secret API tokens in replies.
+- ONLY execute actions requested in the user's LATEST message. Never repeat or re-trigger ASIN generations, scrapes, or publishes mentioned only in older messages unless explicitly requested again now.
 - Always check get_studio_status before claiming which ASINs, assets, or accounts exist.
 - Only execute publish_asin_to_instagram or run_asin_pipeline when the user asks to post/publish/share on Instagram. If the user pastes only a bare ASIN without instructions, check get_studio_status and ask cleanly whether they want to Generate, Scrape, or Generate + Post (Carousel/Reel/Both).
 - When the user specifies "reel", publish/queue ["reel"]. When "carousel", ["carousel"]. When "both" or "carousel and reel", ["carousel","reel"]. When they say "post/share <ASIN> on insta" without specifying format, default to ["carousel"].
@@ -395,6 +463,37 @@ function normalizeModes(raw: unknown): PublishMode[] {
     if (out.length > 0) return out;
   }
   return ["carousel"];
+}
+
+function normalizePlatforms(raw: unknown): PublishTarget[] | undefined {
+  if (Array.isArray(raw)) {
+    const out: PublishTarget[] = [];
+    for (const v of raw) {
+      const s = String(v ?? "").trim().toLowerCase();
+      if (s === "instagram" || s === "ig") {
+        if (!out.includes("instagram")) out.push("instagram");
+      } else if (s === "facebook" || s === "fb") {
+        if (!out.includes("facebook")) out.push("facebook");
+      }
+    }
+    return out.length > 0 ? out : undefined;
+  }
+  if (typeof raw === "string") {
+    const s = raw.trim().toLowerCase();
+    if (s === "both") return ["instagram", "facebook"];
+    if (s === "facebook" || s === "fb") return ["facebook"];
+    if (s === "instagram" || s === "ig") return ["instagram"];
+  }
+  return undefined;
+}
+
+function formatPublishResultSummary(p: PublishResult): string {
+  const parts: string[] = [];
+  const hasIg = !p.platforms || p.platforms.includes("instagram");
+  if (hasIg) parts.push(`@${p.username}: ${p.permalink ?? p.mediaId}`);
+  if (p.fbPostId) parts.push(`FB ${p.fbPageName || "Page"}: ${p.fbPermalink ?? p.fbPostId}`);
+  if (p.fbError && !p.fbPostId) parts.push(`FB skipped: ${p.fbError}`);
+  return `${p.mode.toUpperCase()} (${parts.join(" | ") || p.permalink || p.mediaId})`;
 }
 
 function summarizeSnapshot(s: StudioSnapshot) {
@@ -450,14 +549,40 @@ export async function executeAgentTool(
           password: typeof args.password === "string" ? args.password : undefined,
           label: typeof args.label === "string" ? args.label : undefined,
         });
+        const parts = [`Added ${res.added} mail(s)`];
+        if (res.updated) parts.push(`updated password for ${res.updated}`);
+        if (res.skipped) parts.push(`preserved ${res.skipped} existing`);
+        if (res.needsPasswordEmails?.length) parts.push(`${res.needsPasswordEmails.length} need password or Sign in`);
         return {
           ok: true,
-          summary: `Added ${res.added} mail(s)${res.skipped ? `, preserved ${res.skipped} existing` : ""}`,
+          summary: parts.join(", "),
           data: {
             added: res.added,
             skipped: res.skipped,
+            updated: res.updated ?? 0,
+            needsPasswordEmails: res.needsPasswordEmails ?? [],
+            nextAccountCanRun: res.nextAccountCanRun ?? Boolean(res.nextAccountLabel),
             totalPool: res.accounts.length,
             nextAccount: res.nextAccountLabel,
+          },
+        };
+      }
+      case "connect_instagram_account": {
+        if (!deps.connectInstagram) throw new Error("Instagram token connection is not enabled in this runner");
+        const token = String(args.token ?? "").trim();
+        const igUserId = typeof args.igUserId === "string" ? args.igUserId.trim() : undefined;
+        if (!token) throw new Error("Missing Meta/Instagram access token");
+        const res = await deps.connectInstagram({ token, ...(igUserId ? { igUserId } : {}) });
+        const handle = res.username ? `@${res.username}` : res.igUserId || "account";
+        return {
+          ok: true,
+          summary: `Connected Instagram ${handle}${res.days ? ` (${res.days}-day token)` : ""}`,
+          data: {
+            connected: res.connected,
+            username: res.username,
+            igUserId: res.igUserId,
+            accounts: res.accounts ?? [],
+            days: res.days ?? null,
           },
         };
       }
@@ -531,6 +656,14 @@ export async function executeAgentTool(
           ...(asins.length > 1 ? { asins } : {}),
           country: typeof args.country === "string" ? args.country : undefined,
           prompt: typeof args.prompt === "string" ? args.prompt : undefined,
+          ...(typeof args.galleryPrompt === "string" && args.galleryPrompt.trim() ? { galleryPrompt: args.galleryPrompt.trim() } : {}),
+          ...(typeof args.galleryImageCount === "number" ? { galleryImageCount: args.galleryImageCount } : {}),
+          ...(Array.isArray(args.videoFormats)
+            ? { videoFormats: args.videoFormats.map((x) => String(x ?? "").trim()).filter(Boolean) }
+            : typeof args.videoFormats === "string" && args.videoFormats.trim()
+              ? { videoFormats: args.videoFormats.trim() }
+              : {}),
+          ...(typeof args.videoPrompt === "string" && args.videoPrompt.trim() ? { videoPrompt: args.videoPrompt.trim() } : {}),
           ...(typeof args.concurrency === "number" ? { concurrency: args.concurrency } : {}),
           ...(typeof args.autoVerify === "boolean" ? { autoVerify: args.autoVerify } : {}),
           ...(typeof args.forceFresh === "boolean" ? { forceFresh: args.forceFresh } : {}),
@@ -546,6 +679,7 @@ export async function executeAgentTool(
       case "publish_asin_to_instagram": {
         const asin = normalizeAsin(args.asin);
         const modes = normalizeModes(args.modes);
+        const platforms = normalizePlatforms(args.platforms);
         const presetId = typeof args.instrumentalPreset === "string" && args.instrumentalPreset.trim() ? args.instrumentalPreset.trim() : null;
         const delivery = args.musicDelivery === "slideshow_reel" ? "slideshow_reel" : "carousel_slide1";
         const targetAccount = typeof args.targetAccount === "string" && args.targetAccount.trim() ? args.targetAccount.trim() : undefined;
@@ -555,11 +689,12 @@ export async function executeAgentTool(
           caption: typeof args.caption === "string" ? args.caption : undefined,
           useApify: true,
           ...(targetAccount ? { targetAccount } : {}),
+          ...(platforms ? { platforms } : {}),
           ...(presetId ? { music: { source: "preset", presetId, delivery } } : {}),
         });
         return {
           ok: true,
-          summary: `Published ${res.published.map((p) => `${p.mode} (${p.permalink ?? p.mediaId})`).join(", ")}`,
+          summary: `Published ${res.published.map(formatPublishResultSummary).join(", ")}`,
           data: res,
         };
       }
@@ -569,6 +704,7 @@ export async function executeAgentTool(
           ? [...new Set(args.asins.map((x) => normalizeAsin(x)).filter(Boolean))]
           : undefined;
         const modes = normalizeModes(args.modes);
+        const platforms = normalizePlatforms(args.platforms);
         const presetId = typeof args.instrumentalPreset === "string" && args.instrumentalPreset.trim() ? args.instrumentalPreset.trim() : null;
         const delivery = args.musicDelivery === "slideshow_reel" ? "slideshow_reel" : "carousel_slide1";
         const targetAccount = typeof args.targetAccount === "string" && args.targetAccount.trim() ? args.targetAccount.trim() : undefined;
@@ -577,18 +713,23 @@ export async function executeAgentTool(
           modes,
           concurrency: typeof args.concurrency === "number" ? args.concurrency : undefined,
           ...(targetAccount ? { targetAccount } : {}),
+          ...(platforms ? { platforms } : {}),
           ...(presetId ? { music: { source: "preset", presetId, delivery } } : {}),
           useApify: true,
         });
+        const targetText = platforms?.includes("facebook")
+          ? (platforms.includes("instagram") ? "IG + FB Page" : "Facebook Page")
+          : "Instagram";
         return {
           ok: true,
-          summary: `Queued ${res.queuedCount} parallel Instagram publish job(s)${res.skipped.length ? ` (${res.skipped.length} skipped)` : ""}`,
+          summary: `Queued ${res.queuedCount} parallel ${targetText} publish job(s)${res.skipped.length ? ` (${res.skipped.length} skipped)` : ""}`,
           data: res,
         };
       }
       case "run_asin_pipeline": {
         const asin = normalizeAsin(args.asin);
         const publishModes = normalizeModes(args.publishModes);
+        const platforms = normalizePlatforms(args.platforms);
         const targetAccount = typeof args.targetAccount === "string" && args.targetAccount.trim() ? args.targetAccount.trim() : undefined;
         const res = await deps.runPipeline({
           asin,
@@ -596,13 +737,14 @@ export async function executeAgentTool(
           country: typeof args.country === "string" ? args.country : undefined,
           prompt: typeof args.prompt === "string" ? args.prompt : undefined,
           ...(targetAccount ? { targetAccount } : {}),
+          ...(platforms ? { platforms } : {}),
         });
         return {
           ok: true,
           summary:
             res.stage === "published_existing"
-              ? `Published ${asin}: ${res.published.map((p) => p.permalink ?? p.mediaId).join(", ")}`
-              : `Pipeline started for ${asin} (${publishModes.join(" + ")} → Instagram after generation)`,
+              ? `Published ${asin}: ${res.published.map(formatPublishResultSummary).join(", ")}`
+              : `Pipeline started for ${asin} (${publishModes.join(" + ")} → ${(platforms ?? ["instagram"]).join(" + ")} after generation)`,
           data: res,
         };
       }
@@ -674,25 +816,51 @@ async function runWithGroq(
   }));
 
   for (let step = 0; step < 6; step++) {
-    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
-      body: JSON.stringify({
-        model,
-        temperature: 0.25,
-        max_completion_tokens: 1800,
-        messages,
-        tools,
-        tool_choice: "auto",
-      }),
-      signal: AbortSignal.timeout(45_000),
-    });
-    const json = (await res.json().catch(() => ({}))) as Record<string, any>;
+    let json: Record<string, any> = {};
+    let res: Response;
+    try {
+      res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+        body: JSON.stringify({
+          model,
+          temperature: 0.25,
+          max_completion_tokens: 1800,
+          messages,
+          tools,
+          tool_choice: "auto",
+        }),
+        signal: AbortSignal.timeout(45_000),
+      });
+      json = (await res.json().catch(() => ({}))) as Record<string, any>;
+    } catch (err) {
+      if (actions.length > 0) {
+        return {
+          text: actions.map((a) => `${a.ok ? "✓" : "✕"} ${a.summary}`).join("\n"),
+          actions,
+        };
+      }
+      throw err;
+    }
     if (!res.ok) {
+      if (actions.length > 0) {
+        return {
+          text: actions.map((a) => `${a.ok ? "✓" : "✕"} ${a.summary}`).join("\n"),
+          actions,
+        };
+      }
       throw new Error(`Groq ${res.status}: ${json?.error?.message ?? "request failed"}`);
     }
     const msg = json?.choices?.[0]?.message;
-    if (!msg) return null;
+    if (!msg) {
+      if (actions.length > 0) {
+        return {
+          text: actions.map((a) => `${a.ok ? "✓" : "✕"} ${a.summary}`).join("\n"),
+          actions,
+        };
+      }
+      return null;
+    }
 
     const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
     if (toolCalls.length === 0) {
@@ -755,20 +923,40 @@ async function runWithGemini(
   }));
 
   for (let step = 0; step < 6; step++) {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-goog-api-key": key },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-        contents,
-        tools: [{ functionDeclarations }],
-      }),
-      signal: AbortSignal.timeout(25_000),
-    });
-    if (!res.ok) throw new Error(`Gemini ${res.status}`);
-    const json = (await res.json().catch(() => ({}))) as Record<string, any>;
+    let res: Response;
+    let json: Record<string, any> = {};
+    try {
+      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-goog-api-key": key },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+          contents,
+          tools: [{ functionDeclarations }],
+        }),
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (!res.ok) throw new Error(`Gemini ${res.status}`);
+      json = (await res.json().catch(() => ({}))) as Record<string, any>;
+    } catch (err) {
+      if (actions.length > 0) {
+        return {
+          text: actions.map((a) => `${a.ok ? "✓" : "✕"} ${a.summary}`).join("\n"),
+          actions,
+        };
+      }
+      throw err;
+    }
     const candidateParts = json?.candidates?.[0]?.content?.parts;
-    if (!Array.isArray(candidateParts) || candidateParts.length === 0) return null;
+    if (!Array.isArray(candidateParts) || candidateParts.length === 0) {
+      if (actions.length > 0) {
+        return {
+          text: actions.map((a) => `${a.ok ? "✓" : "✕"} ${a.summary}`).join("\n"),
+          actions,
+        };
+      }
+      return null;
+    }
 
     const fnCalls = candidateParts.filter((p: any) => p?.functionCall);
     if (fnCalls.length === 0) {
@@ -810,6 +998,110 @@ function parseModesFromText(text: string): PublishMode[] {
   return ["carousel"];
 }
 
+function parsePlatformsFromText(text: string): PublishTarget[] | undefined {
+  const lower = text.toLowerCase();
+  const wantsFb = /\b(facebook|fb)\b/.test(lower);
+  const wantsIg = /\b(instagram|insta|ig)\b/.test(lower);
+  if (wantsFb && wantsIg) return ["instagram", "facebook"];
+  if (/\b(both platforms?|all platforms?|cross[- ]?post)\b/.test(lower)) return ["instagram", "facebook"];
+  if (wantsFb) return ["facebook"];
+  return undefined;
+}
+
+/**
+ * Handles pasted Pixii account credentials, password updates, or Meta/IG access tokens
+ * deterministically before contacting LLMs — avoids leaking secrets to external providers,
+ * eliminates latency, and guarantees old chat history never triggers unwanted runs.
+ */
+async function handleDirectCredentialOrTokenTurn(
+  userText: string,
+  deps: AgentDeps,
+  onlyWhenPure = false,
+): Promise<{ text: string; actions: ChatAction[] } | null> {
+  const actions: ChatAction[] = [];
+  const trimmed = userText.trim();
+  const lower = trimmed.toLowerCase();
+  const hasAsinCommand =
+    /\bB0[A-Z0-9]{8}\b|\/(?:dp|gp\/product)\/[A-Z0-9]{10}/i.test(trimmed) &&
+    /\b(generat\w*|create|make|render|post|publish|share|upload|scrape|caption)\b/i.test(lower);
+
+  if (onlyWhenPure && hasAsinCommand) return null;
+
+  // 0. Meta / Instagram access token pasted directly
+  const tokenMatch = /\b((?:EAA|IG)[A-Za-z0-9._-]{25,})\b/.exec(trimmed);
+  if (tokenMatch && deps.connectInstagram && !hasAsinCommand) {
+    const r = await executeAgentTool("connect_instagram_account", { token: tokenMatch[1] }, deps);
+    actions.push({ tool: "connect_instagram_account", summary: r.summary, ok: r.ok });
+    return { text: r.summary, actions };
+  }
+
+  const rawLines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim().replace(/^(?:[-*]|\d+[.)])\s+/, ""))
+    .filter(Boolean);
+  const keptAccountLines: string[] = [];
+  let emailLineCount = 0;
+  let hasSharedDirective = false;
+  for (const line of rawLines) {
+    if (/https?:\/\/(www\.)?amazon\./i.test(line)) continue;
+    const directive = extractSharedPasswordDirective(line);
+    if (directive?.isStandalone) {
+      hasSharedDirective = true;
+      keptAccountLines.push(line);
+      continue;
+    }
+    if (/[^\s@]+@[^\s@]+\.[^\s@]+/.test(line)) {
+      emailLineCount++;
+      if (directive) hasSharedDirective = true;
+      keptAccountLines.push(
+        line
+          .replace(/^(?:please\s+)?(?:add|use|import|new)\s+(?:pixii\s+)?(?:account|mail|id)s?\s*[:\-]?\s*/i, "")
+          .trim(),
+      );
+    }
+  }
+
+  // 0b. Explicit password update sentence: "password for <email> is <pw>" / "set password <email> <pw>"
+  const pwSentence =
+    emailLineCount <= 1 && !hasSharedDirective
+      ? /\b(?:set|update|change|add|use)?\s*password\s+(?:for|of)?\s*([^\s@]+@[^\s@]+\.[^\s@]+)\s*(?:to|is|=|:|\s)\s*(\S+)/i.exec(
+          trimmed,
+        )
+      : null;
+  if (pwSentence && !hasAsinCommand) {
+    const r = await executeAgentTool("add_accounts_pool", { email: pwSentence[1], password: pwSentence[2] }, deps);
+    actions.push({ tool: "add_accounts_pool", summary: r.summary, ok: r.ok });
+    const d = r.data as Record<string, any>;
+    return {
+      text: r.ok
+        ? `Updated your Pixii account pool: added ${d.added} mail(s)${d.updated ? `, updated password for ${d.updated}` : ""}${d.skipped ? `, preserved ${d.skipped} already in pool` : ""}. Total: ${d.totalPool}. Next runnable: ${d.nextAccount ?? "none"}.`
+        : r.summary,
+      actions,
+    };
+  }
+
+  // 1. Account lines / emails pasted directly (preserving shared-password directives)
+  if (emailLineCount > 0 && !/\b(mark used|mark unused|remove|delete|disable|enable)\b/.test(lower)) {
+    const cleaned = keptAccountLines.join("\n");
+    const r = await executeAgentTool("add_accounts_pool", { accountsText: cleaned }, deps);
+    actions.push({ tool: "add_accounts_pool", summary: r.summary, ok: r.ok });
+    if (!r.ok) return { text: r.summary, actions };
+    const d = r.data as Record<string, any>;
+    const needsPw = Array.isArray(d.needsPasswordEmails) ? (d.needsPasswordEmails as string[]) : [];
+    const lines: string[] = [
+      `Updated your Pixii account pool: added ${d.added} mail(s)${d.updated ? `, updated password for ${d.updated}` : ""}${d.skipped ? `, preserved ${d.skipped} already in pool` : ""}. Total: ${d.totalPool}. Next up: ${d.nextAccount ?? "none remaining"}.`,
+    ];
+    if (needsPw.length > 0) {
+      lines.push(
+        `Warning: ${needsPw.join(", ")} ha${needsPw.length === 1 ? "s" : "ve"} no Pixii password or saved login session yet (needs_login). Paste \`email:password\` here or click Sign in in the Accounts tab so automation can log in.`,
+      );
+    }
+    return { text: lines.join("\n"), actions };
+  }
+
+  return null;
+}
+
 /** Deterministic parser used when LLM keys are disabled/unavailable (offline tests, direct commands). */
 async function runDeterministicFallback(
   userText: string,
@@ -819,25 +1111,9 @@ async function runDeterministicFallback(
   const trimmed = userText.trim();
   const lower = trimmed.toLowerCase();
 
-  // 1. Account lines / emails pasted directly
-  const emailLines = trimmed
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => /[^\s@]+@[^\s@]+\.[^\s@]+/.test(l) && !/https?:\/\/(www\.)?amazon\./i.test(l));
-  if (emailLines.length > 0 && !/\b(mark used|mark unused|remove|disable|enable)\b/.test(lower)) {
-    const cleaned = emailLines
-      .map((l) => l.replace(/^(add\s+(pixii\s+)?(account|mail)s?\s*[:\-]?\s*)/i, "").trim())
-      .join("\n");
-    const r = await executeAgentTool("add_accounts_pool", { accountsText: cleaned }, deps);
-    actions.push({ tool: "add_accounts_pool", summary: r.summary, ok: r.ok });
-    const d = r.data as Record<string, any>;
-    return {
-      text: r.ok
-        ? `Updated your Pixii account pool: added ${d.added} mail(s)${d.skipped ? `, preserved ${d.skipped} already in pool` : ""}. Total: ${d.totalPool}. Next up: ${d.nextAccount ?? "none remaining"}.`
-        : r.summary,
-      actions,
-    };
-  }
+  // 1. Account lines / passwords / Meta tokens
+  const directCreds = await handleDirectCredentialOrTokenTurn(userText, deps, false);
+  if (directCreds) return directCreds;
 
   // 2. Pool management actions
   if (/\b(remove|delete|clear|clean)\b/.test(lower) && /\bused\b/.test(lower) && /\b(account|mail|pool)\b/.test(lower)) {
@@ -881,7 +1157,7 @@ async function runDeterministicFallback(
   }
 
   if (asin) {
-    const wantsPost = /\b(post|publish|share|upload)\b|\binsta(gram)?\b/.test(lower);
+    const wantsPost = /\b(post|publish|share|upload)\b|\binsta(gram)?\b|\bfacebook\b/.test(lower);
     const wantsCaption = /\b(caption|captions|copy|cta|hashtags?)\b/.test(lower);
     const wantsGen = /\b(generat\w*|create|make|render|build|parallel|batch)\b/.test(lower);
     const wantsScrape = /\b(scrape|fetch|details|apify)\b/.test(lower);
@@ -915,6 +1191,7 @@ async function runDeterministicFallback(
 
     if (wantsPost) {
       const modes = parseModesFromText(trimmed);
+      const platforms = parsePlatformsFromText(trimmed);
       const targetMatch = /(?:^|\s)@([A-Za-z0-9._]{2,40})\b/.exec(trimmed);
       const targetAccount = targetMatch ? targetMatch[1] : undefined;
       if (allAsins.length > 1 && deps.publishBatch) {
@@ -924,6 +1201,7 @@ async function runDeterministicFallback(
           {
             asins: allAsins,
             modes,
+            ...(platforms ? { platforms } : {}),
             ...(targetAccount ? { targetAccount } : {}),
             ...(wantsMusic ? { instrumentalPreset: "lofi-chill", musicDelivery: "carousel_slide1" } : {}),
           },
@@ -934,7 +1212,12 @@ async function runDeterministicFallback(
       }
       const r = await executeAgentTool(
         "run_asin_pipeline",
-        { asin, publishModes: modes, ...(targetAccount ? { targetAccount } : {}) },
+        {
+          asin,
+          publishModes: modes,
+          ...(platforms ? { platforms } : {}),
+          ...(targetAccount ? { targetAccount } : {}),
+        },
         deps,
       );
       actions.push({ tool: "run_asin_pipeline", summary: r.summary, ok: r.ok });
@@ -942,12 +1225,12 @@ async function runDeterministicFallback(
       const d = r.data as Record<string, any>;
       if (d.stage === "published_existing") {
         const links = (d.published as PublishResult[])
-          .map((p) => `- ${p.mode.toUpperCase()} (@${p.username}): ${p.permalink ?? p.mediaId}`)
+          .map((p) => `- ${formatPublishResultSummary(p)}`)
           .join("\n");
-        return { text: `Published ${asin} to Instagram:\n${links}`, actions };
+        return { text: `Published ${asin}:\n${links}`, actions };
       }
       return {
-        text: `Started background generation + auto-post pipeline for ${asin} (${modes.join(" + ")} → Instagram) using ${d.accountLabel ?? "current profile"}. I'll post the live link(s) right here as soon as generation completes.`,
+        text: `Started background generation + auto-post pipeline for ${asin} (${modes.join(" + ")} → ${(platforms ?? ["instagram"]).join(" + ")}) using ${d.accountLabel ?? "current profile"}. I'll post the live link(s) right here as soon as generation completes.`,
         actions,
       };
     }
@@ -1024,6 +1307,11 @@ async function runDeterministicFallback(
 
 export async function runChatTurn(history: ChatMessage[], deps: AgentDeps): Promise<{ text: string; actions: ChatAction[]; provider: "groq" | "gemini" | "router" }> {
   const lastUser = [...history].reverse().find((m) => m.role === "user")?.text ?? "";
+  // Route pure account credential pastes, password updates, or Meta tokens deterministically upfront
+  // so secrets never leave the machine and stale chat history cannot trigger unwanted ASIN runs.
+  const directCreds = await handleDirectCredentialOrTokenTurn(lastUser, deps, true);
+  if (directCreds) return { ...directCreds, provider: "router" };
+
   for (const [provider, fn] of [
     ["groq", () => runWithGroq(history, deps)],
     ["gemini", () => runWithGemini(history, deps)],
@@ -1032,7 +1320,7 @@ export async function runChatTurn(history: ChatMessage[], deps: AgentDeps): Prom
       const res = await fn();
       if (res) return { ...res, provider };
     } catch {
-      // Fall through cleanly to secondary provider / deterministic router.
+      // Fall through cleanly only when no tool actions were executed yet.
     }
   }
 

@@ -9,7 +9,7 @@
  * When no pool accounts are configured yet, callers transparently fall back to
  * the legacy `.browser-profile` folder.
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BrowserContext } from "playwright";
@@ -40,6 +40,7 @@ export type AccountPoolState = {
 export type PublicAccountView = Omit<PixiiAccount, "password"> & {
   hasPassword: boolean;
   sessionExists: boolean;
+  canRun: boolean;
   isNext: boolean;
   resolvedProfileDir: string;
 };
@@ -84,21 +85,77 @@ export function resolveProfileDir(account: Pick<PixiiAccount, "profileDir">): st
   return path.isAbsolute(account.profileDir) ? account.profileDir : path.resolve(ROOT, account.profileDir);
 }
 
-/** True when a profile directory already has saved Chrome login state or storageState JSON. */
+const TRACKING_COOKIE_RE =
+  /^(_gcl_|_ga|_gid|_gat|ph_|.*posthog.*|_vid_|_iidt$|twk_|Tawk|test_cookie$|IDE$|__cf_bm$|_cfuvid$|cf_clearance$|__cfruid$|Optanon|CookieConsent|intercom-|hubspot|__hstc|__hssc|__hssrc|hubspotutk|fbp$|_fbp$|_fbc$|muxData|_hj|_clck|_clsk|mp_|ajs_|amplitude_|amp_|NID$|AEC$|SOCS$|DSID$|ar_debug$|_uet|_ttp$|__stripe_|_rdt_uuid|_pin_unauth|sentry-|_dd_s|dd_cookie_test)/i;
+const AUTH_STORAGE_KEY_RE =
+  /CognitoIdentityServiceProvider|idToken|accessToken|refreshToken|authToken|sessionToken/i;
+const LOGIN_FAILURE_RE =
+  /pixii\s+login\s+failed|login\s+failed|sign-?in\s+failed|incorrect\s+username\s+or\s+password|NotAuthorizedException|UserNotFoundException|UserNotConfirmedException|User\s+does\s+not\s+exist|not\s+confirmed|password\s+attempts\s+exceeded/i;
+const AUTH_ERROR_RE = new RegExp(`${LOGIN_FAILURE_RE.source}|sign-?in|login|password`, "i");
+
+export function hasAutoLoginPassword(account: Pick<PixiiAccount, "id" | "password">): boolean {
+  const envKey = `PIXII_PASS_${account.id.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}`;
+  return Boolean((account.password || process.env[envKey] || process.env.PIXII_PASSWORD || "").trim());
+}
+
+/** True when a profile directory already has an authenticated Chrome login state or storageState JSON. */
 export function hasSavedSession(account: Pick<PixiiAccount, "profileDir">): boolean {
   const dir = resolveProfileDir(account);
   if (!existsSync(dir)) return false;
   const stateJson = path.join(dir, "session.json");
   if (existsSync(stateJson)) {
     try {
-      if (statSync(stateJson).size > 100) return true;
+      const raw = JSON.parse(readFileSync(stateJson, "utf8")) as {
+        cookies?: Array<{ name?: string; value?: string }>;
+        origins?: Array<{ localStorage?: Array<{ name?: string; value?: string }> }>;
+      };
+      const hasAuthStorage =
+        Array.isArray(raw.origins) &&
+        raw.origins.some(
+          (o) =>
+            Array.isArray(o?.localStorage) &&
+            o.localStorage.some(
+              (kv) => typeof kv?.name === "string" && AUTH_STORAGE_KEY_RE.test(kv.name) && String(kv.value ?? "").length > 8,
+            ),
+        );
+      if (hasAuthStorage) return true;
+
+      const hasAuthCookie =
+        Array.isArray(raw.cookies) &&
+        raw.cookies.some(
+          (c) => typeof c?.name === "string" && c.name.trim().length > 0 && !TRACKING_COOKIE_RE.test(c.name.trim()),
+        );
+      if (hasAuthCookie) return true;
+
+      // session.json exists and only has tracking/consent cookies -> not authenticated.
+      return false;
     } catch {
-      // ignore
+      return false;
     }
   }
   const cookiesSqlite = path.join(dir, "Default", "Network", "Cookies");
   const cookiesAlt = path.join(dir, "Default", "Cookies");
   return existsSync(cookiesSqlite) || existsSync(cookiesAlt);
+}
+
+/** True when an account has a saved session or a password configured for auto-login. */
+export function canAccountLoginOrRun(account: Pick<PixiiAccount, "id" | "password" | "profileDir" | "status">): boolean {
+  if (account.status === "ready") return true;
+  return hasSavedSession(account) || hasAutoLoginPassword(account);
+}
+
+/**
+ * True when an account previously opened/failed login (e.g. has tracking-only session.json or login failure error)
+ * and still lacks an updated password/status reset or authenticated session.
+ */
+export function hasFailedAuthWithoutFix(
+  account: Pick<PixiiAccount, "id" | "password" | "profileDir" | "status" | "lastError">,
+): boolean {
+  if (account.status !== "needs_login") return false;
+  if (account.lastError && LOGIN_FAILURE_RE.test(account.lastError)) return true;
+  if (canAccountLoginOrRun(account)) return false;
+  if (account.lastError && AUTH_ERROR_RE.test(account.lastError)) return true;
+  return existsSync(path.join(resolveProfileDir(account), "session.json"));
 }
 
 export function loadPool(): AccountPoolState {
@@ -109,18 +166,28 @@ export function loadPool(): AccountPoolState {
     const accounts: PixiiAccount[] = Array.isArray(raw.accounts)
       ? raw.accounts
           .filter((a): a is PixiiAccount => Boolean(a && typeof a.id === "string" && typeof a.profileDir === "string"))
-          .map((a) => ({
-            id: a.id,
-            label: typeof a.label === "string" && a.label.trim() ? a.label.trim() : a.email || a.id,
-            email: typeof a.email === "string" ? a.email.trim() : "",
-            ...(typeof a.password === "string" && a.password ? { password: a.password } : {}),
-            profileDir: a.profileDir,
-            enabled: a.enabled !== false,
-            status: a.status ?? (hasSavedSession(a) ? "ready" : "needs_login"),
-            generations: typeof a.generations === "number" && a.generations >= 0 ? a.generations : 0,
-            lastUsedAt: typeof a.lastUsedAt === "string" ? a.lastUsedAt : null,
-            lastError: typeof a.lastError === "string" ? a.lastError : null,
-          }))
+          .map((a) => {
+            const password = typeof a.password === "string" && a.password ? a.password : undefined;
+            const provisional = { id: a.id, password, profileDir: a.profileDir };
+            const stateFile = path.join(resolveProfileDir(provisional), "session.json");
+            let status: AccountStatus = a.status ?? (hasSavedSession(provisional) ? "ready" : "needs_login");
+            // Heal stale false-"ready" status caused by tracking-only session.json without password or Cognito tokens.
+            if (status === "ready" && existsSync(stateFile) && !hasSavedSession(provisional) && !hasAutoLoginPassword(provisional)) {
+              status = "needs_login";
+            }
+            return {
+              id: a.id,
+              label: typeof a.label === "string" && a.label.trim() ? a.label.trim() : a.email || a.id,
+              email: typeof a.email === "string" ? a.email.trim() : "",
+              ...(password ? { password } : {}),
+              profileDir: a.profileDir,
+              enabled: a.enabled !== false,
+              status,
+              generations: typeof a.generations === "number" && a.generations >= 0 ? a.generations : 0,
+              lastUsedAt: typeof a.lastUsedAt === "string" ? a.lastUsedAt : null,
+              lastError: typeof a.lastError === "string" ? a.lastError : null,
+            };
+          })
       : [];
     const cursor = typeof raw.cursor === "number" && Number.isInteger(raw.cursor) && raw.cursor >= 0
       ? raw.cursor % Math.max(1, accounts.length)
@@ -148,10 +215,15 @@ function isRunnable(a: PixiiAccount, excludeIds?: Set<string>): boolean {
   return a.enabled && a.status !== "used" && a.status !== "exhausted" && a.status !== "disabled" && !excludeIds?.has(a.id);
 }
 
-/** Picks the current/next runnable account starting at `cursor` (returns null if pool has none). */
+/** Picks the current/next runnable account starting at `cursor` (deprioritizing accounts that already failed login without credentials). */
 export function pickAccount(pool = loadPool(), excludeIds?: Set<string>): PixiiAccount | null {
   const n = pool.accounts.length;
   if (n === 0) return null;
+  for (let offset = 0; offset < n; offset++) {
+    const idx = (pool.cursor + offset) % n;
+    const candidate = pool.accounts[idx];
+    if (isRunnable(candidate, excludeIds) && !hasFailedAuthWithoutFix(candidate)) return candidate;
+  }
   for (let offset = 0; offset < n; offset++) {
     const idx = (pool.cursor + offset) % n;
     const candidate = pool.accounts[idx];
@@ -168,6 +240,7 @@ export function getAccount(id: string, pool = loadPool()): PixiiAccount | null {
 export function rotateAccount(
   currentId?: string,
   excludeIds?: Set<string>,
+  preferCreds = false,
 ): { pool: AccountPoolState; previous: PixiiAccount | null; next: PixiiAccount | null } {
   const pool = loadPool();
   const n = pool.accounts.length;
@@ -179,12 +252,25 @@ export function rotateAccount(
   const start = currentIdx >= 0 ? currentIdx : 0;
   const previous = pool.accounts[start] ?? null;
 
-  let nextIdx = start;
-  for (let offset = 1; offset <= n; offset++) {
-    const candidateIdx = (start + offset) % n;
-    if (isRunnable(pool.accounts[candidateIdx], excludeIds)) {
-      nextIdx = candidateIdx;
-      break;
+  let nextIdx = -1;
+  if (preferCreds) {
+    for (let offset = 1; offset <= n; offset++) {
+      const candidateIdx = (start + offset) % n;
+      const cand = pool.accounts[candidateIdx];
+      if (isRunnable(cand, excludeIds) && canAccountLoginOrRun(cand) && !hasFailedAuthWithoutFix(cand)) {
+        nextIdx = candidateIdx;
+        break;
+      }
+    }
+  }
+  if (nextIdx === -1) {
+    nextIdx = start;
+    for (let offset = 1; offset <= n; offset++) {
+      const candidateIdx = (start + offset) % n;
+      if (isRunnable(pool.accounts[candidateIdx], excludeIds)) {
+        nextIdx = candidateIdx;
+        break;
+      }
     }
   }
 
@@ -200,19 +286,36 @@ export function addAccount(input: {
   id?: string;
   profileDir?: string;
   enabled?: boolean;
-}): { pool: AccountPoolState; account: PixiiAccount; alreadyExisted: boolean } {
+}): { pool: AccountPoolState; account: PixiiAccount; alreadyExisted: boolean; passwordUpdated?: boolean } {
   const pool = loadPool();
   const email = (input.email ?? "").trim();
-  const existing = email
-    ? pool.accounts.find((a) => a.email.trim().toLowerCase() === email.toLowerCase())
-    : undefined;
-  if (existing) {
-    // Never duplicate or reset a mail that is already in the pool (especially "used" ones).
-    if (!existing.password && input.password?.trim()) {
-      existing.password = input.password.trim();
+  const cleanPw = (input.password ?? "").trim();
+  const existingIdx = email
+    ? pool.accounts.findIndex((a) => a.email.trim().toLowerCase() === email.toLowerCase())
+    : -1;
+  if (existingIdx >= 0) {
+    const existing = pool.accounts[existingIdx];
+    let passwordUpdated = false;
+    // Never duplicate or reset a mail that is already in the pool (especially "used" ones),
+    // but allow adding/updating its password and clearing prior login-required errors.
+    if (cleanPw && cleanPw !== existing.password) {
+      existing.password = cleanPw;
+      passwordUpdated = true;
+      if (existing.lastError && AUTH_ERROR_RE.test(existing.lastError)) {
+        existing.lastError = null;
+      }
+      const cur = pool.accounts[pool.cursor];
+      if (
+        isRunnable(existing) &&
+        canAccountLoginOrRun(existing) &&
+        !hasFailedAuthWithoutFix(existing) &&
+        (!cur || !isRunnable(cur) || hasFailedAuthWithoutFix(cur) || !canAccountLoginOrRun(cur))
+      ) {
+        pool.cursor = existingIdx;
+      }
       savePool(pool);
     }
-    return { pool, account: existing, alreadyExisted: true };
+    return { pool, account: existing, alreadyExisted: true, passwordUpdated };
   }
 
   const label = (input.label ?? "").trim() || email || input.id?.trim() || `Account ${pool.accounts.length + 1}`;
@@ -226,7 +329,7 @@ export function addAccount(input: {
     id,
     label,
     email,
-    ...(input.password?.trim() ? { password: input.password.trim() } : {}),
+    ...(cleanPw ? { password: cleanPw } : {}),
     profileDir,
     enabled: input.enabled !== false,
     status: hasSavedSession({ profileDir }) ? "ready" : "needs_login",
@@ -236,26 +339,130 @@ export function addAccount(input: {
   };
 
   pool.accounts.push(account);
+  const newIdx = pool.accounts.length - 1;
+  const cur = pool.accounts[pool.cursor];
+  if (
+    isRunnable(account) &&
+    canAccountLoginOrRun(account) &&
+    (!cur || !isRunnable(cur) || hasFailedAuthWithoutFix(cur) || !canAccountLoginOrRun(cur))
+  ) {
+    pool.cursor = newIdx;
+  }
   savePool(pool);
   return { pool, account, alreadyExisted: false };
+}
+
+const BULK_EMAIL_IN_LINE_RE = /[^\s@,|;]+@[^\s@,|;]+\.[^\s@,|;]+/;
+const SHARED_PW_CLAUSE_RE =
+  /(?:^|\s*[,;|:-]\s*|\s*\(\s*|\s+)((?:(?:all(?:\s+of)?(?:\s+(?:these|those|the))?(?:\s+(?:accounts?|mails?|emails?|ids?|lines?|them))?|these(?:\s+(?:accounts?|mails?|emails?|ids?))?)\s*(?:(?:with|have|has|use|using)\s+)?)?(?:with\s+)?(?:the\s+)?(?:same|shared|common|default)\b\s+(?:pass(?:word)?|pw|pwd)\b(?:\s+for\s+(?:all(?:\s+of)?(?:\s+these)?(?:\s+(?:accounts?|mails?|emails?|ids?|them))?|every(?:\s+(?:account|mail|email))?|these))?|(?:pass(?:word)?|pw|pwd)\b\s+for\s+(?:all(?:\s+of)?(?:\s+these)?(?:\s+(?:accounts?|mails?|emails?|ids?|them))?|every(?:\s+(?:account|mail|email))?|these(?:\s+(?:accounts?|mails?|emails?|ids?))?)|all(?:\s+of)?(?:\s+(?:these|those|the))?\s+(?:(?:accounts?|mails?|emails?|ids?)\s+)?(?:(?:with|have|has|use|using)\s+)?(?:pass(?:word)?|pw|pwd)\b(?:\s+for\s+all)?)(?:\s*(?:[:=]|\bis\b|-\s+)\s*|\s+)(\S+)/i;
+const STANDALONE_PW_RE =
+  /^(?:(?:please\s+)?(?:add|use|import|set)\s+(?:all\s+)?(?:these\s+)?(?:(?:pixii\s+)?(?:accounts?|mails?|emails?)\s+(?:with\s+)?)?)?(?:the\s+)?(?:pass(?:word)?|pw|pwd)\b\s*(?:[:=]|\bis\b)\s*(\S+)\s*$/i;
+const STANDALONE_USE_PW_FOR_ALL_RE =
+  /^(?:please\s+)?(?:use|set)\s+(?:the\s+)?(?:same\s+)?(?:pass(?:word)?|pw|pwd)\b\s*(?:[:=]|\bis\b)?\s*(\S+)\s+for\s+(?:all(?:\s+(?:accounts?|mails?|emails?|these|of\s+them))?|every(?:\s+(?:account|mail|email))?|these)\s*$/i;
+
+function cleanExtractedPassword(rawPw: string, matchedText: string): string {
+  if (matchedText.trimStart().startsWith("(") && rawPw.endsWith(")")) {
+    const opens = (rawPw.match(/\(/g) ?? []).length;
+    const closes = (rawPw.match(/\)/g) ?? []).length;
+    if (opens < closes) return rawPw.slice(0, -1);
+  }
+  return rawPw;
+}
+
+/**
+ * Detects a shared-password instruction either as a standalone line (e.g. "same password: <pw>")
+ * or as a trailing clause on an email line (e.g. "a@b.com all these accounts with same pass : <pw>").
+ */
+export function extractSharedPasswordDirective(rawLine: string): {
+  password: string;
+  cleanedLine: string;
+  isStandalone: boolean;
+} | null {
+  const line = rawLine.trim().replace(/^(?:[-*]|\d+[.)])\s+/, "").trim();
+  if (!line || line.startsWith("#")) return null;
+
+  const emailMatch = BULK_EMAIL_IN_LINE_RE.exec(line);
+  if (emailMatch) {
+    const emailIdx = emailMatch.index;
+    const emailEnd = emailIdx + emailMatch[0].length;
+
+    const standaloneDirect = STANDALONE_PW_RE.exec(line) ?? STANDALONE_USE_PW_FOR_ALL_RE.exec(line);
+    if (standaloneDirect) {
+      return { password: standaloneDirect[1].trim(), cleanedLine: "", isStandalone: true };
+    }
+    const wholeMatch = SHARED_PW_CLAUSE_RE.exec(line);
+    if (wholeMatch && wholeMatch.index < emailIdx && wholeMatch[2].includes(emailMatch[0])) {
+      const pw = cleanExtractedPassword(wholeMatch[2].trim(), wholeMatch[0]);
+      if (pw) return { password: pw, cleanedLine: "", isStandalone: true };
+    }
+
+    const afterEmail = line.slice(emailEnd);
+    const trailingMatch = SHARED_PW_CLAUSE_RE.exec(afterEmail);
+    if (trailingMatch) {
+      const pw = cleanExtractedPassword(trailingMatch[2].trim(), trailingMatch[0]);
+      if (pw) {
+        let prefix = line.slice(0, emailEnd) + afterEmail.slice(0, trailingMatch.index);
+        if (trailingMatch.index === 0 || /^[\s,;|:-]+$/.test(afterEmail.slice(0, trailingMatch.index))) {
+          prefix = prefix.replace(/[\s,;|:-]+$/, "");
+        }
+        return { password: pw, cleanedLine: prefix.trim(), isStandalone: false };
+      }
+    }
+    return null;
+  }
+
+  const standalone = STANDALONE_PW_RE.exec(line) ?? STANDALONE_USE_PW_FOR_ALL_RE.exec(line);
+  if (standalone) {
+    return { password: standalone[1].trim(), cleanedLine: "", isStandalone: true };
+  }
+
+  const clause = SHARED_PW_CLAUSE_RE.exec(line);
+  if (clause) {
+    const pw = cleanExtractedPassword(clause[2].trim(), clause[0]);
+    if (pw) return { password: pw, cleanedLine: "", isStandalone: true };
+  }
+  return null;
 }
 
 /**
  * Bulk-adds accounts from lines like:
  *   email:password
  *   email,password
+ *   email password
  *   label | email | password
+ * Also supports shared-password directives across lines or trailing on an email line.
  * Blank lines and `#` comments are skipped. Duplicate emails keep their existing state.
  */
-export function addAccountsBulk(rawText: string): { pool: AccountPoolState; added: PixiiAccount[]; skipped: number } {
+export function addAccountsBulk(rawText: string): {
+  pool: AccountPoolState;
+  added: PixiiAccount[];
+  skipped: number;
+  updated: number;
+  needsPasswordEmails: string[];
+} {
   const added: PixiiAccount[] = [];
   let skipped = 0;
-  const lines = rawText
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.startsWith("#"));
+  let updated = 0;
+  const needsPasswordEmails: string[] = [];
+  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-  for (const line of lines) {
+  const preparedLines: string[] = [];
+  let sharedPassword = "";
+  for (const rawLine of rawText.split(/\r?\n/)) {
+    const line = rawLine.trim().replace(/^(?:[-*]|\d+[.)])\s+/, "").trim();
+    if (!line || line.startsWith("#")) continue;
+    const directive = extractSharedPasswordDirective(line);
+    if (directive) {
+      sharedPassword = directive.password;
+      if (!directive.isStandalone && directive.cleanedLine) {
+        preparedLines.push(directive.cleanedLine);
+      }
+      continue;
+    }
+    preparedLines.push(line);
+  }
+
+  for (const line of preparedLines) {
     let label = "";
     let email = "";
     let password = "";
@@ -263,26 +470,42 @@ export function addAccountsBulk(rawText: string): { pool: AccountPoolState; adde
     if (line.includes("|")) {
       const parts = line.split("|").map((p) => p.trim());
       if (parts.length >= 3) [label, email, password] = parts;
+      else if (parts.length === 2 && !EMAIL_RE.test(parts[0]) && EMAIL_RE.test(parts[1])) [label, email] = parts;
       else [email, password = ""] = parts;
     } else if (line.includes(",")) {
       const parts = line.split(",").map((p) => p.trim());
       if (parts.length >= 3) [label, email, password] = parts;
+      else if (parts.length === 2 && !EMAIL_RE.test(parts[0]) && EMAIL_RE.test(parts[1])) [label, email] = parts;
       else [email, password = ""] = parts;
-    } else if (line.includes(":")) {
+    } else if (/^[^\s@]+@[^\s@]+\.[^\s@]+\s*:\s*/.test(line)) {
       const idx = line.indexOf(":");
       email = line.slice(0, idx).trim();
       password = line.slice(idx + 1).trim();
     } else {
-      email = line;
+      const wsMatch = /^([^\s@]+@[^\s@]+\.[^\s@]+)(?:\s+([^\s].*))?$/.exec(line);
+      if (wsMatch) {
+        email = wsMatch[1].trim();
+        password = (wsMatch[2] ?? "").trim();
+      } else if (EMAIL_RE.test(line)) {
+        email = line;
+      }
     }
 
-    if (!email && !label) continue;
-    const res = addAccount({ label: label || undefined, email, password: password || undefined });
-    if (res.alreadyExisted) skipped++;
-    else added.push(res.account);
+    if (!EMAIL_RE.test(email)) continue;
+    const finalPassword = password.trim() || sharedPassword;
+    const res = addAccount({ label: label || undefined, email, password: finalPassword || undefined });
+    if (res.alreadyExisted) {
+      skipped++;
+      if (res.passwordUpdated) updated++;
+    } else {
+      added.push(res.account);
+    }
+    if (!canAccountLoginOrRun(res.account) && res.account.email && !needsPasswordEmails.includes(res.account.email)) {
+      needsPasswordEmails.push(res.account.email);
+    }
   }
 
-  return { pool: loadPool(), added, skipped };
+  return { pool: loadPool(), added, skipped, updated, needsPasswordEmails };
 }
 
 /** Imports the legacy root `.browser-profile` into the account pool if not already registered. */
@@ -308,11 +531,20 @@ export function updateAccount(
   const account = pool.accounts.find((a) => a.id === id) ?? null;
   if (!account) return { pool, account: null };
 
+  let passwordChangedOrSet = false;
   if (typeof patch.label === "string" && patch.label.trim()) account.label = patch.label.trim();
   if (typeof patch.email === "string") account.email = patch.email.trim();
   if (typeof patch.password === "string") {
-    if (patch.password.trim()) account.password = patch.password.trim();
-    else delete account.password;
+    const nextPw = patch.password.trim();
+    if (nextPw) {
+      account.password = nextPw;
+      passwordChangedOrSet = true;
+      if (patch.lastError === undefined && account.lastError && AUTH_ERROR_RE.test(account.lastError)) {
+        account.lastError = null;
+      }
+    } else {
+      delete account.password;
+    }
   }
   if (typeof patch.enabled === "boolean") {
     account.enabled = patch.enabled;
@@ -325,7 +557,15 @@ export function updateAccount(
   if (patch.lastError !== undefined) account.lastError = patch.lastError;
 
   const currentAtCursor = pool.accounts[pool.cursor];
-  if (currentAtCursor && !isRunnable(currentAtCursor) && pool.accounts.some((a) => isRunnable(a))) {
+  if (
+    passwordChangedOrSet &&
+    isRunnable(account) &&
+    canAccountLoginOrRun(account) &&
+    !hasFailedAuthWithoutFix(account) &&
+    (!currentAtCursor || !isRunnable(currentAtCursor) || hasFailedAuthWithoutFix(currentAtCursor) || !canAccountLoginOrRun(currentAtCursor))
+  ) {
+    pool.cursor = pool.accounts.indexOf(account);
+  } else if (currentAtCursor && !isRunnable(currentAtCursor) && pool.accounts.some((a) => isRunnable(a))) {
     for (let offset = 1; offset <= pool.accounts.length; offset++) {
       const idx = (pool.cursor + offset) % pool.accounts.length;
       if (isRunnable(pool.accounts[idx])) {
@@ -405,8 +645,8 @@ export function setRotateAfterNewGeneration(enabled: boolean): AccountPoolState 
 }
 
 export function classifyAccountError(error: string): "exhausted" | "needs_login" | "failover" | "other" {
+  if (LOGIN_FAILURE_RE.test(error) || /sign-?in required|not logged in/i.test(error)) return "needs_login";
   if (/credit|quota|limit|upgrade|exhaust/i.test(error)) return "exhausted";
-  if (/sign-?in required|login failed|not logged in/i.test(error)) return "needs_login";
   if (/go to visuals|did not find|continue button|generate button/i.test(error)) return "failover";
   return "other";
 }
@@ -444,9 +684,11 @@ export function recordAccountUsage(
   const shouldFailover = Boolean(error && errorKind !== "other");
   const shouldRotate = (pool.rotateAfterNewGeneration && didGenerate) || usedUp || shouldFailover;
   if (shouldRotate) {
-    const hasOtherRunnable = pool.accounts.some((a) => a.id !== id && isRunnable(a, excludeIds));
+    const hasOtherRunnable = pool.accounts.some(
+      (a) => a.id !== id && isRunnable(a, excludeIds) && (!shouldFailover || (canAccountLoginOrRun(a) && !hasFailedAuthWithoutFix(a))),
+    );
     if (hasOtherRunnable) {
-      const res = rotateAccount(id, excludeIds);
+      const res = rotateAccount(id, excludeIds, shouldFailover);
       const next = res.next && res.next.id !== id ? res.next : null;
       return { pool: res.pool, rotatedTo: next, failover: shouldFailover && next !== null };
     }
@@ -547,6 +789,7 @@ export function poolSnapshot(pool = loadPool()): PublicPoolSnapshot {
     lastError: a.lastError,
     hasPassword: Boolean(a.password),
     sessionExists: hasSavedSession(a),
+    canRun: isRunnable(a) && canAccountLoginOrRun(a),
     isNext: next?.id === a.id,
     resolvedProfileDir: resolveProfileDir(a),
   }));

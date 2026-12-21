@@ -58,8 +58,10 @@ async function makeSampleAssets(): Promise<{ png: Buffer; jpg: Buffer; mp4: Buff
 function startMockPixii(assets: { png: Buffer; jpg: Buffer; mp4: Buffer }) {
   let freshFlows = 0;
   let reuseFlows = 0;
+  let failDeadGalleryOnce = true;
   const logins: string[] = [];
   const videoPrompts: Array<{ format: string; prompt: string }> = [];
+  const galleryPrompts: string[] = [];
 
   const srv = http.createServer((req, res) => {
     const u = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -72,7 +74,12 @@ function startMockPixii(assets: { png: Buffer; jpg: Buffer; mp4: Buffer }) {
       res.end("<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'></svg>");
       return;
     }
-    if (u.pathname === "/media/gen-1.png") {
+    if (u.pathname === "/media/dead-gallery-3.png" && failDeadGalleryOnce) {
+      res.writeHead(500, { "content-type": "text/plain" });
+      res.end("temporary origin error");
+      return;
+    }
+    if (u.pathname === "/media/gen-1.png" || u.pathname.startsWith("/media/gallery-") || u.pathname === "/media/dead-gallery-3.png") {
       res.writeHead(200, { "content-type": "image/png" });
       res.end(assets.png);
       return;
@@ -121,6 +128,12 @@ function startMockPixii(assets: { png: Buffer; jpg: Buffer; mp4: Buffer }) {
       res.end("ok");
       return;
     }
+    if (u.pathname === "/track-gallery") {
+      galleryPrompts.push(u.searchParams.get("prompt") ?? "");
+      res.writeHead(200);
+      res.end("ok");
+      return;
+    }
 
     if (u.pathname === "/listing-builder" && u.searchParams.get("requireAuth") === "1" && !authed) {
       res.writeHead(302, { location: "/login" });
@@ -129,22 +142,35 @@ function startMockPixii(assets: { png: Buffer; jpg: Buffer; mp4: Buffer }) {
     }
 
     if (u.pathname === "/campaign") {
+      const partialRecent = u.searchParams.get("partial") === "1";
+      const failThird = u.searchParams.get("failThird") === "1";
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end(`<!doctype html><html><body>
+      res.end(`<!doctype html><html><body style="display:flex;gap:16px;margin:0;padding:12px">
         <nav id="recent">
           <button type="button" onclick="location.href='/wrong-sidebar-video'">Video - B0OLD0001</button>
         </nav>
-        <main>
+        <main style="flex:1">
           <img src="/assets/logo.svg" />
           <img src="https://m.media-amazon.com/images/I/ignored.jpg" />
           <img src="/media/gen-1.png" />
           <img src="/media/gen-2.jpg" />
-          <div id="videos"></div>
+          ${partialRecent ? `<img src="/media/gallery-prior-1.png" />` : ""}
+          <div id="videos">${partialRecent ? `<div><video src="/media/vid-1.mp4"></video></div>` : ""}</div>
         </main>
-        <aside>
+        <aside style="margin-left:auto;width:320px">
           <p>5 min install stainless mesh drain guard</p>
-          <button type="button" id="btnVideo" onclick="document.getElementById('vpanel').hidden=false">Video</button>
+          <div id="tilesGrid">
+            <button type="button" id="btnGallery" onclick="openGallery()">Gallery Image</button>
+            <button type="button" id="btnVideo" onclick="openVideo()">Video</button>
+          </div>
+          <div id="gpanel" hidden>
+            <div><button type="button" aria-label="Back" onclick="backToTiles()">← Back</button><span>Gallery Image</span> · <span>Product angles</span></div>
+            <textarea placeholder="Generate a lifestyle shot of my product" id="galleryIdea"></textarea>
+            <div id="gbanner"></div>
+            <button type="button" id="genVisualBtn" onclick="genVisual()">Generate Visual</button>
+          </div>
           <div id="vpanel" hidden>
+            <div><button type="button" aria-label="Back" onclick="backToTiles()">← Back</button> <span>Video</span></div>
             <div><span>Format</span><button type="button" id="fmtTrigger" onclick="document.getElementById('fmtMenu').hidden=false">Talking UGC</button></div>
             <div id="fmtMenu" role="menu" hidden>
               <button type="button" role="menuitem" onclick="selectFmt('Talking UGC')">Talking UGC</button>
@@ -156,7 +182,40 @@ function startMockPixii(assets: { png: Buffer; jpg: Buffer; mp4: Buffer }) {
           </div>
         </aside>
         <script>
-          let vc = 0;
+          let vc = ${partialRecent ? 1 : 0};
+          let gc = 0;
+          const failThird = ${failThird ? "true" : "false"};
+          function backToTiles() {
+            document.getElementById('gpanel').hidden = true;
+            document.getElementById('vpanel').hidden = true;
+            document.getElementById('tilesGrid').hidden = false;
+          }
+          function openGallery() {
+            document.getElementById('tilesGrid').hidden = true;
+            document.getElementById('vpanel').hidden = true;
+            document.getElementById('gpanel').hidden = false;
+          }
+          function openVideo() {
+            document.getElementById('tilesGrid').hidden = true;
+            document.getElementById('gpanel').hidden = true;
+            document.getElementById('vpanel').hidden = false;
+          }
+          function genVisual() {
+            gc++;
+            const idea = document.getElementById('galleryIdea');
+            const btn = document.getElementById('genVisualBtn');
+            const banner = document.getElementById('gbanner');
+            btn.disabled = true;
+            banner.textContent = 'Generating · 10 sec left';
+            fetch('/track-gallery?prompt=' + encodeURIComponent(idea.value));
+            setTimeout(() => {
+              banner.textContent = '';
+              btn.disabled = false;
+              const img = document.createElement('img');
+              img.src = (failThird && gc === 3) ? '/media/dead-gallery-3.png' : ('/media/gallery-' + gc + '.png');
+              document.querySelector('main').appendChild(img);
+            }, 180);
+          }
           function selectFmt(name) {
             document.getElementById('fmtTrigger').textContent = name;
             document.getElementById('fmtMenu').hidden = true;
@@ -184,11 +243,15 @@ function startMockPixii(assets: { png: Buffer; jpg: Buffer; mp4: Buffer }) {
     }
 
     const showRecent = u.searchParams.get("recent") === "1";
+    const partialCampaign = u.searchParams.get("partial") === "1";
+    const failThirdCampaign = u.searchParams.get("failThird") === "1";
+    const campaignHref = failThirdCampaign ? "/campaign?failThird=1" : partialCampaign ? "/campaign?recent=1&partial=1" : "/campaign?recent=1";
+    const recentAsin = u.searchParams.get("recentAsin") || "B0MOCK1234";
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(`<!doctype html><html><body>
       <div id="who">${currentUser}</div>
       <nav id="sidebar">
-        ${showRecent ? `<a href="/campaign?recent=1" onclick="fetch('/track-reuse')">Listing - B0MOCK1234</a>` : ""}
+        ${showRecent ? `<a href="${campaignHref}" onclick="fetch('/track-reuse')">Listing - ${recentAsin}</a>` : ""}
       </nav>
       <main id="app">
         <div id="step1"><button type="button" onclick="goStep2()">Listings</button></div>
@@ -234,13 +297,26 @@ function startMockPixii(assets: { png: Buffer; jpg: Buffer; mp4: Buffer }) {
     if (req.url === "/track-reuse") reuseFlows++;
   });
 
-  return new Promise<{ url: string; close: () => Promise<void>; stats: () => { freshFlows: number; reuseFlows: number; logins: string[]; videoPrompts: Array<{ format: string; prompt: string }> } }>((resolve) => {
+  return new Promise<{
+    url: string;
+    close: () => Promise<void>;
+    resetTracking: () => void;
+    setFailDeadGalleryOnce: (v: boolean) => void;
+    stats: () => { freshFlows: number; reuseFlows: number; logins: string[]; videoPrompts: Array<{ format: string; prompt: string }>; galleryPrompts: string[] };
+  }>((resolve) => {
     srv.listen(0, "127.0.0.1", () => {
       const addr = srv.address() as { port: number };
       resolve({
         url: `http://127.0.0.1:${addr.port}`,
         close: () => new Promise<void>((r) => srv.close(() => r())),
-        stats: () => ({ freshFlows, reuseFlows, logins, videoPrompts }),
+        resetTracking: () => {
+          galleryPrompts.length = 0;
+          videoPrompts.length = 0;
+        },
+        setFailDeadGalleryOnce: (v: boolean) => {
+          failDeadGalleryOnce = v;
+        },
+        stats: () => ({ freshFlows, reuseFlows, logins, videoPrompts, galleryPrompts }),
       });
     });
   });
@@ -264,7 +340,7 @@ describe("E2E: src/run.ts Playwright automation + account login + cookie persist
     if (sandbox) await rm(sandbox, { recursive: true, force: true });
   });
 
-  test("generateOne completes fresh flow + flat <main> images + videos + writes meta.json", async () => {
+  test("generateOne completes default images + 3 high-conversion prompt images + 2 Hindi DM-link reels and writes meta.json", async () => {
     process.chdir(sandbox);
     const { defaultConfig } = await import(`${pathToFileURL(path.join(sandbox, "src/config.ts")).href}?t=${Date.now()}`);
     const { generateOne, launch } = await import(`${pathToFileURL(path.join(sandbox, "src/run.ts")).href}?t=${Date.now()}`);
@@ -272,7 +348,9 @@ describe("E2E: src/run.ts Playwright automation + account login + cookie persist
     const cfg = defaultConfig();
     cfg.url = `${pixii.url}/listing-builder`;
     cfg.country = "IN";
-    cfg.selectors.recentWorkItem = ""; // skip 40s sidebar wait to exercise direct Fresh Flow fast
+    cfg.selectors.recentWorkItem = ""; // skip sidebar wait to exercise direct Fresh Flow fast
+    cfg.galleryImageCount = 3;
+    cfg.galleryPrompt = "Hero problem shot\nHand size closeup\nKitchen counter flatlay";
     cfg.videoFormats = ["Talking UGC", "Listing Video"];
     cfg.timing.settleMs = 200;
     cfg.timing.resultTimeoutMs = 30_000;
@@ -287,35 +365,40 @@ describe("E2E: src/run.ts Playwright automation + account login + cookie persist
       expect(res.asin).toBe("B0MOCK1234");
       expect(res.reused).toBe(false);
       expect(res.newVideos).toBe(2);
+      expect(res.newExtraImages).toBe(3);
       expect(res.didGenerate).toBe(true);
-      expect(res.carousels).toEqual(["carousels/01-carousel.png", "carousels/02-carousel.jpg"]);
-      expect(res.reels).toEqual(["reels/01-reel.mp4", "reels/02-reel.mp4"]);
-      expect(res.files).toEqual([
+      expect(res.defaultImages).toEqual(["carousels/01-carousel.png", "carousels/02-carousel.jpg"]);
+      expect(res.extraImages).toEqual(["carousels/03-carousel.png", "carousels/04-carousel.png", "carousels/05-carousel.png"]);
+      expect(res.carousels).toEqual([
         "carousels/01-carousel.png",
         "carousels/02-carousel.jpg",
-        "reels/01-reel.mp4",
-        "reels/02-reel.mp4",
+        "carousels/03-carousel.png",
+        "carousels/04-carousel.png",
+        "carousels/05-carousel.png",
       ]);
+      expect(res.reels).toEqual(["reels/01-reel.mp4", "reels/02-reel.mp4"]);
+      expect([...res.files].sort()).toEqual([...res.carousels, ...res.reels].sort());
       const meta = JSON.parse(await readFile(path.join(res.dir, "meta.json"), "utf8"));
       expect(meta.input).toBe("B0MOCK1234");
       expect(meta.asin).toBe("B0MOCK1234");
-      expect(meta.carousels).toEqual(["carousels/01-carousel.png", "carousels/02-carousel.jpg"]);
-      expect(meta.reels).toEqual(["reels/01-reel.mp4", "reels/02-reel.mp4"]);
+      expect(meta.defaultImages).toEqual(res.defaultImages);
+      expect(meta.extraImages).toEqual(res.extraImages);
+      expect(meta.galleryPromptUsed).toBe("Hero problem shot\nHand size closeup\nKitchen counter flatlay");
+      expect(meta.videoFormats).toEqual(["Talking UGC", "Listing Video"]);
+      expect(meta.carousels).toEqual(res.carousels);
+      expect(meta.reels).toEqual(res.reels);
       expect(meta.reused).toBe(false);
       expect(events).toContain("finish:images");
+      expect(events).toContain("finish:gallery-1");
+      expect(events).toContain("finish:gallery-2");
+      expect(events).toContain("finish:gallery-3");
       expect(events).toContain("finish:video-1");
       expect(events).toContain("finish:video-2");
       expect(events).toContain("finish:save");
-      expect(pixii.stats().videoPrompts).toEqual([
-        {
-          format: "Talking UGC",
-          prompt: cfg.videoPrompt,
-        },
-        {
-          format: "Listing Video",
-          prompt: cfg.videoPrompt,
-        },
-      ]);
+      expect(pixii.stats().galleryPrompts).toEqual(["Hero problem shot", "Hand size closeup", "Kitchen counter flatlay"]);
+      expect(pixii.stats().videoPrompts).toHaveLength(2);
+      expect(pixii.stats().videoPrompts.map((v) => v.format)).toEqual(["Talking UGC", "Listing Video"]);
+      expect(pixii.stats().videoPrompts[0].prompt).toContain("प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें");
     } finally {
       await ctx.close();
     }
@@ -335,6 +418,7 @@ describe("E2E: src/run.ts Playwright automation + account login + cookie persist
     const cfg = defaultConfig();
     cfg.url = `${pixii.url}/listing-builder?requireAuth=1`;
     cfg.selectors.recentWorkItem = "";
+    cfg.galleryImageCount = 0;
     cfg.videoFormats = [];
     cfg.timing.settleMs = 100;
 
@@ -353,9 +437,10 @@ describe("E2E: src/run.ts Playwright automation + account login + cookie persist
       await ctx.close();
     }
 
-    // Recent Work reuse returns didGenerate = false when 0 new videos run
+    // Recent Work reuse returns didGenerate = false when 0 new extra images/videos run
     const cfgReuse = defaultConfig();
     cfgReuse.url = `${pixii.url}/listing-builder?recent=1`;
+    cfgReuse.galleryImageCount = 0;
     cfgReuse.videoFormats = [];
     cfgReuse.timing.settleMs = 100;
     const ctx2 = await launch(false, 1280, 800, path.join(sandbox, ".browser-profile"));
@@ -363,6 +448,85 @@ describe("E2E: src/run.ts Playwright automation + account login + cookie persist
       const res2 = await generateOne(ctx2, cfgReuse, "B0MOCK1234", path.join(sandbox, "out"), false);
       expect(res2.reused).toBe(true);
       expect(res2.didGenerate).toBe(false);
+    } finally {
+      await ctx2.close();
+    }
+  }, 60_000);
+
+  test("generateOne post-save check regenerates missing gallery shot and resumeExisting finishes partial Recent Work on same account", async () => {
+    process.chdir(sandbox);
+    const { defaultConfig } = await import(`${pathToFileURL(path.join(sandbox, "src/config.ts")).href}?t=${Date.now()}`);
+    const { generateOne, launch } = await import(`${pathToFileURL(path.join(sandbox, "src/run.ts")).href}?t=${Date.now()}`);
+
+    // 1) Third gallery image returns HTTP 500 permanently during save -> post-save check detects 2/3 extras,
+    //    regenerates shot 3 on the same page, saves replacement, clears superseded dead URL, verifies complete.
+    pixii.resetTracking();
+    pixii.setFailDeadGalleryOnce(true);
+    const cfgReplace = defaultConfig();
+    cfgReplace.url = `${pixii.url}/listing-builder?recent=1&failThird=1&recentAsin=B0REPLAC01`;
+    cfgReplace.galleryImageCount = 3;
+    cfgReplace.galleryPrompt = "Shot one\nShot two\nShot three";
+    cfgReplace.videoFormats = [];
+    cfgReplace.timing.settleMs = 100;
+    cfgReplace.timing.resultTimeoutMs = 30_000;
+
+    const ctx1 = await launch(false, 1280, 800, path.join(sandbox, ".browser-profile"));
+    try {
+      const res = await generateOne(ctx1, cfgReplace, "B0REPLAC01", path.join(sandbox, "out"), false, "", () => {}, null, {
+        resumeExisting: true,
+        galleryPrompt: "Shot one\nShot two\nShot three",
+        galleryImageCount: 3,
+        videoFormats: [],
+      });
+      expect(res.reused).toBe(true);
+      expect(res.carousels).toHaveLength(5);
+      expect(res.extraImages).toHaveLength(3);
+      expect(res.postSaveRetries).toBeGreaterThanOrEqual(1);
+      expect(res.verification.complete).toBe(true);
+      expect(pixii.stats().galleryPrompts).toEqual(["Shot one", "Shot two", "Shot three", "Shot three"]);
+    } finally {
+      await ctx1.close();
+    }
+
+    // 2) Same-account resume (generations === 0) opens partial Recent Work (2 default + 1 prior extra + 1 prior video),
+    //    generates ONLY the missing 2 gallery shots + 1 missing video, and verifies 5/5 images + 2/2 reels complete.
+    pixii.resetTracking();
+    const cfgPartial = defaultConfig();
+    cfgPartial.url = `${pixii.url}/listing-builder?recent=1&partial=1&recentAsin=B0RESUME01`;
+    cfgPartial.galleryImageCount = 3;
+    cfgPartial.galleryPrompt = "Shot one\nShot two\nShot three";
+    cfgPartial.videoFormats = ["Talking UGC", "Listing Video"];
+    cfgPartial.timing.settleMs = 100;
+    cfgPartial.timing.resultTimeoutMs = 30_000;
+    cfgPartial.timing.videoTimeoutMs = 30_000;
+
+    const ctx2 = await launch(false, 1280, 800, path.join(sandbox, ".browser-profile"));
+    try {
+      const zeroGenAccount = { id: "same1", label: "Same 1", email: "same1@example.com", password: "pw", generations: 0 };
+      const res = await generateOne(
+        ctx2,
+        cfgPartial,
+        "B0RESUME01",
+        path.join(sandbox, "out"),
+        false,
+        "",
+        () => {},
+        zeroGenAccount,
+        {
+          resumeExisting: true,
+          galleryPrompt: "Shot one\nShot two\nShot three",
+          galleryImageCount: 3,
+          videoFormats: ["Talking UGC", "Listing Video"],
+        },
+      );
+      expect(res.reused).toBe(true);
+      expect(res.newExtraImages).toBe(2);
+      expect(res.newVideos).toBe(1);
+      expect(res.carousels).toHaveLength(5);
+      expect(res.reels).toHaveLength(2);
+      expect(res.verification.complete).toBe(true);
+      expect(pixii.stats().galleryPrompts).toEqual(["Shot two", "Shot three"]);
+      expect(pixii.stats().videoPrompts).toHaveLength(1);
     } finally {
       await ctx2.close();
     }
@@ -475,6 +639,7 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
         selectors: {
           recentWorkItem: "",
         },
+        galleryImageCount: 0,
         videoFormats: [],
       }),
     );
@@ -732,15 +897,29 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
       expect(await page.locator("#postGrid .tile").count()).toBe(2);
       expect(await page.textContent("#composerGen")).toContain("20261128-110000");
 
-      // 5. Settings drawer: Save button is directly visible WITHOUT opening Advanced
+      // 5. Settings drawer: Hindi DM-link reels & Save visible WITHOUT Advanced (extra Gallery Images moved under Advanced)
       await page.click("#openSettings");
       await page.waitForSelector("#drawer:not([hidden])");
-      expect(await page.inputValue("#fVideoPrompt")).toContain("10s max");
       expect(await page.inputValue("#fVideoPrompt")).toContain("प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें");
-      await page.fill("#fVideoFormats", "Listing Video");
+      await page.click("#advancedSettingsDetails > summary");
+      expect(await page.inputValue("#fGalleryPrompt")).toContain("High-conversion");
+      expect(await page.inputValue("#fGalleryCount")).toBe("0");
+      await page.selectOption("#fGalleryCount", "3");
+      await page.fill("#fGalleryPrompt", "Indian home lifestyle use\nMacro durability shot\nClean benefits flatlay");
+      await page.fill("#fVideoFormats", "Talking UGC, Listing Video");
       expect(await page.isVisible("#saveCfg")).toBe(true);
       await page.click("#saveCfg");
       await page.waitForSelector("#drawer[hidden]", { state: "attached" });
+      const savedSt = await (await fetch(`${base}/api/state`)).json();
+      expect(savedSt.galleryImageCount).toBe(3);
+      expect(savedSt.videoFormats).toEqual(["Talking UGC", "Listing Video"]);
+
+      // Reset server galleryImageCount back to 0 so fast rotation tests keep default 2-image speed
+      await fetch(`${base}/api/config`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ galleryImageCount: 0, videoFormats: [] }),
+      });
 
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);
@@ -809,6 +988,9 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
     try {
       const uiPage = await uiBrowser.newPage({ viewport: { width: 1280, height: 860 } });
       await uiPage.goto(base, { waitUntil: "networkidle" });
+      expect(await uiPage.locator("#homeGalleryCard").count()).toBe(0);
+      await uiPage.selectOption("#videoPresetSel", "Talking UGC, Listing Video");
+      expect(await uiPage.inputValue("#homeVideoPrompt")).toContain("प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें");
       await uiPage.fill("#asin", "B0AUTO2222");
       await uiPage.click("#generate");
       await uiPage.waitForSelector("#viewProgress:not([hidden])");
@@ -846,6 +1028,10 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
 
       await uiPage.waitForFunction(() => Boolean(document.querySelector('#postList .pgroup[data-asin="B0AUTO2222"]')));
       expect(await uiPage.inputValue("#caption")).toBe("Typing while B0AUTO2222 generates in background");
+      await uiPage.locator('#postList .pgroup[data-asin="B0AUTO2222"] .pitem').first().click();
+      await uiPage.waitForFunction(() => document.querySelectorAll("#postGrid .tile").length === 5);
+      expect(await uiPage.locator("#postGrid .src-badge.prompt").count()).toBe(3);
+      expect(await uiPage.locator("#postGrid .src-badge").count()).toBe(5);
     } finally {
       await uiBrowser.close();
     }
@@ -857,6 +1043,11 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
     const m2 = JSON.parse(await readFile(path.join(sandbox, "out", g2.runId, "meta.json"), "utf8"));
     expect(m1.account.id).toBe("one");
     expect(m2.account.id).toBe("two");
+    expect(m2.defaultImages).toHaveLength(2);
+    expect(m2.extraImages).toHaveLength(3);
+    expect(m2.reels).toHaveLength(2);
+    expect(m2.videoFormats).toEqual(["Talking UGC", "Listing Video"]);
+    expect(pixii.stats().videoPrompts.some((v) => v.prompt.includes("प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें"))).toBe(true);
   }, 180_000);
 
   test("Assistant chatbot adds account mails, checks status, and starts ASIN generation via UI", async () => {
@@ -1853,6 +2044,258 @@ describe("E2E: src/server.ts API + Account Pool + Playwright UI", () => {
       proc.kill();
       await proc.exited.catch(() => {});
       await rm(crudBox, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("Dual publishing posts Carousel albums and Reels to both @aureonvendor and Facebook Page Aureon and persists both links", async () => {
+    const dualBox = await createIsolatedProject();
+    const outDir = path.join(dualBox, "out", "B0DUAL9999", "20261212-120000");
+    await mkdir(path.join(outDir, "carousels"), { recursive: true });
+    await mkdir(path.join(outDir, "reels"), { recursive: true });
+    await writeFile(path.join(outDir, "carousels", "01.jpg"), assets.jpg);
+    await writeFile(path.join(outDir, "carousels", "02.jpg"), assets.jpg);
+    await writeFile(path.join(outDir, "reels", "01-reel.mp4"), assets.mp4);
+    await writeFile(
+      path.join(outDir, "meta.json"),
+      JSON.stringify({ asin: "B0DUAL9999", generationId: "20261212-120000", savedAt: "2026-12-12T12:00:00.000Z" }),
+    );
+
+    const calls: string[] = [];
+    let igContSeq = 0;
+    let igPubSeq = 0;
+    let fbPhotoSeq = 0;
+    let mockOrigin = "";
+
+    const mockMeta = http.createServer(async (req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (u.pathname.startsWith("/public/")) {
+        res.writeHead(200, { "content-type": u.pathname.endsWith(".mp4") ? "video/mp4" : "image/jpeg" });
+        res.end(u.pathname.endsWith(".mp4") ? assets.mp4 : assets.jpg);
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      calls.push(`${req.method} ${u.pathname}`);
+
+      if (u.pathname === "/v23.0/me/permissions") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              { permission: "pages_show_list", status: "granted" },
+              { permission: "pages_read_engagement", status: "granted" },
+              { permission: "pages_manage_posts", status: "granted" },
+              { permission: "instagram_basic", status: "granted" },
+              { permission: "instagram_content_publish", status: "granted" },
+            ],
+          }),
+        );
+        return;
+      }
+      if (u.pathname === "/v23.0/me/accounts") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "1151147124746073",
+                name: "Aureon",
+                access_token: "EAAPAGE_DUAL_MOCK",
+                tasks: ["MANAGE", "CREATE_CONTENT"],
+                instagram_business_account: { id: "17841471235123751", username: "aureonvendor" },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (u.pathname === "/v23.0/17841471235123751") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "17841471235123751", username: "aureonvendor" }));
+        return;
+      }
+      if (u.pathname === "/v23.0/17841471235123751/media") {
+        igContSeq += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        if (raw.includes("upload_type=resumable")) {
+          res.end(JSON.stringify({ id: `cont_ig_${igContSeq}`, uri: `${mockOrigin}/rupload/ig_${igContSeq}` }));
+        } else {
+          res.end(JSON.stringify({ id: `cont_ig_${igContSeq}` }));
+        }
+        return;
+      }
+      if (u.pathname.startsWith("/rupload/")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ success: true }));
+        return;
+      }
+      if (/^\/v23\.0\/cont_ig_\d+$/.test(u.pathname)) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ status_code: "FINISHED" }));
+        return;
+      }
+      if (u.pathname === "/v23.0/17841471235123751/media_publish") {
+        igPubSeq += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: `ig_pub_${igPubSeq}` }));
+        return;
+      }
+      if (/^\/v23\.0\/ig_pub_\d+$/.test(u.pathname)) {
+        const num = u.pathname.split("_").pop();
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ permalink: `https://www.instagram.com/p/IG_DUAL_${num}/` }));
+        return;
+      }
+      if (u.pathname === "/v23.0/1151147124746073/photos") {
+        fbPhotoSeq += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: `fb_ph_${fbPhotoSeq}` }));
+        return;
+      }
+      if (u.pathname === "/v23.0/1151147124746073/feed") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "fb_album_1" }));
+        return;
+      }
+      if (u.pathname === "/v23.0/1151147124746073/video_reels") {
+        res.writeHead(200, { "content-type": "application/json" });
+        if (raw.includes("upload_phase=start")) {
+          res.end(JSON.stringify({ video_id: "fb_vid_1", upload_url: `${mockOrigin}/rupload/fb_vid_1` }));
+        } else {
+          res.end(JSON.stringify({ success: true }));
+        }
+        return;
+      }
+      if (u.pathname === "/v23.0/fb_album_1") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ permalink_url: "https://www.facebook.com/Aureon/posts/fb_album_1" }));
+        return;
+      }
+      if (u.pathname === "/v23.0/fb_vid_1") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ permalink_url: "https://www.facebook.com/reel/fb_vid_1" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [] }));
+    });
+
+    await new Promise<void>((resolve) => mockMeta.listen(0, "127.0.0.1", resolve));
+    const metaPort = (mockMeta.address() as { port: number }).port;
+    mockOrigin = `http://127.0.0.1:${metaPort}`;
+
+    const appPort = await new Promise<number>((resolve) => {
+      const s = http.createServer();
+      s.listen(0, "127.0.0.1", () => {
+        const p = (s.address() as { port: number }).port;
+        s.close(() => resolve(p));
+      });
+    });
+
+    const proc = Bun.spawn([BUN_BIN, "run", "src/server.ts"], {
+      cwd: dualBox,
+      env: {
+        ...process.env,
+        PORT: String(appPort),
+        META_GRAPH_ORIGIN: mockOrigin,
+        PUBLIC_MEDIA_BASE: `${mockOrigin}/public`,
+        META_ACCESS_TOKEN: "EAA_MOCK_DUAL",
+        META_IG_USER_ID: "17841471235123751",
+        CLOUDFLARE_WORKER_URL: "",
+        CLOUDFLARE_WORKER_ADMIN_KEY: "",
+        ADMIN_API_KEY: "",
+        META_APP_ID: "",
+        META_APP_SECRET: "",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const base = `http://127.0.0.1:${appPort}`;
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        try {
+          const r = await fetch(`${base}/api/health`);
+          if (r.ok) break;
+        } catch {}
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      const igStat = await (await fetch(`${base}/api/instagram?refresh=1`)).json();
+      expect(igStat.username).toBe("aureonvendor");
+      expect(igStat.fbPage?.ready).toBe(true);
+      expect(igStat.fbPage?.linkedPage?.pageName).toBe("Aureon");
+
+      const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+      await page.goto(base, { waitUntil: "networkidle" });
+      await page.click('button[data-goto="posts"]');
+      await page.waitForSelector("#viewPosts:not([hidden])");
+
+      await page.waitForSelector("#publishTargetsSel:not([hidden])");
+      expect(await page.inputValue("#publishTargetsSel")).toBe("both");
+      expect(await page.textContent("#fbCapBanner")).toContain("Aureon");
+      expect(await page.textContent("#publish")).toBe("Publish Carousel to IG + FB (Aureon)");
+
+      // Switching selector to Instagram only preserves exact IG label
+      await page.selectOption("#publishTargetsSel", "instagram");
+      expect(await page.textContent("#publish")).toBe("Publish Carousel to Instagram");
+
+      // Switch back to Both and publish live in UI
+      await page.selectOption("#publishTargetsSel", "both");
+      expect(await page.textContent("#publish")).toBe("Publish Carousel to IG + FB (Aureon)");
+      await page.fill("#caption", "Dual Carousel Post across IG + Aureon FB Page");
+      await page.click("#publish");
+
+      await page.waitForFunction(() => document.getElementById("pubNote")?.textContent?.includes("Open FB"));
+      const noteText = await page.textContent("#pubNote");
+      expect(noteText).toContain("@aureonvendor");
+      expect(noteText).toContain("FB:Aureon");
+      expect(noteText).toContain("Open IG");
+      expect(noteText).toContain("Open FB");
+
+      await page.waitForSelector("#pubHistory:not([hidden])");
+      const histText = await page.textContent("#pubHistory");
+      expect(histText).toContain("Open IG ↗");
+      expect(histText).toContain("Open FB ↗");
+
+      // Publish Reel across both IG + FB Page
+      const reelRes = await fetch(`${base}/api/instagram/publish`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId: "B0DUAL9999/20261212-120000",
+          asin: "B0DUAL9999",
+          mode: "reel",
+          files: ["reels/01-reel.mp4"],
+          caption: "Dual Reel Post across IG + Aureon FB Page",
+          platforms: ["instagram", "facebook"],
+        }),
+      });
+      expect(reelRes.status).toBe(200);
+      const reelJson = await reelRes.json();
+      expect(reelJson.platforms).toEqual(["instagram", "facebook"]);
+      expect(reelJson.fbPageId).toBe("1151147124746073");
+      expect(reelJson.fbPageName).toBe("Aureon");
+      expect(reelJson.fbPostId).toBe("fb_vid_1");
+      expect(reelJson.fbPermalink).toBe("https://www.facebook.com/reel/fb_vid_1");
+
+      const publishedRaw = JSON.parse(await readFile(path.join(outDir, "published.json"), "utf8")) as Array<Record<string, unknown>>;
+      expect(publishedRaw.length).toBe(2);
+      expect(publishedRaw[0].platforms).toEqual(["instagram", "facebook"]);
+      expect(publishedRaw[0].fbPostId).toBe("fb_vid_1");
+      expect(publishedRaw[1].platforms).toEqual(["instagram", "facebook"]);
+      expect(publishedRaw[1].fbPostId).toBe("fb_album_1");
+      expect(calls.some((c) => c === "POST /v23.0/1151147124746073/feed")).toBe(true);
+      expect(calls.some((c) => c === "POST /v23.0/1151147124746073/video_reels")).toBe(true);
+    } finally {
+      await browser.close();
+      proc.kill();
+      await proc.exited.catch(() => {});
+      await new Promise<void>((resolve) => mockMeta.close(() => resolve()));
+      await rm(dualBox, { recursive: true, force: true });
     }
   }, 60_000);
 });

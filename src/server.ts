@@ -9,15 +9,18 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import path from "node:path";
-import { mkdir, readFile, readdir, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { BrowserContext } from "playwright";
 import {
   addAccount,
   addAccountsBulk,
+  canAccountLoginOrRun,
+  classifyAccountError,
   extendContextCookies25Years,
   getAccount,
+  hasFailedAuthWithoutFix,
   hasSavedSession,
   importDefaultProfile,
   loadPool,
@@ -32,8 +35,16 @@ import {
   setRotateAfterNewGeneration,
   updateAccount,
 } from "./accounts";
-import { configProblems, loadConfig, saveConfig, type SiteConfig } from "./config";
-import { normalizeBrandProfile, type IgBrandProfile } from "./branding";
+import {
+  DEFAULT_GALLERY_PROMPT,
+  DEFAULT_REEL_CTA_OVERLAY,
+  DEFAULT_VIDEO_PROMPT,
+  configProblems,
+  loadConfig,
+  saveConfig,
+  type SiteConfig,
+} from "./config";
+import { applyReelCtaOverlay, normalizeBrandProfile, type IgBrandProfile } from "./branding";
 import {
   asinFolderName,
   dedupeAsinGenerations,
@@ -51,18 +62,26 @@ import { writeCaption, writeDmReplies } from "./captions";
 import { amazonDomain, deleteScrape, extractAsin, hasApifyToken, listScrapes, loadScrape, saveManualScrape, scrapeAsin, type ScrapeRecord } from "./amazon";
 import {
   checkDmCapabilities,
+  checkFacebookPageCapabilities,
   exchangeLongLivedToken,
   fetchPublishedReels,
   fetchReelComments,
   mapWithConcurrency,
+  publishToFacebookPage,
   publishToInstagram,
   replyToComment,
   resolveAccount,
   resolveAllAccounts,
+  resolveLinkedFacebookPage,
   searchIgAudio,
   sendCommentPrivateReply,
   type DmCapabilities,
+  type FacebookPageInfo,
+  type FacebookPublishResult,
+  type FbPublishCapabilities,
   type PublishedReel,
+  type PublishMedia,
+  type PublishTarget,
 } from "./instagram";
 import { publicUrl, toJpegs } from "./mediahost";
 import {
@@ -166,6 +185,12 @@ export type GenerationJob = {
   asin: string;
   country: string;
   prompt: string;
+  galleryPrompt: string;
+  galleryImageCount: number | null;
+  videoFormats: string[] | null;
+  videoPrompt: string;
+  reelCtaOverlayEnabled: boolean | null;
+  reelCtaOverlayText: string | null;
   targetIgUserId: string | null;
   targetUsername: string | null;
   brandName: string | null;
@@ -211,16 +236,47 @@ function isAnyRunning(): boolean {
   return activeWorkers > 0 || jobs.some((j) => j.phase === "queued" || j.phase === "running");
 }
 
-function buildSteps(cfg: SiteConfig): Step[] {
+function parseVideoFormatsInput(raw: unknown): string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (Array.isArray(raw)) {
+    return raw.map((f) => String(f ?? "").trim()).filter(Boolean);
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (/^(?:none|skip|off|0)$/i.test(trimmed)) return [];
+    return trimmed
+      .split(",")
+      .map((f) => f.trim())
+      .filter(Boolean);
+  }
+  return undefined;
+}
+
+function buildSteps(
+  cfg: SiteConfig,
+  galleryCountOverride?: number | null,
+  videoFormatsOverride?: string[] | null,
+): Step[] {
+  const extraCount =
+    typeof galleryCountOverride === "number" && Number.isFinite(galleryCountOverride)
+      ? Math.max(0, Math.min(6, Math.round(galleryCountOverride)))
+      : Math.max(0, cfg.galleryImageCount ?? 0);
+  const formats = Array.isArray(videoFormatsOverride) ? videoFormatsOverride : cfg.videoFormats;
   return [
     { id: "open", label: "Opening Pixii", state: "pending" },
-    { id: "images", label: "Generating the listing images", state: "pending" },
-    ...cfg.videoFormats.map((format, i) => ({
-      id: `video-${i + 1}`,
-      label: `Video ${i + 1} · ${format}`,
+    { id: "images", label: "Generating default listing images", state: "pending" },
+    ...Array.from({ length: extraCount }, (_, i) => ({
+      id: `gallery-${i + 1}`,
+      label: `High-conversion image ${i + 1}/${extraCount} · prompt shot`,
       state: "pending" as StepState,
     })),
-    { id: "save", label: "Saving the files", state: "pending" },
+    ...formats.map((format, i) => ({
+      id: `video-${i + 1}`,
+      label: `Video ${i + 1}/${formats.length} · ${format} (Hindi DM link)`,
+      state: "pending" as StepState,
+    })),
+    { id: "save", label: formats.length > 0 ? "Saving images & reels" : "Saving the images", state: "pending" },
   ];
 }
 
@@ -404,16 +460,55 @@ function applyJobProgress(job: GenerationJob, event: ProgressEvent) {
   broadcast("state", snapshotState());
 }
 
-async function closeContextEntry(resolvedDir: string) {
-  const entry = openContexts.get(resolvedDir);
+function ensureUnauthenticatedSessionMarkerIfMissing(profileDir: string) {
+  const sessionPath = path.join(profileDir, "session.json");
+  if (existsSync(sessionPath)) return;
+  const hasCookiesDb =
+    existsSync(path.join(profileDir, "Default", "Network", "Cookies")) ||
+    existsSync(path.join(profileDir, "Default", "Cookies"));
+  if (!hasCookiesDb) return;
+  try {
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(sessionPath, `${JSON.stringify({ cookies: [], origins: [] }, null, 2)}\n`, "utf8");
+  } catch {
+    // ignore marker write errors
+  }
+}
+
+async function closeContextEntry(resolvedDir: string, options: { forceUnauthenticated?: boolean } = {}) {
+  const key = path.resolve(resolvedDir);
+  const entry = openContexts.get(key) ?? openContexts.get(resolvedDir);
   if (!entry) return;
+  openContexts.delete(key);
   openContexts.delete(resolvedDir);
-  await extendContextCookies25Years(entry.ctx, entry.profileDir);
+  const onLoginPage = await Promise.all(
+    entry.ctx.pages().map(async (p) => {
+      try {
+        return /\/login/i.test(p.url()) || (await p.locator('input[type="password"]').count().catch(() => 0)) > 0;
+      } catch {
+        return false;
+      }
+    }),
+  )
+    .then((arr) => arr.some(Boolean))
+    .catch(() => false);
+  const unauthenticated = Boolean(options.forceUnauthenticated || onLoginPage);
+  if (!unauthenticated) {
+    await extendContextCookies25Years(entry.ctx, entry.profileDir);
+  } else {
+    // Persist raw unauthenticated storageState without extending cookies to 25y so
+    // Default/Network/Cookies tracking SQLite does not fool hasSavedSession.
+    await mkdir(entry.profileDir, { recursive: true }).catch(() => {});
+    await entry.ctx.storageState({ path: path.join(entry.profileDir, "session.json") }).catch(() => {});
+    ensureUnauthenticatedSessionMarkerIfMissing(entry.profileDir);
+  }
   await entry.ctx.close().catch(() => {});
   if (entry.accountId) {
     const acc = getAccount(entry.accountId);
-    if (acc && acc.enabled && hasSavedSession(acc) && acc.status === "needs_login") {
+    if (acc && acc.enabled && !unauthenticated && hasSavedSession(acc) && acc.status === "needs_login") {
       updateAccount(entry.accountId, { status: "ready", lastError: null });
+    } else if (acc && acc.enabled && unauthenticated && !hasSavedSession(acc) && acc.status === "ready") {
+      updateAccount(entry.accountId, { status: "needs_login" });
     }
   }
 }
@@ -459,8 +554,15 @@ function snapshotState() {
   const timingStats = computeLocalTimingStats();
   return {
     site: { name: cfg.name, url: cfg.url, country: cfg.country },
+    galleryImageCount: cfg.galleryImageCount,
+    galleryPrompt: cfg.galleryPrompt,
+    defaultGalleryPrompt: DEFAULT_GALLERY_PROMPT,
     videoFormats: cfg.videoFormats,
     videoPrompt: cfg.videoPrompt,
+    defaultVideoPrompt: DEFAULT_VIDEO_PROMPT,
+    reelCtaOverlayEnabled: cfg.reelCtaOverlayEnabled,
+    reelCtaOverlayText: cfg.reelCtaOverlayText,
+    defaultReelCtaOverlay: DEFAULT_REEL_CTA_OVERLAY,
     selectors: cfg.selectors,
     problems: configProblems(cfg),
     browser: {
@@ -516,6 +618,12 @@ type PublishedEntry = {
   caption: string;
   musicTitle?: string | null;
   musicDelivery?: string | null;
+  platforms?: PublishTarget[];
+  fbPageId?: string | null;
+  fbPageName?: string | null;
+  fbPostId?: string | null;
+  fbPermalink?: string | null;
+  fbError?: string | null;
 };
 
 type FileInfo = {
@@ -525,6 +633,7 @@ type FileInfo = {
   size: number;
   kind: "image" | "video" | "file";
   target: "carousel" | "reel" | "other";
+  source?: "default" | "prompt";
 };
 
 type RunInfo = {
@@ -533,6 +642,9 @@ type RunInfo = {
   generationId: string;
   item: string | null;
   prompt: string | null;
+  galleryPromptUsed?: string | null;
+  defaultImageCount?: number;
+  extraImageCount?: number;
   savedAt: string | null;
   site: string | null;
   targetIgUserId: string | null;
@@ -540,6 +652,10 @@ type RunInfo = {
   brandName: string | null;
   watermarkApplied: boolean;
   watermarkedFor: string | null;
+  reelCtaOverlayApplied: boolean;
+  reelCtaOverlayText: string | null;
+  reelCtaOverlayFiles: Record<string, string>;
+  reelCtaOverlayUpdatedAt: number | null;
   carousels: FileInfo[];
   reels: FileInfo[];
   files: FileInfo[];
@@ -645,6 +761,15 @@ async function readGenerationRun(
   }
 
   const carousels = await scanSubfolder(dir, "carousels", id);
+  const extraSet = new Set(
+    Array.isArray(meta.extraImages) ? meta.extraImages.filter((x): x is string => typeof x === "string") : [],
+  );
+  const hasSourceSplit = Array.isArray(meta.defaultImages) || extraSet.size > 0;
+  if (hasSourceSplit) {
+    for (const c of carousels) {
+      c.source = extraSet.has(c.name) ? "prompt" : "default";
+    }
+  }
   const reels = await scanSubfolder(dir, "reels", id);
   const files: FileInfo[] = [...carousels, ...reels];
 
@@ -694,6 +819,13 @@ async function readGenerationRun(
     generationId,
     item,
     prompt: typeof meta.prompt === "string" ? meta.prompt : null,
+    galleryPromptUsed: typeof meta.galleryPromptUsed === "string" ? meta.galleryPromptUsed : null,
+    ...(hasSourceSplit
+      ? {
+          defaultImageCount: carousels.filter((c) => c.source !== "prompt").length,
+          extraImageCount: carousels.filter((c) => c.source === "prompt").length,
+        }
+      : {}),
     savedAt: typeof meta.savedAt === "string" ? meta.savedAt : null,
     site: typeof meta.site === "string" ? meta.site : null,
     targetIgUserId,
@@ -701,6 +833,19 @@ async function readGenerationRun(
     brandName: typeof meta.brandName === "string" && meta.brandName.trim() ? meta.brandName.trim() : null,
     watermarkApplied: meta.watermarkApplied === true,
     watermarkedFor: typeof meta.watermarkedFor === "string" && meta.watermarkedFor.trim() ? meta.watermarkedFor.trim() : null,
+    reelCtaOverlayApplied: meta.reelCtaOverlayApplied === true,
+    reelCtaOverlayText:
+      typeof meta.reelCtaOverlayText === "string" && meta.reelCtaOverlayText.trim()
+        ? meta.reelCtaOverlayText.trim()
+        : null,
+    reelCtaOverlayFiles:
+      meta.reelCtaOverlayFiles && typeof meta.reelCtaOverlayFiles === "object"
+        ? (meta.reelCtaOverlayFiles as Record<string, string>)
+        : {},
+    reelCtaOverlayUpdatedAt:
+      typeof meta.reelCtaOverlayUpdatedAt === "number" && Number.isFinite(meta.reelCtaOverlayUpdatedAt)
+        ? meta.reelCtaOverlayUpdatedAt
+        : null,
     carousels,
     reels,
     files,
@@ -810,12 +955,14 @@ type IgStatus = {
   igUserId: string | null;
   brand: string;
   error: string | null;
+  fbPage?: FbPublishCapabilities | null;
 };
 
 const brandName = () => (process.env.IG_BRAND ?? "").trim().replace(/^@/, "") || "aureonclips";
 
 let igCache: { at: number; status: IgStatus } | null = null;
 let dmCapCache: { at: number; caps: DmCapabilities } | null = null;
+let fbCapCache: { at: number; igUserId: string; caps: FbPublishCapabilities } | null = null;
 let reelsCache: { at: number; igUserId: string; reels: PublishedReel[] } | null = null;
 let dmRunning = false;
 
@@ -826,6 +973,7 @@ type PublishJob = {
   asin: string;
   mode: "carousel" | "reel";
   effectiveMode: "carousel" | "reel";
+  platforms: PublishTarget[];
   files: string[];
   caption: string;
   autoCaption: boolean;
@@ -839,6 +987,11 @@ type PublishJob = {
   mediaId: string | null;
   permalink: string | null;
   username: string | null;
+  fbPageId: string | null;
+  fbPageName: string | null;
+  fbPostId: string | null;
+  fbPermalink: string | null;
+  fbError: string | null;
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;
@@ -857,6 +1010,7 @@ function toPublicPublishJob(job: PublishJob) {
     asin: job.asin,
     mode: job.mode,
     effectiveMode: job.effectiveMode,
+    platforms: job.platforms,
     files: job.files,
     musicTitle: job.music && job.music.source !== "none" ? job.music.title || job.music.presetId || job.music.uploadName || "Instrumental" : null,
     musicDelivery: job.music && job.music.source !== "none" ? job.music.delivery : null,
@@ -867,6 +1021,11 @@ function toPublicPublishJob(job: PublishJob) {
     permalink: job.permalink,
     username: job.username,
     igUserId: job.igUserId,
+    fbPageId: job.fbPageId,
+    fbPageName: job.fbPageName,
+    fbPostId: job.fbPostId,
+    fbPermalink: job.fbPermalink,
+    fbError: job.fbError,
     createdAt: job.createdAt,
     startedAt: job.startedAt,
     finishedAt: job.finishedAt,
@@ -894,7 +1053,7 @@ function withRunDirLock<T>(dir: string, fn: () => Promise<T>): Promise<T> {
 async function igStatus(refresh = false): Promise<IgStatus> {
   const token = (process.env.META_ACCESS_TOKEN ?? "").trim();
   const knownId = (process.env.META_IG_USER_ID ?? "").trim() || null;
-  const base: IgStatus = { connected: false, username: null, igUserId: knownId, brand: brandName(), error: null };
+  const base: IgStatus = { connected: false, username: null, igUserId: knownId, brand: brandName(), error: null, fbPage: null };
 
   if (!token) return { ...base, error: "No Instagram token saved yet — connect an account below." };
   const ttl = igCache?.status.connected ? 60_000 : 10_000;
@@ -902,7 +1061,17 @@ async function igStatus(refresh = false): Promise<IgStatus> {
 
   try {
     const account = await resolveAccount(token, knownId ?? undefined);
-    const status: IgStatus = { ...base, connected: true, username: account.username, igUserId: account.igUserId };
+    let fbPage: FbPublishCapabilities | null = null;
+    if (!token.startsWith("IG")) {
+      const fbTtl = 60_000;
+      if (!refresh && fbCapCache && fbCapCache.igUserId === account.igUserId && Date.now() - fbCapCache.at < fbTtl) {
+        fbPage = fbCapCache.caps;
+      } else {
+        fbPage = await checkFacebookPageCapabilities(token, account.igUserId).catch(() => null);
+        if (fbPage) fbCapCache = { at: Date.now(), igUserId: account.igUserId, caps: fbPage };
+      }
+    }
+    const status: IgStatus = { ...base, connected: true, username: account.username, igUserId: account.igUserId, fbPage };
     igCache = { at: Date.now(), status };
     return status;
   } catch (err) {
@@ -1355,6 +1524,33 @@ async function autoEnableReelAutoDm(params: {
   await syncAutoDmToCloud().catch(() => {});
 }
 
+function parsePublishTargets(raw: unknown, publishToFacebook?: unknown): PublishTarget[] {
+  const out: PublishTarget[] = [];
+  if (Array.isArray(raw)) {
+    for (const v of raw) {
+      const s = String(v ?? "").trim().toLowerCase();
+      if (s === "instagram" || s === "ig") {
+        if (!out.includes("instagram")) out.push("instagram");
+      } else if (s === "facebook" || s === "fb") {
+        if (!out.includes("facebook")) out.push("facebook");
+      } else if (s === "both") {
+        if (!out.includes("instagram")) out.push("instagram");
+        if (!out.includes("facebook")) out.push("facebook");
+      }
+    }
+  } else if (typeof raw === "string") {
+    const s = raw.trim().toLowerCase();
+    if (s === "both") return ["instagram", "facebook"];
+    if (s === "facebook" || s === "fb") return ["facebook"];
+    if (s === "instagram" || s === "ig") return ["instagram"];
+  }
+  if (publishToFacebook === true && !out.includes("facebook")) {
+    if (out.length === 0) out.push("instagram");
+    out.push("facebook");
+  }
+  return out.length > 0 ? out : ["instagram"];
+}
+
 async function executePublishJob(job: PublishJob) {
   const creds = resolveIgCredentials(job.igUserId || job.targetAccount);
   const account = await resolveAccount(creds.token, creds.igUserId).catch((err) => {
@@ -1363,6 +1559,10 @@ async function executePublishJob(job: PublishJob) {
   const token = creds.token;
   job.igUserId = account.igUserId;
   job.username = account.username;
+
+  const targets = job.platforms.length > 0 ? job.platforms : (["instagram"] as PublishTarget[]);
+  const wantIg = targets.includes("instagram");
+  const wantFb = targets.includes("facebook");
 
   const setStage = (stage: string) => {
     job.stage = stage;
@@ -1400,14 +1600,17 @@ async function executePublishJob(job: PublishJob) {
   const imageFiles = resolvedFiles.filter((r) => !r.isVideo).map((r) => r.file);
   let preparedImages: string[] = [];
   if (imageFiles.length > 0) {
-    setStage(`Preparing ${imageFiles.length} image(s) for Instagram`);
+    setStage(`Preparing ${imageFiles.length} image(s)`);
     preparedImages = await toJpegs(imageFiles);
   }
 
-  let media: { url: string; kind: "image" | "video" }[] = [];
+  let igMedia: PublishMedia[] = [];
+  let fbMedia: PublishMedia[] = [];
   let effectiveMode: "carousel" | "reel" = job.mode;
   let attachAudioId: string | null = null;
   const music = job.music;
+  const hasPublicBase = Boolean((process.env.PUBLIC_MEDIA_BASE ?? "").trim());
+  const hasMockGraph = Boolean((process.env.META_GRAPH_ORIGIN ?? "").trim());
 
   if (job.mode === "carousel" && music && music.source !== "none") {
     const label = music.title || music.presetId || music.uploadName || "Instrumental";
@@ -1424,9 +1627,22 @@ async function executePublishJob(job: PublishJob) {
         audioPath,
         slideSec: music.slideDurationSec,
       });
-      setStage("Uploading slideshow Reel to public host");
-      const url = await publicUrl(videoFile, job.runId, OUT_ROOT);
-      media = [{ url, kind: "video" }];
+      const canDirectResumable = !token.startsWith("IG") && !hasMockGraph && !hasPublicBase;
+      if (canDirectResumable) {
+        const directItem: PublishMedia = {
+          url: "",
+          kind: "video",
+          localFile: videoFile,
+          fallbackUrl: () => publicUrl(videoFile, job.runId, OUT_ROOT, { preferWorker: true, verify: true }),
+        };
+        igMedia = [directItem];
+        fbMedia = [directItem];
+      } else {
+        setStage("Uploading slideshow Reel to public host");
+        const url = await publicUrl(videoFile, job.runId, OUT_ROOT, { preferWorker: true, verify: true });
+        igMedia = [{ url, kind: "video" }];
+        fbMedia = [{ url, kind: "video" }];
+      }
       effectiveMode = "reel";
       job.effectiveMode = "reel";
       if (music.source === "ig" && music.audioId && !token.startsWith("IG")) {
@@ -1443,18 +1659,25 @@ async function executePublishJob(job: PublishJob) {
         audioPath,
         durationSec: 8,
       });
-      const uploadTargets: Array<{ file: string; kind: "image" | "video" }> = [
-        { file: coverVideo, kind: "video" },
-        ...preparedImages.slice(1).map((img) => ({ file: img, kind: "image" as const })),
-      ];
-      let uploaded = 0;
-      setStage(`Uploading ${uploadTargets.length} carousel items in parallel`);
-      media = await mapWithConcurrency(uploadTargets, 4, async (item) => {
-        const url = await publicUrl(item.file, job.runId, OUT_ROOT);
-        uploaded += 1;
-        setStage(`Uploaded ${uploaded}/${uploadTargets.length} items to public host`);
-        return { url, kind: item.kind };
-      });
+      if (wantIg) {
+        const uploadTargets: Array<{ file: string; kind: "image" | "video" }> = [
+          { file: coverVideo, kind: "video" },
+          ...preparedImages.slice(1).map((img) => ({ file: img, kind: "image" as const })),
+        ];
+        let uploaded = 0;
+        setStage(`Uploading ${uploadTargets.length} carousel items in parallel`);
+        igMedia = await mapWithConcurrency(uploadTargets, 4, async (item) => {
+          const url = await publicUrl(item.file, job.runId, OUT_ROOT, { preferWorker: true, verify: true });
+          uploaded += 1;
+          setStage(`Uploaded ${uploaded}/${uploadTargets.length} items to public host`);
+          return { url, kind: item.kind, localFile: item.file };
+        });
+      }
+      fbMedia = preparedImages.map((img, i) => ({
+        url: i > 0 ? (igMedia[i]?.url ?? "") : "",
+        kind: "image",
+        localFile: img,
+      }));
     }
   } else {
     let imgIdx = 0;
@@ -1462,51 +1685,127 @@ async function executePublishJob(job: PublishJob) {
       file: entry.isVideo ? entry.file : preparedImages[imgIdx++],
       kind: (entry.isVideo ? "video" : "image") as "image" | "video",
     }));
-    let uploaded = 0;
-    if (uploadTargets.length > 1) {
-      setStage(`Uploading ${uploadTargets.length} items to public host in parallel`);
+    const canDirectResumableReel =
+      uploadTargets.length === 1 &&
+      uploadTargets[0].kind === "video" &&
+      !token.startsWith("IG") &&
+      !hasMockGraph &&
+      !hasPublicBase;
+    if (canDirectResumableReel) {
+      const targetVideo = uploadTargets[0].file;
+      const directItem: PublishMedia = {
+        url: "",
+        kind: "video",
+        localFile: targetVideo,
+        fallbackUrl: () => publicUrl(targetVideo, job.runId, OUT_ROOT, { preferWorker: true, verify: true }),
+      };
+      igMedia = [directItem];
+      fbMedia = [directItem];
+    } else if (!wantIg && wantFb && !hasPublicBase && !hasMockGraph && uploadTargets.every((u) => u.kind === "image")) {
+      fbMedia = uploadTargets.map((item) => ({ url: "", kind: "image", localFile: item.file }));
     } else {
-      setStage("Uploading media to public host");
+      let uploaded = 0;
+      if (uploadTargets.length > 1) {
+        setStage(`Uploading ${uploadTargets.length} items to public host in parallel`);
+      } else {
+        setStage("Uploading media to public host");
+      }
+      const hosted = await mapWithConcurrency(uploadTargets, 4, async (item) => {
+        const url = await publicUrl(item.file, job.runId, OUT_ROOT, { preferWorker: true, verify: true });
+        uploaded += 1;
+        setStage(`Uploaded ${uploaded}/${uploadTargets.length} item(s) to public host`);
+        return { url, kind: item.kind, localFile: item.file };
+      });
+      igMedia = hosted;
+      fbMedia = hosted;
     }
-    media = await mapWithConcurrency(uploadTargets, 4, async (item) => {
-      const url = await publicUrl(item.file, job.runId, OUT_ROOT);
-      uploaded += 1;
-      setStage(`Uploaded ${uploaded}/${uploadTargets.length} item(s) to public host`);
-      return { url, kind: item.kind };
-    });
   }
 
-  let result: { mediaId: string; permalink: string | null };
-  try {
-    result = await publishToInstagram({
-      token,
-      igUserId: account.igUserId,
-      caption: job.caption,
-      media,
-      audioId: attachAudioId,
-      audioVolume: 100,
-      videoVolume: 0,
-      onStage: setStage,
-    });
-  } catch (err) {
-    const msg = (err as Error).message;
-    if (/\(190|expired|session|OAuth/i.test(msg)) igCache = null;
-    // If Meta rejects native audio_configuration on a slideshow video, fall back to the muxed video audio seamlessly.
-    if (attachAudioId && /audio|100|2207|parameter|not supported/i.test(msg)) {
-      log("warn", `[${job.asin}] IG audio_configuration fallback to embedded audio: ${msg}`);
-      result = await publishToInstagram({
+  let linkedFbPage: FacebookPageInfo | undefined;
+  let igError: string | null = null;
+  let fbError: string | null = null;
+
+  if (wantFb) {
+    try {
+      linkedFbPage = await resolveLinkedFacebookPage(token, account.igUserId);
+      job.fbPageId = linkedFbPage.pageId;
+      job.fbPageName = linkedFbPage.pageName;
+    } catch (err) {
+      fbError = (err as Error).message;
+      job.fbError = fbError;
+      if (!wantIg) throw err;
+    }
+  }
+
+  const runIg = async (): Promise<{ mediaId: string; permalink: string | null }> => {
+    try {
+      return await publishToInstagram({
         token,
         igUserId: account.igUserId,
         caption: job.caption,
-        media,
+        media: igMedia,
+        audioId: attachAudioId,
+        audioVolume: 100,
+        videoVolume: 0,
         onStage: setStage,
       });
-    } else {
+    } catch (err) {
+      const msg = (err as Error).message;
+      if (/\(190|expired|session|OAuth/i.test(msg)) {
+        igCache = null;
+        fbCapCache = null;
+      }
+      // If Meta rejects native audio_configuration on a slideshow video, fall back to the muxed video audio seamlessly.
+      if (attachAudioId && /audio|100|2207|parameter|not supported/i.test(msg)) {
+        log("warn", `[${job.asin}] IG audio_configuration fallback to embedded audio: ${msg}`);
+        return await publishToInstagram({
+          token,
+          igUserId: account.igUserId,
+          caption: job.caption,
+          media: igMedia,
+          onStage: setStage,
+        });
+      }
       throw err;
     }
+  };
+
+  const runFb = async (): Promise<FacebookPublishResult> => {
+    if (fbError) throw new Error(fbError);
+    return await publishToFacebookPage({
+      token,
+      igUserId: account.igUserId,
+      page: linkedFbPage,
+      caption: job.caption,
+      media: fbMedia,
+      onStage: wantIg ? undefined : setStage,
+    });
+  };
+
+  const [igResult, fbResult] = await Promise.all([
+    wantIg ? runIg().catch((e) => { igError = (e as Error).message; return null; }) : Promise.resolve(null),
+    wantFb ? runFb().catch((e) => { fbError = (e as Error).message; return null; }) : Promise.resolve(null),
+  ]);
+
+  if (wantIg && !igResult && (!wantFb || !fbResult)) {
+    const combined = wantFb && fbError ? `IG: ${igError} | FB: ${fbError}` : (igError || "Instagram publish failed");
+    throw new HttpError(500, combined);
+  }
+  if (wantFb && !wantIg && !fbResult) {
+    throw new HttpError(500, fbError || "Facebook Page publish failed");
   }
 
+  job.fbPageId = fbResult?.pageId ?? linkedFbPage?.pageId ?? null;
+  job.fbPageName = fbResult?.pageName ?? linkedFbPage?.pageName ?? null;
+  job.fbPostId = fbResult?.postId ?? null;
+  job.fbPermalink = fbResult?.permalink ?? null;
+  job.fbError = fbError;
+
   const musicLabel = music && music.source !== "none" ? music.title || music.presetId || music.uploadName || "Instrumental" : null;
+  const succeededTargets: PublishTarget[] = [];
+  if (igResult) succeededTargets.push("instagram");
+  if (fbResult) succeededTargets.push("facebook");
+
   await withRunDirLock(job.runDir, async () => {
     const history = await readPublished(job.runDir);
     history.unshift({
@@ -1514,10 +1813,20 @@ async function executePublishJob(job: PublishJob) {
       mode: effectiveMode,
       username: account.username,
       igUserId: account.igUserId,
-      mediaId: result.mediaId,
-      permalink: result.permalink,
+      mediaId: igResult?.mediaId ?? fbResult?.postId ?? "",
+      permalink: igResult?.permalink ?? fbResult?.permalink ?? null,
       files: job.files,
       caption: job.caption.slice(0, 2200),
+      platforms: succeededTargets,
+      ...(fbResult
+        ? {
+            fbPageId: fbResult.pageId,
+            fbPageName: fbResult.pageName,
+            fbPostId: fbResult.postId,
+            fbPermalink: fbResult.permalink,
+          }
+        : {}),
+      ...(fbError ? { fbError } : {}),
       ...(musicLabel ? { musicTitle: musicLabel, musicDelivery: music?.delivery ?? null } : {}),
     });
     await writeFile(path.join(job.runDir, "published.json"), `${JSON.stringify(history, null, 2)}\n`, "utf8").catch(() => {});
@@ -1540,24 +1849,36 @@ async function executePublishJob(job: PublishJob) {
 
   broadcast("results");
   const activeAutoDmIgId = (process.env.META_IG_USER_ID ?? "").trim();
-  if (effectiveMode === "reel" && job.autoDmEnabled && (!activeAutoDmIgId || account.igUserId === activeAutoDmIgId)) {
+  if (igResult && effectiveMode === "reel" && job.autoDmEnabled && (!activeAutoDmIgId || account.igUserId === activeAutoDmIgId)) {
     await autoEnableReelAutoDm({
       runDir: job.runDir,
       runId: job.runId,
       caption: job.caption,
-      mediaId: result.mediaId,
-      permalink: result.permalink,
+      mediaId: igResult.mediaId,
+      permalink: igResult.permalink,
       username: account.username,
     });
   }
 
-  job.mediaId = result.mediaId;
-  job.permalink = result.permalink;
+  job.mediaId = igResult?.mediaId ?? fbResult?.postId ?? "";
+  job.permalink = igResult?.permalink ?? fbResult?.permalink ?? null;
   job.username = account.username;
   job.phase = "done";
-  job.stage = `Posted ${effectiveMode} to @${account.username} ✓`;
+
+  const fbName = fbResult?.pageName || linkedFbPage?.pageName || "Facebook Page";
+  if (igResult && fbResult) {
+    job.stage = `Posted ${effectiveMode} to @${account.username} & FB ${fbName} ✓`;
+  } else if (igResult && fbError) {
+    job.stage = `Posted ${effectiveMode} to @${account.username} ✓ (FB skipped: ${fbError})`;
+  } else if (fbResult && igError) {
+    job.stage = `Posted ${effectiveMode} to FB ${fbName} ✓ (IG failed: ${igError})`;
+  } else if (fbResult) {
+    job.stage = `Posted ${effectiveMode} to FB ${fbName} ✓`;
+  } else {
+    job.stage = `Posted ${effectiveMode} to @${account.username} ✓`;
+  }
   job.finishedAt = new Date().toISOString();
-  log("ok", `Posted ${effectiveMode} (${job.asin}) to @${account.username}${result.permalink ? ` → ${result.permalink}` : ""}`);
+  log("ok", `${job.stage}${job.permalink ? ` → ${job.permalink}` : ""}${fbResult?.permalink ? ` | FB → ${fbResult.permalink}` : ""}`);
   broadcastPublishJobs();
 }
 
@@ -1570,7 +1891,7 @@ function pumpPublishQueue() {
     next.stage = "Starting publish worker…";
     broadcastPublishJobs();
 
-    const key = `${next.runId}:${next.mode}:${next.igUserId || next.targetAccount || "default"}`;
+    const key = `${next.runId}:${next.mode}:${next.igUserId || next.targetAccount || "default"}:${next.platforms.join("+")}`;
     void executePublishJob(next)
       .catch((err) => {
         next.phase = "error";
@@ -1597,6 +1918,7 @@ function enqueuePublishJob(body: Record<string, unknown>, runsSnapshot?: RunInfo
   const requestedIgUserId = typeof body.igUserId === "string" && body.igUserId.trim() ? body.igUserId.trim() : null;
   const requestedTarget = typeof body.targetAccount === "string" && body.targetAccount.trim() ? body.targetAccount.trim() : null;
   const mode: "carousel" | "reel" = body.mode === "reel" ? "reel" : "carousel";
+  const platforms = parsePublishTargets(body.platforms, body.publishToFacebook);
   const music = mode === "carousel" ? parseMusicOption(body.music) : null;
 
   const runDir = resolveSafeSubpath(OUT_ROOT, runId, 1, 2);
@@ -1660,7 +1982,7 @@ function enqueuePublishJob(body: Record<string, unknown>, runsSnapshot?: RunInfo
   }
 
   const resolvedAccountKey = creds.igUserId || requestedIgUserId || requestedTarget || "default";
-  const key = `${runId}:${mode}:${resolvedAccountKey}`;
+  const key = `${runId}:${mode}:${resolvedAccountKey}:${platforms.join("+")}`;
   if (activePublishKeys.has(key)) {
     throw new HttpError(409, `${runId} (${mode}) is already queued or publishing`);
   }
@@ -1672,6 +1994,7 @@ function enqueuePublishJob(body: Record<string, unknown>, runsSnapshot?: RunInfo
     asin,
     mode,
     effectiveMode: music && music.source !== "none" && music.delivery === "slideshow_reel" ? "reel" : mode,
+    platforms,
     files: names,
     caption,
     autoCaption,
@@ -1680,11 +2003,16 @@ function enqueuePublishJob(body: Record<string, unknown>, runsSnapshot?: RunInfo
     music,
     autoDmEnabled: body.autoDmEnabled !== false,
     phase: "queued",
-    stage: autoCaption && !caption ? "Queued (auto-writing caption)…" : "Queued for Instagram…",
+    stage: autoCaption && !caption ? "Queued (auto-writing caption)…" : `Queued (${platforms.join(" + ")})…`,
     error: null,
     mediaId: null,
     permalink: null,
     username: null,
+    fbPageId: null,
+    fbPageName: null,
+    fbPostId: null,
+    fbPermalink: null,
+    fbError: null,
     createdAt: new Date().toISOString(),
     startedAt: null,
     finishedAt: null,
@@ -1712,6 +2040,12 @@ async function publishPost(body: Record<string, unknown>) {
     mode: done.effectiveMode,
     requestedMode: done.mode,
     username: done.username!,
+    platforms: done.platforms,
+    fbPageId: done.fbPageId,
+    fbPageName: done.fbPageName,
+    fbPostId: done.fbPostId,
+    fbPermalink: done.fbPermalink,
+    fbError: done.fbError,
     jobId: done.id,
   };
 }
@@ -1720,6 +2054,7 @@ type BatchPublishInputItem = {
   runId?: string;
   asin?: string;
   mode?: PublishMode;
+  platforms?: PublishTarget[] | string;
   files?: string[];
   caption?: string;
   useApify?: boolean;
@@ -1727,11 +2062,12 @@ type BatchPublishInputItem = {
   targetAccount?: string;
 };
 
-/** Queues multiple ASINs / modes onto the parallel Instagram publishing pool (up to 5 concurrently). */
+/** Queues multiple ASINs / modes onto the parallel publishing pool (up to 5 concurrently). */
 async function publishBatchQueue(params: {
   items: BatchPublishInputItem[];
   concurrency?: unknown;
   defaultMusic?: CarouselMusicOption | null;
+  defaultPlatforms?: unknown;
   useApify?: boolean;
   targetAccount?: string;
 }) {
@@ -1764,6 +2100,7 @@ async function publishBatchQueue(params: {
     runId: string;
     asin: string;
     mode: PublishMode;
+    platforms: PublishTarget[];
     files: string[];
     caption: string;
     music: CarouselMusicOption | null;
@@ -1773,6 +2110,7 @@ async function publishBatchQueue(params: {
 
   for (const raw of params.items) {
     const mode: PublishMode = raw.mode === "reel" ? "reel" : "carousel";
+    const platforms = parsePublishTargets(raw.platforms ?? params.defaultPlatforms);
     const asinKey = String(raw.asin ?? "").trim().toUpperCase();
     const resolved =
       (raw.runId ? byRunId.get(raw.runId.trim()) : undefined) ??
@@ -1800,6 +2138,7 @@ async function publishBatchQueue(params: {
       runId,
       asin,
       mode,
+      platforms,
       files,
       caption: typeof raw.caption === "string" ? raw.caption.trim() : "",
       music,
@@ -1830,6 +2169,7 @@ async function publishBatchQueue(params: {
         runId: spec.runId,
         asin: spec.asin,
         mode: spec.mode,
+        platforms: spec.platforms,
         files: spec.files,
         caption: spec.caption,
         music: spec.music,
@@ -2051,12 +2391,17 @@ async function uploadMediaToRun(params: { runId?: string; asin?: string; filenam
 // Single-flight map so concurrent requests for the same ASIN never trigger duplicate Apify runs.
 const inFlightScrapes = new Map<string, Promise<ScrapeRecord>>();
 
-async function runSingleFlightScrape(asin: string): Promise<ScrapeRecord> {
+async function runSingleFlightScrape(asin: string, forceRefresh = false): Promise<ScrapeRecord> {
   const existing = inFlightScrapes.get(asin);
   if (existing) return await existing;
 
   const task = (async () => {
-    const record = await scrapeAsin(asin, (text) => broadcast("scrape", { asin, text }), loadConfig().country);
+    const record = await scrapeAsin(
+      asin,
+      (text) => broadcast("scrape", { asin, text }),
+      loadConfig().country,
+      { forceRefresh },
+    );
     broadcast("scrapes");
     log("ok", `Scraped ${asin}${record.summary.title ? ` — ${record.summary.title.slice(0, 60)}` : ""}`);
     return record;
@@ -2093,7 +2438,7 @@ async function scrapeOne(body: Record<string, unknown>) {
     return { ...record, cached: true };
   }
 
-  const record = await runSingleFlightScrape(asin);
+  const record = await runSingleFlightScrape(asin, refresh);
   return { ...record, cached: false };
 }
 
@@ -2178,12 +2523,61 @@ async function serveFile(req: http.IncomingMessage, res: http.ServerResponse, fi
 
 // ---------------------------------------------------------------- actions
 
-async function openBrowser(accountId?: string, autoLogin = false) {
+async function connectInstagramWithToken(input: {
+  token: string;
+  igUserId?: string;
+  appId?: string;
+  appSecret?: string;
+}) {
+  let token = input.token.trim();
+  const hint = (input.igUserId ?? "").trim();
+  const appId = (input.appId ?? "").trim();
+  const appSecret = (input.appSecret ?? "").trim();
+  if (!token) throw new HttpError(400, "Paste an access token first");
+
+  if (appId) await setEnvValue("META_APP_ID", appId);
+  if (appSecret) await setEnvValue("META_APP_SECRET", appSecret);
+
+  let days: number | null = null;
+  try {
+    const exchanged = await exchangeLongLivedToken(token, { appId: appId || undefined, appSecret: appSecret || undefined });
+    if (exchanged?.accessToken) {
+      token = exchanged.accessToken;
+      if (exchanged.expiresIn) days = Math.round(exchanged.expiresIn / 86_400);
+    }
+  } catch (err) {
+    log("warn", `Could not exchange for 60-day token (${(err as Error).message}) — using original token`);
+  }
+
+  const accounts = await resolveAllAccounts(token, hint || undefined).catch((err) => {
+    throw new HttpError(400, (err as Error).message);
+  });
+  const primary = accounts[0];
+  upsertStoredIgAccounts(
+    accounts.map((a) => ({ igUserId: a.igUserId, username: a.username, token })),
+    primary.igUserId,
+  );
+  await setEnvValue("META_ACCESS_TOKEN", token);
+  await setEnvValue("META_IG_USER_ID", primary.igUserId);
+  igCache = null;
+  dmCapCache = null;
+  reelsCache = null;
+  fbCapCache = null;
+  const ig = await igStatus(true);
+  const igAccounts = await igAccountsSnapshot(ig);
+  broadcastState();
+  triggerBackgroundCloudSync();
+  log("ok", `Instagram connected as @${primary.username}${accounts.length > 1 ? ` (+${accounts.length - 1} more)` : ""}${days ? ` (${days}-day token)` : ""}`);
+  return { ig, igAccounts, days };
+}
+
+async function openBrowser(accountId?: string, autoLogin = false): Promise<{ loginError: string | null }> {
   const cfg = loadConfig();
   const account = accountId ? getAccount(accountId) : pickAccount();
   const profileDir = account ? resolveProfileDir(account) : PROFILE_DIR;
   const ctx = await ensureContext(true, profileDir, account?.id ?? null);
   const page = ctx.pages()[0] ?? (await ctx.newPage());
+  let loginError: string | null = null;
 
   if (cfg.url.startsWith("http") && !cfg.url.includes("example.com")) {
     await page.goto(cfg.url, { waitUntil: "domcontentloaded" }).catch((err: Error) => {
@@ -2197,6 +2591,10 @@ async function openBrowser(accountId?: string, autoLogin = false) {
         log("ok", `Signed in and saved 25-year session for ${account.label}.`);
       } catch (err) {
         const msg = (err as Error).message;
+        loginError = msg;
+        await mkdir(profileDir, { recursive: true }).catch(() => {});
+        await ctx.storageState({ path: path.join(profileDir, "session.json") }).catch(() => {});
+        ensureUnauthenticatedSessionMarkerIfMissing(profileDir);
         updateAccount(account.id, { status: "needs_login", lastError: msg });
         log("warn", msg);
       }
@@ -2209,6 +2607,7 @@ async function openBrowser(accountId?: string, autoLogin = false) {
 
   if (!autoLogin) log("info", "Sign in in that window, then press “Save & close”.");
   broadcastState();
+  return { loginError };
 }
 
 async function closeBrowser() {
@@ -2427,8 +2826,15 @@ function claimAccountForJob(triedIds: Set<string>): ClaimResult {
   }
 
   const exclude = new Set<string>([...triedIds, ...inFlightAccountIds]);
+  const skippedNoCreds: string[] = [];
   let candidate = pickAccount(pool, exclude);
   while (candidate) {
+    if (hasFailedAuthWithoutFix(candidate)) {
+      skippedNoCreds.push(candidate.email || candidate.label);
+      exclude.add(candidate.id);
+      candidate = pickAccount(pool, exclude);
+      continue;
+    }
     const dir = path.resolve(resolveProfileDir(candidate));
     if (!inFlightProfileDirs.has(dir)) {
       inFlightAccountIds.add(candidate.id);
@@ -2440,8 +2846,26 @@ function claimAccountForJob(triedIds: Set<string>): ClaimResult {
   }
 
   // If unused/runnable accounts exist but are currently busy in another parallel worker, wait for one to finish.
-  if (inFlightAccountIds.size > 0 && pool.accounts.some((a) => !triedIds.has(a.id) && a.enabled && a.status !== "used" && a.status !== "exhausted" && a.status !== "disabled")) {
+  if (
+    inFlightAccountIds.size > 0 &&
+    pool.accounts.some(
+      (a) =>
+        !triedIds.has(a.id) &&
+        a.enabled &&
+        a.status !== "used" &&
+        a.status !== "exhausted" &&
+        a.status !== "disabled" &&
+        !hasFailedAuthWithoutFix(a),
+    )
+  ) {
     return { status: "wait" };
+  }
+
+  if (skippedNoCreds.length > 0 && triedIds.size === 0) {
+    return {
+      status: "none",
+      reason: `Pixii account(s) need sign-in (${skippedNoCreds.join(", ")}). Send "email:password" in Assistant or click Sign in in Accounts.`,
+    };
   }
 
   return {
@@ -2466,6 +2890,8 @@ async function runWorkerJob(job: GenerationJob, initialClaim: Extract<ClaimResul
   let claim: ClaimResult = initialClaim;
   let lastResult: Awaited<ReturnType<typeof generateOne>> | null = null;
   let lastVerification: RunVerification | null = null;
+  let sameAccountRetry = false;
+  let didGenerateEver = false;
 
   try {
     while (true) {
@@ -2504,16 +2930,20 @@ async function runWorkerJob(job: GenerationJob, initialClaim: Extract<ClaimResul
       job.accountId = active?.id ?? null;
       job.accountLabel = active?.label ?? null;
       job.accountEmail = active?.email ?? null;
-      job.steps = buildSteps(cfg);
+      job.steps = buildSteps(cfg, job.galleryImageCount, job.videoFormats);
       job.startedAt ??= new Date().toISOString();
       job.updatedAt = Date.now();
       job.note = active ? `Using Pixii account: ${active.label}` : "Starting…";
       broadcast("progress", currentProgress());
       broadcastState();
-      log("info", `[${job.asin}] Starting${job.autoRerunUsed > 0 ? " (auto-verify rerun)" : ""}${active ? ` · account ${active.label}` : ""}`);
+      log(
+        "info",
+        `[${job.asin}] Starting${sameAccountRetry ? " (same-account check & complete)" : job.autoRerunUsed > 0 ? " (auto-verify rerun)" : ""}${active ? ` · account ${active.label}` : ""}`,
+      );
 
       try {
-        const ctx = await ensureContext(process.env.PIXII_HEADLESS !== "1", profileDir, active?.id ?? null);
+        const visible = process.env.PIXII_HEADLESS !== "1";
+        const ctx = await ensureContext(visible, profileDir, active?.id ?? null);
         const resolvedBrand =
           job.targetIgUserId || job.targetUsername
             ? tryResolveOptionalIgTarget(job.targetIgUserId || job.targetUsername).brandProfile
@@ -2523,12 +2953,19 @@ async function runWorkerJob(job: GenerationJob, initialClaim: Extract<ClaimResul
           cfg,
           job.item,
           OUT_ROOT,
-          true,
+          visible,
           job.prompt,
           (e) => applyJobProgress(job, e),
           active,
           {
-            skipRecentWork: job.forceFresh || job.autoRerunUsed > 0,
+            skipRecentWork: sameAccountRetry ? false : job.forceFresh || job.autoRerunUsed > 0,
+            resumeExisting: sameAccountRetry,
+            ...(job.galleryPrompt ? { galleryPrompt: job.galleryPrompt } : {}),
+            ...(typeof job.galleryImageCount === "number" ? { galleryImageCount: job.galleryImageCount } : {}),
+            ...(job.videoFormats !== null ? { videoFormats: job.videoFormats } : {}),
+            ...(job.videoPrompt ? { videoPrompt: job.videoPrompt } : {}),
+            ...(job.reelCtaOverlayEnabled !== null ? { reelCtaOverlayEnabled: job.reelCtaOverlayEnabled } : {}),
+            ...(job.reelCtaOverlayText !== null ? { reelCtaOverlayText: job.reelCtaOverlayText } : {}),
             targetIgUserId: job.targetIgUserId,
             targetUsername: job.targetUsername,
             brandProfile: resolvedBrand,
@@ -2545,8 +2982,42 @@ async function runWorkerJob(job: GenerationJob, initialClaim: Extract<ClaimResul
           }
         }
 
+        didGenerateEver = didGenerateEver || result.didGenerate;
+        lastResult = result;
+        lastVerification = verification;
+
+        // If the desired output is still incomplete, return to the SAME account & Recent Work first
+        // (keeping it claimed and warm) to save late media or generate remaining missing content
+        // before marking the account used or rotating away.
+        const missingBlockedByCredits =
+          (result.videoCreditExhausted === true && verification.missingCarousels === 0 && verification.failedDownloads === 0) ||
+          (result.galleryCreditExhausted === true && verification.missingReels === 0 && verification.failedDownloads === 0) ||
+          (result.videoCreditExhausted === true && result.galleryCreditExhausted === true);
+        const canCompleteOnSameAccount =
+          !verification.complete &&
+          job.autoVerify &&
+          job.autoRerunUsed < 1 &&
+          !sameAccountRetry &&
+          !missingBlockedByCredits;
+
+        if (canCompleteOnSameAccount) {
+          const reasonText = verification.reasons.join("; ");
+          job.autoRerunUsed += 1;
+          sameAccountRetry = true;
+          job.missingSummary = reasonText;
+          job.note = `Incomplete (${reasonText}) — returning to same account to complete & save…`;
+          job.updatedAt = Date.now();
+          log(
+            "warn",
+            `[${job.asin}] Verification incomplete (${reasonText}) — returning to same account (${active?.label ?? "default"}) to complete missing content & save…`,
+          );
+          broadcast("progress", currentProgress());
+          broadcast("results");
+          continue;
+        }
+
         if (active) {
-          const { rotatedTo } = recordAccountUsage(active.id, result.didGenerate);
+          const { rotatedTo } = recordAccountUsage(active.id, didGenerateEver);
           if (rotatedTo || getAccount(active.id)?.status === "used") {
             await closeContextEntry(profileDir);
           }
@@ -2558,24 +3029,11 @@ async function runWorkerJob(job: GenerationJob, initialClaim: Extract<ClaimResul
         }
         releaseClaim(active?.id ?? null, profileDir);
 
-        lastResult = result;
-        lastVerification = verification;
-
-        if (!verification.complete && job.autoVerify && job.autoRerunUsed < 1) {
-          const reasonText = verification.reasons.join("; ");
-          const nextClaim = active ? claimAccountForJob(triedIds) : ({ status: "claimed", account: null, profileDir } as ClaimResult);
-          if (nextClaim.status === "claimed" || nextClaim.status === "wait") {
-            job.autoRerunUsed += 1;
-            job.missingSummary = reasonText;
-            job.note = `Incomplete (${reasonText}) — auto-rerunning…`;
-            job.updatedAt = Date.now();
-            log("warn", `[${job.asin}] Verification incomplete (${reasonText}) — auto-rerunning to complete…`);
-            broadcast("progress", currentProgress());
-            broadcast("results");
-            claim = nextClaim;
-            continue;
-          }
-          log("warn", `[${job.asin}] Incomplete (${reasonText}) and no extra Pixii account free right now — saved partial output.`);
+        if (!verification.complete && missingBlockedByCredits) {
+          log(
+            "warn",
+            `[${job.asin}] Incomplete (${verification.reasons.join("; ")}) due to Pixii credit limit on "${active?.label ?? "default"}" — kept partial run without consuming another account.`,
+          );
         }
 
         // Resolve surviving run on disk (dedupeAsinGenerations prefers more complete run).
@@ -2614,20 +3072,39 @@ async function runWorkerJob(job: GenerationJob, initialClaim: Extract<ClaimResul
         return;
       } catch (err) {
         const msg = (err as Error).message;
+        const errorKind = classifyAccountError(msg);
+        const isLoginFailure = errorKind === "needs_login";
+        const hasSavedPartialRun = Boolean(lastResult && lastResult.files.length > 0 && lastVerification);
         let shouldRetry = false;
         let nextClaim: ClaimResult = { status: "none", reason: msg };
 
         if (active) {
-          const res = recordAccountUsage(active.id, false, msg, triedIds);
-          if (res.rotatedTo || getAccount(active.id)?.status === "exhausted") {
-            await closeContextEntry(profileDir);
-          }
-          releaseClaim(active.id, profileDir);
-          if (res.failover) {
-            nextClaim = claimAccountForJob(triedIds);
-            shouldRetry = nextClaim.status === "claimed" || nextClaim.status === "wait";
+          if (sameAccountRetry && hasSavedPartialRun && errorKind !== "needs_login" && errorKind !== "exhausted") {
+            const res = recordAccountUsage(active.id, didGenerateEver);
+            if (res.rotatedTo || getAccount(active.id)?.status === "used") {
+              await closeContextEntry(profileDir);
+            }
+            releaseClaim(active.id, profileDir);
+          } else {
+            const res = recordAccountUsage(active.id, false, msg, triedIds);
+            const updatedActive = getAccount(active.id);
+            if (isLoginFailure || res.rotatedTo || updatedActive?.status === "exhausted" || updatedActive?.status === "needs_login") {
+              await closeContextEntry(profileDir, { forceUnauthenticated: isLoginFailure });
+            }
+            if (isLoginFailure) {
+              ensureUnauthenticatedSessionMarkerIfMissing(profileDir);
+            }
+            releaseClaim(active.id, profileDir);
+            if (res.failover && !(sameAccountRetry && hasSavedPartialRun)) {
+              nextClaim = claimAccountForJob(triedIds);
+              shouldRetry = nextClaim.status === "claimed" || nextClaim.status === "wait";
+            }
           }
         } else {
+          if (isLoginFailure) {
+            await closeContextEntry(profileDir, { forceUnauthenticated: true });
+            ensureUnauthenticatedSessionMarkerIfMissing(profileDir);
+          }
           releaseClaim(null, profileDir);
         }
         broadcastState();
@@ -2718,7 +3195,7 @@ function pumpQueue() {
     nextJob.accountId = claim.account?.id ?? null;
     nextJob.accountLabel = claim.account?.label ?? null;
     nextJob.accountEmail = claim.account?.email ?? null;
-    nextJob.steps = buildSteps(cfg);
+    nextJob.steps = buildSteps(cfg, nextJob.galleryImageCount, nextJob.videoFormats);
     nextJob.startedAt ??= new Date().toISOString();
     nextJob.updatedAt = Date.now();
     nextJob.note = claim.account ? `Using Pixii account: ${claim.account.label}` : "Starting…";
@@ -2750,6 +3227,12 @@ async function startRun(
   options: {
     autoVerify?: boolean;
     forceFresh?: boolean;
+    galleryPrompt?: string;
+    galleryImageCount?: number;
+    videoFormats?: string[];
+    videoPrompt?: string;
+    reelCtaOverlayEnabled?: boolean;
+    reelCtaOverlayText?: string;
     targetIgUserId?: string;
     targetUsername?: string;
     targetAccount?: string;
@@ -2791,12 +3274,31 @@ async function startRun(
       skippedActive.push(asin);
       continue;
     }
+    const jobGalleryPrompt = (options.galleryPrompt ?? "").trim();
+    const jobGalleryCount =
+      typeof options.galleryImageCount === "number" && Number.isFinite(options.galleryImageCount)
+        ? Math.max(0, Math.min(6, Math.round(options.galleryImageCount)))
+        : null;
+    const jobVideoFormats = Array.isArray(options.videoFormats)
+      ? options.videoFormats.map((f) => String(f ?? "").trim()).filter(Boolean)
+      : null;
+    const jobVideoPrompt = (options.videoPrompt ?? "").trim();
+    const jobReelCtaEnabled =
+      typeof options.reelCtaOverlayEnabled === "boolean" ? options.reelCtaOverlayEnabled : null;
+    const jobReelCtaText =
+      typeof options.reelCtaOverlayText === "string" ? options.reelCtaOverlayText.trim() : null;
     const job: GenerationJob = {
       id: `job-${++jobSeq}-${Date.now().toString(36)}`,
       item: rawItem,
       asin,
       country: cleanCountry,
       prompt,
+      galleryPrompt: jobGalleryPrompt,
+      galleryImageCount: jobGalleryCount,
+      videoFormats: jobVideoFormats,
+      videoPrompt: jobVideoPrompt,
+      reelCtaOverlayEnabled: jobReelCtaEnabled,
+      reelCtaOverlayText: jobReelCtaText,
       targetIgUserId: resolvedTarget.igUserId,
       targetUsername: resolvedTarget.username,
       brandName: resolvedTarget.brandProfile?.brandName ?? resolvedTarget.username ?? null,
@@ -2804,7 +3306,7 @@ async function startRun(
       accountId: null,
       accountLabel: null,
       accountEmail: null,
-      steps: buildSteps(cfg),
+      steps: buildSteps(cfg, jobGalleryCount, jobVideoFormats),
       note: options.forceFresh ? "Queued for fresh rerun…" : "Queued for next free Pixii worker…",
       startedAt: null,
       finishedAt: null,
@@ -3010,15 +3512,21 @@ function buildAgentDeps(): AgentDeps {
       if (bulk?.trim()) {
         const res = addAccountsBulk(bulk);
         if (res.added.length === 0 && res.skipped === 0) throw new Error("No valid email lines found");
-        log("ok", `Chat added ${res.added.length} Pixii mail(s)${res.skipped ? ` (${res.skipped} kept)` : ""}`);
+        log(
+          "ok",
+          `Chat added ${res.added.length} Pixii mail(s)${res.updated ? ` · updated password for ${res.updated}` : ""}${res.skipped ? ` (${res.skipped} existing)` : ""}`,
+        );
         broadcastState();
         const snap = poolSnapshot();
         const nextAcc = snap.accounts.find((a) => a.isNext);
         return {
           added: res.added.length,
           skipped: res.skipped,
+          updated: res.updated,
+          needsPasswordEmails: res.needsPasswordEmails,
           accounts: snap.accounts,
           nextAccountLabel: nextAcc?.email || nextAcc?.label || null,
+          nextAccountCanRun: Boolean(nextAcc?.canRun),
         };
       }
       const cleanEmail = (email ?? "").trim();
@@ -3028,12 +3536,26 @@ function buildAgentDeps(): AgentDeps {
       broadcastState();
       const snap = poolSnapshot();
       const nextAcc = snap.accounts.find((a) => a.isNext);
+      const needsPw = !canAccountLoginOrRun(res.account) && res.account.email ? [res.account.email] : [];
       return {
         added: res.alreadyExisted ? 0 : 1,
         skipped: res.alreadyExisted ? 1 : 0,
+        updated: res.passwordUpdated ? 1 : 0,
+        needsPasswordEmails: needsPw,
         alreadyExisted: res.alreadyExisted,
         accounts: snap.accounts,
         nextAccountLabel: nextAcc?.email || nextAcc?.label || null,
+        nextAccountCanRun: Boolean(nextAcc?.canRun),
+      };
+    },
+    connectInstagram: async ({ token, igUserId }) => {
+      const { ig, igAccounts, days } = await connectInstagramWithToken({ token, igUserId });
+      return {
+        connected: ig.connected,
+        username: ig.username,
+        igUserId: ig.igUserId,
+        accounts: igAccounts.accounts.map((a) => ({ igUserId: a.igUserId, username: a.username, active: a.active })),
+        days,
       };
     },
     manageAccount: async ({ action, accountQuery }) => {
@@ -3099,7 +3621,7 @@ function buildAgentDeps(): AgentDeps {
         useApify,
       });
     },
-    startGeneration: async ({ asin, asins, country, prompt, concurrency, autoVerify, forceFresh, targetAccount }) => {
+    startGeneration: async ({ asin, asins, country, prompt, galleryPrompt, galleryImageCount, videoFormats, videoPrompt, concurrency, autoVerify, forceFresh, targetAccount }) => {
       const list = Array.isArray(asins) && asins.length > 0 ? asins : asin ? [asin] : [];
       if (list.length === 0) throw new Error("Provide at least one 10-character Amazon ASIN");
       const cfg = loadConfig();
@@ -3110,6 +3632,12 @@ function buildAgentDeps(): AgentDeps {
       if (pool.accounts.length > 0 && !avail && inFlightAccountIds.size === 0) {
         throw new Error("All Pixii mails in pool are Used — add fresh mails or mark one unused first.");
       }
+      if (avail && hasFailedAuthWithoutFix(avail)) {
+        throw new Error(
+          `Pixii account ${avail.email || avail.label} needs login credentials — send "${avail.email || avail.label}:password" in Assistant or click Sign in in Accounts.`,
+        );
+      }
+      const parsedVideoFormats = parseVideoFormatsInput(videoFormats);
       const { enqueued, skippedActive } = await startRun(
         list,
         (country ?? "").trim().toUpperCase().slice(0, 2),
@@ -3118,6 +3646,10 @@ function buildAgentDeps(): AgentDeps {
         {
           autoVerify: autoVerify !== false,
           forceFresh: forceFresh === true,
+          ...(galleryPrompt ? { galleryPrompt } : {}),
+          ...(typeof galleryImageCount === "number" ? { galleryImageCount } : {}),
+          ...(parsedVideoFormats !== undefined ? { videoFormats: parsedVideoFormats } : {}),
+          ...(typeof videoPrompt === "string" && videoPrompt.trim() ? { videoPrompt: videoPrompt.trim() } : {}),
           ...(targetAccount ? { targetAccount } : {}),
         },
       );
@@ -3140,7 +3672,7 @@ function buildAgentDeps(): AgentDeps {
         concurrency,
       });
     },
-    publishAsin: async ({ asin, modes, caption, useApify = true, music = null, targetAccount }) => {
+    publishAsin: async ({ asin, modes, caption, useApify = true, music = null, targetAccount, platforms }) => {
       const library = buildLibrary(await listRuns());
       const item = library.find((entry) => entry.asin === asin);
       const gen = item?.generations[0];
@@ -3174,6 +3706,7 @@ function buildAgentDeps(): AgentDeps {
           caption: postCaption,
           asin,
           ...(targetAccount ? { targetAccount } : {}),
+          ...(platforms && platforms.length > 0 ? { platforms } : {}),
           ...(mode === "carousel" && music ? { music } : {}),
         });
         return {
@@ -3184,6 +3717,11 @@ function buildAgentDeps(): AgentDeps {
             username: res.username,
             caption: postCaption,
             provider: drafted?.provider,
+            platforms: res.platforms,
+            fbPageName: res.fbPageName,
+            fbPostId: res.fbPostId,
+            fbPermalink: res.fbPermalink,
+            fbError: res.fbError,
           } satisfies PublishResult,
           drafted,
         };
@@ -3196,7 +3734,7 @@ function buildAgentDeps(): AgentDeps {
         captions: entries.map((e) => e.drafted).filter((c): c is Awaited<ReturnType<typeof draftCaption>> => Boolean(c)),
       };
     },
-    publishBatch: async ({ asins, modes, concurrency, music = null, useApify = true, targetAccount }) => {
+    publishBatch: async ({ asins, modes, concurrency, music = null, useApify = true, targetAccount, platforms }) => {
       const library = buildLibrary(await listRuns());
       const targets =
         asins && asins.length > 0
@@ -3207,17 +3745,31 @@ function buildAgentDeps(): AgentDeps {
       const items: BatchPublishInputItem[] = [];
       for (const a of targets) {
         for (const mode of modes) {
-          items.push({ asin: a, mode, ...(targetAccount ? { targetAccount } : {}), ...(mode === "carousel" && music ? { music } : {}), useApify });
+          items.push({
+            asin: a,
+            mode,
+            ...(targetAccount ? { targetAccount } : {}),
+            ...(platforms && platforms.length > 0 ? { platforms } : {}),
+            ...(mode === "carousel" && music ? { music } : {}),
+            useApify,
+          });
         }
       }
-      const res = await publishBatchQueue({ items, concurrency, defaultMusic: music, useApify, targetAccount });
+      const res = await publishBatchQueue({
+        items,
+        concurrency,
+        defaultMusic: music,
+        ...(platforms && platforms.length > 0 ? { defaultPlatforms: platforms } : {}),
+        useApify,
+        targetAccount,
+      });
       return {
         queuedCount: res.queuedCount,
         skipped: res.skipped,
         jobs: res.jobs.map((j) => ({ id: j.id, asin: j.asin, mode: j.mode, phase: j.phase })),
       };
     },
-    runPipeline: async ({ asin, publishModes, country, prompt, targetAccount }) => {
+    runPipeline: async ({ asin, publishModes, country, prompt, targetAccount, platforms }) => {
       const library = buildLibrary(await listRuns());
       const existing = library.find((entry) => entry.asin === asin)?.generations[0];
       const hasAllModes =
@@ -3225,7 +3777,13 @@ function buildAgentDeps(): AgentDeps {
         publishModes.every((m) => (m === "reel" ? existing.reels.length > 0 : existing.carousels.length > 0));
 
       if (hasAllModes) {
-        const res = await buildAgentDeps().publishAsin({ asin, modes: publishModes, useApify: true, targetAccount });
+        const res = await buildAgentDeps().publishAsin({
+          asin,
+          modes: publishModes,
+          useApify: true,
+          targetAccount,
+          ...(platforms && platforms.length > 0 ? { platforms } : {}),
+        });
         return { stage: "published_existing", runId: res.runId, asin, published: res.published };
       }
 
@@ -3260,14 +3818,26 @@ function buildAgentDeps(): AgentDeps {
           activePipeline = { asin, publishModes, stage: "publishing" };
           broadcast("chat", { messages: loadChat(), busy: chatBusy, pipeline: activePipeline });
 
-          const pub = await buildAgentDeps().publishAsin({ asin, modes: publishModes, useApify: true, targetAccount });
+          const pub = await buildAgentDeps().publishAsin({
+            asin,
+            modes: publishModes,
+            useApify: true,
+            targetAccount,
+            ...(platforms && platforms.length > 0 ? { platforms } : {}),
+          });
           const summaryLines = pub.published
-            .map((p) => `- **${p.mode.toUpperCase()}** on @${p.username}: ${p.permalink ?? p.mediaId}`)
+            .map((p) => {
+              const parts: string[] = [];
+              if (!p.platforms || p.platforms.includes("instagram")) parts.push(`IG @${p.username}: ${p.permalink ?? p.mediaId}`);
+              if (p.fbPostId) parts.push(`FB ${p.fbPageName || "Page"}: ${p.fbPermalink ?? p.fbPostId}`);
+              if (p.fbError && !p.fbPostId) parts.push(`FB skipped: ${p.fbError}`);
+              return `- **${p.mode.toUpperCase()}**: ${parts.join(" | ")}`;
+            })
             .join("\n");
           activePipeline = null;
           appendChatMessage(
             "assistant",
-            `Finished generating **${asin}** and posted to Instagram:\n${summaryLines}`,
+            `Finished generating **${asin}** and published:\n${summaryLines}`,
             [{ tool: "run_asin_pipeline", summary: `Generated & published ${asin} (${publishModes.join(" + ")})`, ok: true }],
           );
         } catch (err) {
@@ -3812,19 +4382,160 @@ function isPrivateLanAddress(addrRaw: string): boolean {
   );
 }
 
+function appAccessPin(): string {
+  return (process.env.APP_ACCESS_PIN ?? "").trim();
+}
+
+function pinCookieDigest(pin: string): string {
+  return createHash("sha256").update(`aureon_app_pin:${pin}`).digest("hex");
+}
+
+function isHttpsRequest(req: http.IncomingMessage): boolean {
+  const fwd = String(req.headers["x-forwarded-proto"] ?? "").split(",")[0].trim().toLowerCase();
+  if (fwd === "https") return true;
+  if (fwd === "http") return false;
+  return Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+}
+
+function buildPinCookie(value: string, req: http.IncomingMessage, maxAgeSec: number): string {
+  const parts = [`aureon_pin=${encodeURIComponent(value)}`, "Path=/", "HttpOnly", "SameSite=Lax", `Max-Age=${maxAgeSec}`];
+  if (isHttpsRequest(req)) parts.push("Secure");
+  return parts.join("; ");
+}
+
+const PUBLIC_MEDIA_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".mp4", ".mov", ".webm"]);
+
+function isSafePublicMediaRequest(req: http.IncomingMessage, url: URL): boolean {
+  if (req.method !== "GET" && req.method !== "HEAD") return false;
+  if (url.pathname !== "/api/media") return false;
+  const rel = (url.searchParams.get("p") ?? "").trim();
+  if (!rel) return false;
+  if (rel.split(/[\\/]+/).some((seg) => !seg || seg.startsWith("."))) return false;
+  const resolved = path.resolve(OUT_ROOT, rel);
+  if (!resolved.startsWith(OUT_ROOT + path.sep)) return false;
+  return PUBLIC_MEDIA_EXTS.has(path.extname(resolved).toLowerCase());
+}
+
+function sanitizeNextPath(raw: string | null | undefined): string {
+  const clean = String(raw ?? "/").trim();
+  if (!clean.startsWith("/") || clean.startsWith("//") || clean.includes("\\")) return "/";
+  return clean;
+}
+
+function renderPinLoginHtml(nextPath: string, errorText = ""): string {
+  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Aureon Studio — Unlock</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0f172a; color: #f8fafc; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; padding: 20px; }
+    .card { width: 100%; max-width: 360px; background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 28px 24px; box-shadow: 0 20px 50px rgba(0,0,0,.45); }
+    h1 { margin: 0 0 6px; font-size: 20px; }
+    p { margin: 0 0 18px; color: #94a3b8; font-size: 13.5px; }
+    input { width: 100%; box-sizing: border-box; padding: 11px 13px; border-radius: 10px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 15px; outline: none; }
+    input:focus { border-color: #3b82f6; }
+    button { margin-top: 12px; width: 100%; padding: 11px 14px; border: 0; border-radius: 10px; background: #3b82f6; color: #fff; font-weight: 600; font-size: 14.5px; cursor: pointer; }
+    button:hover { background: #2563eb; }
+    .err { margin: 0 0 12px; padding: 8px 10px; border-radius: 8px; background: rgba(239,68,68,.15); color: #fca5a5; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <form class="card" method="POST" action="/login">
+    <h1>Aureon Studio</h1>
+    <p>Enter your access PIN to unlock the dashboard.</p>
+    ${errorText ? `<div class="err">${esc(errorText)}</div>` : ""}
+    <input type="hidden" name="next" value="${esc(nextPath)}" />
+    <input type="password" name="pin" placeholder="Access PIN" autofocus required />
+    <button type="submit">Unlock Studio</button>
+  </form>
+</body>
+</html>`;
+}
+
+async function readFormParams(req: http.IncomingMessage): Promise<URLSearchParams> {
+  const raw = await readRawBytes(req, 64 * 1024);
+  const text = raw.toString("utf8").trim();
+  if (text.startsWith("{")) {
+    try {
+      const obj = JSON.parse(text) as Record<string, unknown>;
+      const out = new URLSearchParams();
+      for (const [k, v] of Object.entries(obj)) if (typeof v === "string") out.set(k, v);
+      return out;
+    } catch {
+      // fall through to URLSearchParams
+    }
+  }
+  return new URLSearchParams(text);
+}
+
+async function pruneMediaCacheIfEnabled(): Promise<number> {
+  if (process.env.AUREON_PRUNE_CACHE !== "1" && process.env.LAVARI_PRUNE_CACHE !== "1") return 0;
+  const maxAgeMs = 24 * 3600_000;
+  const now = Date.now();
+  let removed = 0;
+
+  const sweepDir = async (dir: string, predicate: (name: string, ageMs: number) => boolean) => {
+    if (!existsSync(dir)) return;
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await sweepDir(full, predicate);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const info = await stat(full).catch(() => null);
+      if (!info) continue;
+      if (predicate(entry.name, now - info.mtimeMs)) {
+        await unlink(full).catch(() => {});
+        removed++;
+      }
+    }
+  };
+
+  await sweepDir(path.join(OUT_ROOT, ".cache", "music", "rendered"), (_, age) => age > maxAgeMs);
+  await sweepDir(path.join(OUT_ROOT, ".cache", "reel-originals"), (_, age) => age > maxAgeMs);
+  await sweepDir(OUT_ROOT, (name, age) => (/\.(part|tmp)$/i.test(name) && age > 3600_000));
+  if (removed > 0) log("info", `Pruned ${removed} stale cache file(s) to stay within cloud disk limits.`);
+  return removed;
+}
+
 function authorizeRequest(req: http.IncomingMessage, url: URL): { ok: boolean; setCookie?: string } {
   if (isDirectLoopback(req)) return { ok: true };
+  const pin = appAccessPin();
   const secret = remoteAccessSecret();
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const authHeader = req.headers.authorization ?? "";
+  const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+
+  if (pin) {
+    const headerPin = typeof req.headers["x-app-pin"] === "string" ? req.headers["x-app-pin"].trim() : "";
+    const pinCookie = (cookies.aureon_pin ?? "").trim();
+    const expectedPinDigest = pinCookieDigest(pin);
+    if (safeTokenEqual(pinCookie, expectedPinDigest) || safeTokenEqual(headerPin, pin) || safeTokenEqual(bearer, pin)) {
+      return { ok: true };
+    }
+    if (secret) {
+      const headerToken = typeof req.headers["x-aureon-token"] === "string" ? req.headers["x-aureon-token"].trim() : "";
+      const cookieDigest = (cookies.aureon_token ?? "").trim();
+      const expectedDigest = cookieDigestForSecret(secret);
+      if (safeTokenEqual(bearer, secret) || safeTokenEqual(headerToken, secret) || (cookieDigest && safeTokenEqual(cookieDigest, expectedDigest))) {
+        return { ok: true };
+      }
+    }
+    return { ok: false };
+  }
+
   if (!secret) {
     const hasProxy = Boolean(req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"] || req.headers["cf-ray"]);
     return { ok: !hasProxy && isPrivateLanAddress(req.socket?.remoteAddress ?? "") };
   }
 
-  const authHeader = req.headers.authorization ?? "";
-  const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
   const headerToken = typeof req.headers["x-aureon-token"] === "string" ? req.headers["x-aureon-token"].trim() : "";
   const queryToken = (url.searchParams.get("token") ?? "").trim();
-  const cookies = parseCookieHeader(req.headers.cookie);
   const cookieDigest = (cookies.aureon_token ?? "").trim();
   const expectedDigest = cookieDigestForSecret(secret);
 
@@ -4082,6 +4793,7 @@ async function handleBridgeCommand(job: { id: string; action: string; payload?: 
       igCache = null;
       dmCapCache = null;
       reelsCache = null;
+      fbCapCache = null;
       const ig = await igStatus(true);
       broadcastState();
       return { ig, igAccounts: await igAccountsSnapshot(ig) };
@@ -4169,16 +4881,75 @@ const server = http.createServer(async (req, res) => {
       res.end();
       return;
     }
-    if (route === "GET /api/health") {
-      return sendJson(res, 200, { ok: true, uptimeSec: Math.round(process.uptime()) });
+    if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/api/health") {
+      return sendJson(res, 200, { ok: true, workspace: "aureonecom", uptimeSec: Math.round(process.uptime()) });
     }
 
-    const auth = authorizeRequest(req, url);
-    if (!auth.ok) {
-      return sendJson(res, 401, { error: "Unauthorized — connect from localhost or provide Bearer mobile access token" });
+    if (route === "GET /login") {
+      const nextPath = sanitizeNextPath(url.searchParams.get("next"));
+      const body = renderPinLoginHtml(nextPath);
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(body);
+      return;
     }
-    if (auth.setCookie) {
-      res.setHeader("set-cookie", auth.setCookie);
+
+    if (route === "POST /login") {
+      const form = await readFormParams(req);
+      const nextPath = sanitizeNextPath(form.get("next"));
+      const expected = appAccessPin();
+      const submitted = (form.get("pin") ?? "").trim();
+      if (!expected) {
+        res.writeHead(302, { location: nextPath, "cache-control": "no-store" });
+        res.end();
+        return;
+      }
+      if (!safeTokenEqual(submitted, expected)) {
+        const body = renderPinLoginHtml(nextPath, "Invalid access PIN.");
+        res.writeHead(401, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        res.end(body);
+        return;
+      }
+      res.writeHead(302, {
+        location: nextPath,
+        "set-cookie": buildPinCookie(pinCookieDigest(expected), req, 30 * 24 * 3600),
+        "cache-control": "no-store",
+      });
+      res.end();
+      return;
+    }
+
+    if (route === "GET /logout" || route === "POST /logout") {
+      res.writeHead(302, {
+        location: "/login",
+        "set-cookie": buildPinCookie("", req, 0),
+        "cache-control": "no-store",
+      });
+      res.end();
+      return;
+    }
+
+    const publicMedia = isSafePublicMediaRequest(req, url);
+    if (!publicMedia) {
+      const auth = authorizeRequest(req, url);
+      if (!auth.ok) {
+        const wantsHtml =
+          req.method === "GET" &&
+          (url.pathname === "/" || url.pathname === "/index.html" || String(req.headers.accept ?? "").includes("text/html"));
+        if (appAccessPin() && wantsHtml) {
+          const next = sanitizeNextPath(`${url.pathname}${url.search}`);
+          res.writeHead(302, { location: `/login?next=${encodeURIComponent(next)}`, "cache-control": "no-store" });
+          res.end();
+          return;
+        }
+        return sendJson(res, 401, {
+          error: appAccessPin()
+            ? "Unauthorized — sign in at /login or send X-App-Pin / Bearer token"
+            : "Unauthorized — connect from localhost or provide Bearer mobile access token",
+        });
+      }
+      if (auth.setCookie) {
+        res.setHeader("set-cookie", auth.setCookie);
+      }
     }
 
     if (route === "GET /api/mobile/info") {
@@ -4223,7 +4994,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, report);
     }
 
-    if (route === "GET /api/media") {
+    if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/api/media") {
       const rel = url.searchParams.get("p") ?? "";
       const file = path.resolve(OUT_ROOT, rel);
       if (!file.startsWith(OUT_ROOT + path.sep)) return sendJson(res, 403, { error: "Outside the output folder" });
@@ -4345,6 +5116,7 @@ const server = http.createServer(async (req, res) => {
       igCache = null;
       dmCapCache = null;
       reelsCache = null;
+      fbCapCache = null;
       const ig = await igStatus(true);
       broadcastState();
       triggerBackgroundCloudSync();
@@ -4386,46 +5158,105 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, targetIgUserId: meta.targetIgUserId, targetUsername: meta.targetUsername });
     }
 
-    if (route === "POST /api/instagram/connect") {
+    if (route === "POST /api/runs/reel-overlay") {
       const body = await readJson(req);
-      let token = typeof body.token === "string" ? body.token.trim() : "";
-      const hint = typeof body.igUserId === "string" ? body.igUserId.trim() : "";
-      const appId = typeof body.appId === "string" ? body.appId.trim() : "";
-      const appSecret = typeof body.appSecret === "string" ? body.appSecret.trim() : "";
-      if (!token) return sendJson(res, 400, { error: "Paste an access token first" });
+      const runId = String(body.runId ?? "").trim();
+      const remove = body.remove === true;
+      const cfg = loadConfig();
+      const text =
+        typeof body.text === "string"
+          ? body.text.trim()
+          : (cfg.reelCtaOverlayText || DEFAULT_REEL_CTA_OVERLAY).trim();
+      if (!runId) return sendJson(res, 400, { error: "Missing runId" });
+      if (!remove && !text) return sendJson(res, 400, { error: "Enter overlay text first" });
 
-      if (appId) await setEnvValue("META_APP_ID", appId);
-      if (appSecret) await setEnvValue("META_APP_SECRET", appSecret);
+      const runDir = resolveSafeSubpath(OUT_ROOT, runId, 1, 2);
+      if (!runDir || !existsSync(runDir)) return sendJson(res, 404, { error: "Generated run not found" });
 
-      let days: number | null = null;
-      try {
-        const exchanged = await exchangeLongLivedToken(token, { appId: appId || undefined, appSecret: appSecret || undefined });
-        if (exchanged?.accessToken) {
-          token = exchanged.accessToken;
-          if (exchanged.expiresIn) days = Math.round(exchanged.expiresIn / 86_400);
+      const runInfo = await readGenerationRun(runDir, runId, undefined, undefined, cfg);
+      const availableReels = runInfo.reels.map((r) => r.name);
+      if (availableReels.length === 0) return sendJson(res, 400, { error: "No Reels found in this run" });
+
+      const requestedFiles = Array.isArray(body.files)
+        ? body.files.map((f) => String(f ?? "").trim()).filter((f) => availableReels.includes(f))
+        : [];
+      const targetFiles = requestedFiles.length > 0 ? requestedFiles : availableReels;
+
+      const metaPath = path.join(runDir, "meta.json");
+      let meta: Record<string, unknown> = {};
+      if (existsSync(metaPath)) {
+        try {
+          meta = JSON.parse(await readFile(metaPath, "utf8")) as Record<string, unknown>;
+        } catch {
+          meta = {};
         }
-      } catch (err) {
-        log("warn", `Could not exchange for 60-day token (${(err as Error).message}) — using original token`);
+      }
+      const fileMap: Record<string, string> =
+        meta.reelCtaOverlayFiles && typeof meta.reelCtaOverlayFiles === "object"
+          ? { ...(meta.reelCtaOverlayFiles as Record<string, string>) }
+          : {};
+
+      const runKey = createHash("sha256").update(runId).digest("hex").slice(0, 16);
+      const backupDir = path.join(OUT_ROOT, ".cache", "reel-originals", runKey);
+      await mkdir(backupDir, { recursive: true });
+
+      const stamped: string[] = [];
+      const failed: string[] = [];
+      for (const rel of targetFiles) {
+        const fullPath = path.join(runDir, rel);
+        if (!existsSync(fullPath)) {
+          failed.push(rel);
+          continue;
+        }
+        const backupPath = path.join(backupDir, rel.replace(/[\\/]+/g, "__"));
+        if (!existsSync(backupPath)) {
+          await copyFile(fullPath, backupPath);
+        } else {
+          // Restore clean original before stamping/removing so pills never stack.
+          await copyFile(backupPath, fullPath);
+        }
+        if (remove) {
+          delete fileMap[rel];
+          stamped.push(rel);
+          continue;
+        }
+        const ok = await applyReelCtaOverlay(fullPath, { text }).catch(() => false);
+        if (ok) {
+          fileMap[rel] = text;
+          stamped.push(rel);
+        } else {
+          failed.push(rel);
+        }
       }
 
-      const accounts = await resolveAllAccounts(token, hint || undefined).catch((err) => {
-        throw new HttpError(400, (err as Error).message);
-      });
-      const primary = accounts[0];
-      upsertStoredIgAccounts(
-        accounts.map((a) => ({ igUserId: a.igUserId, username: a.username, token })),
-        primary.igUserId,
+      const activeLabels = Object.values(fileMap).filter(Boolean);
+      const updatedAt = Date.now();
+      meta.reelCtaOverlayApplied = activeLabels.length > 0;
+      meta.reelCtaOverlayText = activeLabels.length > 0 ? (remove ? activeLabels[activeLabels.length - 1] : text) : null;
+      meta.reelCtaOverlayFiles = fileMap;
+      meta.reelCtaOverlayUpdatedAt = updatedAt;
+      await writeFile(metaPath, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+
+      log(
+        failed.length > 0 ? "warn" : "ok",
+        remove
+          ? `[${runInfo.asin}] Removed CTA overlay from ${stamped.length} reel(s)`
+          : `[${runInfo.asin}] Stamped "${text}" overlay onto ${stamped.length}/${targetFiles.length} reel(s)`,
       );
-      await setEnvValue("META_ACCESS_TOKEN", token);
-      await setEnvValue("META_IG_USER_ID", primary.igUserId);
-      igCache = null;
-      dmCapCache = null;
-      reelsCache = null;
-      const ig = await igStatus(true);
-      broadcastState();
-      triggerBackgroundCloudSync();
-      log("ok", `Instagram connected as @${primary.username}${accounts.length > 1 ? ` (+${accounts.length - 1} more)` : ""}${days ? ` (${days}-day token)` : ""}`);
-      return sendJson(res, 200, { ...ig, igAccounts: await igAccountsSnapshot(ig) });
+      broadcast("results");
+      const updatedRun = await readGenerationRun(runDir, runId, undefined, undefined, cfg);
+      return sendJson(res, 200, { ok: true, stamped, failed, text: meta.reelCtaOverlayText, run: updatedRun });
+    }
+
+    if (route === "POST /api/instagram/connect") {
+      const body = await readJson(req);
+      const { ig, igAccounts } = await connectInstagramWithToken({
+        token: typeof body.token === "string" ? body.token : "",
+        igUserId: typeof body.igUserId === "string" ? body.igUserId : "",
+        appId: typeof body.appId === "string" ? body.appId : "",
+        appSecret: typeof body.appSecret === "string" ? body.appSecret : "",
+      });
+      return sendJson(res, 200, { ...ig, igAccounts });
     }
 
     if (route === "POST /api/instagram/sync-from-cloud") {
@@ -4452,6 +5283,7 @@ const server = http.createServer(async (req, res) => {
         igCache = null;
         dmCapCache = null;
         reelsCache = null;
+        fbCapCache = null;
         broadcastState();
       }
       const ig = await igStatus(true);
@@ -4481,6 +5313,7 @@ const server = http.createServer(async (req, res) => {
       igCache = null;
       dmCapCache = null;
       reelsCache = null;
+      fbCapCache = null;
       const ig = await igStatus(true);
       broadcastState();
       triggerBackgroundCloudSync();
@@ -4515,6 +5348,7 @@ const server = http.createServer(async (req, res) => {
         items,
         concurrency: body.concurrency,
         defaultMusic: parseMusicOption(body.defaultMusic),
+        defaultPlatforms: body.platforms ?? body.defaultPlatforms,
         useApify: body.useApify !== false,
       });
       return sendJson(res, 202, out);
@@ -4608,10 +5442,13 @@ const server = http.createServer(async (req, res) => {
     if (route === "POST /api/accounts") {
       const body = await readJson(req);
       if (typeof body.bulk === "string" && body.bulk.trim()) {
-        const { added, skipped } = addAccountsBulk(body.bulk);
+        const { added, skipped, updated, needsPasswordEmails } = addAccountsBulk(body.bulk);
         if (added.length === 0 && skipped === 0) return sendJson(res, 400, { error: "No valid account lines found" });
-        const note = skipped > 0 ? ` (${skipped} existing mail${skipped === 1 ? "" : "s"} kept as-is)` : "";
-        log("ok", `Added ${added.length} Pixii account(s) to the pool${note}`);
+        const parts: string[] = [`Added ${added.length} Pixii account(s)`];
+        if (updated > 0) parts.push(`updated password for ${updated}`);
+        if (skipped > 0) parts.push(`${skipped} existing kept`);
+        if (needsPasswordEmails.length > 0) parts.push(`${needsPasswordEmails.length} need password or Sign in`);
+        log("ok", parts.join(" · "));
         broadcastState();
         return sendJson(res, 200, poolSnapshot());
       }
@@ -4619,11 +5456,13 @@ const server = http.createServer(async (req, res) => {
       const password = typeof body.password === "string" ? body.password.trim() : "";
       const label = typeof body.label === "string" ? body.label.trim() : "";
       if (!email && !label) return sendJson(res, 400, { error: "Enter an email or label" });
-      const { account, alreadyExisted } = addAccount({ email, password, label });
+      const { account, alreadyExisted, passwordUpdated } = addAccount({ email, password, label });
       log(
-        alreadyExisted ? "info" : "ok",
+        alreadyExisted && !passwordUpdated ? "info" : "ok",
         alreadyExisted
-          ? `Mail "${account.email || account.label}" is already in the pool (${account.status})`
+          ? passwordUpdated
+            ? `Updated password for "${account.email || account.label}" (${account.status})`
+            : `Mail "${account.email || account.label}" is already in the pool (${account.status})`
           : `Added Pixii account "${account.label}"`,
       );
       broadcastState();
@@ -4713,8 +5552,8 @@ const server = http.createServer(async (req, res) => {
       const body = await readJson(req);
       const id = typeof body.id === "string" ? body.id.trim() : "";
       const autoLogin = body.autoLogin === true;
-      await openBrowser(id || undefined, autoLogin);
-      return sendJson(res, 200, snapshotState());
+      const { loginError } = await openBrowser(id || undefined, autoLogin);
+      return sendJson(res, 200, { ...snapshotState(), loginError });
     }
 
     if (route === "POST /api/browser/open") {
@@ -4736,9 +5575,26 @@ const server = http.createServer(async (req, res) => {
 
       const country = typeof body.country === "string" ? body.country.trim().toUpperCase().slice(0, 2) : "";
       const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+      const galleryPrompt = typeof body.galleryPrompt === "string" ? body.galleryPrompt.trim() : "";
+      const galleryImageCount =
+        body.galleryImageCount !== undefined && body.galleryImageCount !== null && body.galleryImageCount !== ""
+          ? Number(body.galleryImageCount)
+          : undefined;
+      const videoFormats = parseVideoFormatsInput(body.videoFormats);
+      const videoPrompt = typeof body.videoPrompt === "string" ? body.videoPrompt.trim() : "";
+      const reelCtaOverlayEnabled =
+        typeof body.reelCtaOverlayEnabled === "boolean" ? body.reelCtaOverlayEnabled : undefined;
+      const reelCtaOverlayText =
+        typeof body.reelCtaOverlayText === "string" ? body.reelCtaOverlayText.trim() : undefined;
       const { enqueued, skippedActive } = await startRun(items, country, prompt, body.concurrency, {
         autoVerify: body.autoVerify !== false,
         forceFresh: body.forceFresh === true,
+        ...(galleryPrompt ? { galleryPrompt } : {}),
+        ...(typeof galleryImageCount === "number" && Number.isFinite(galleryImageCount) ? { galleryImageCount } : {}),
+        ...(videoFormats !== undefined ? { videoFormats } : {}),
+        ...(videoPrompt ? { videoPrompt } : {}),
+        ...(reelCtaOverlayEnabled !== undefined ? { reelCtaOverlayEnabled } : {}),
+        ...(reelCtaOverlayText !== undefined ? { reelCtaOverlayText } : {}),
         targetIgUserId: typeof body.targetIgUserId === "string" ? body.targetIgUserId : undefined,
         targetUsername: typeof body.targetUsername === "string" ? body.targetUsername : undefined,
         targetAccount: typeof body.targetAccount === "string" ? body.targetAccount : undefined,
@@ -4810,6 +5666,9 @@ const server = http.createServer(async (req, res) => {
           "resultMedia",
           "readyMarker",
           "downloadButton",
+          "galleryTile",
+          "galleryIdeaBox",
+          "galleryGenerateButton",
           "videoTile",
           "videoFormatOption",
           "videoIdeaBox",
@@ -4819,6 +5678,13 @@ const server = http.createServer(async (req, res) => {
           const value = selectors[key];
           if (typeof value === "string") cfg.selectors[key] = value.trim();
         }
+      }
+      if (body.galleryImageCount !== undefined && body.galleryImageCount !== null && body.galleryImageCount !== "") {
+        const n = Number(body.galleryImageCount);
+        if (Number.isFinite(n)) cfg.galleryImageCount = Math.max(0, Math.min(6, Math.round(n)));
+      }
+      if (typeof body.galleryPrompt === "string") {
+        cfg.galleryPrompt = body.galleryPrompt.trim();
       }
       if (Array.isArray(body.videoFormats)) {
         cfg.videoFormats = body.videoFormats
@@ -4833,6 +5699,12 @@ const server = http.createServer(async (req, res) => {
       }
       if (typeof body.videoPrompt === "string") {
         cfg.videoPrompt = body.videoPrompt.trim();
+      }
+      if (typeof body.reelCtaOverlayEnabled === "boolean") {
+        cfg.reelCtaOverlayEnabled = body.reelCtaOverlayEnabled;
+      }
+      if (typeof body.reelCtaOverlayText === "string") {
+        cfg.reelCtaOverlayText = body.reelCtaOverlayText.trim();
       }
 
       saveConfig(cfg);
@@ -5035,6 +5907,8 @@ server.listen(PORT, LISTEN_HOST, () => {
   console.log(`Results folder: ${OUT_ROOT}`);
   console.log("Press Ctrl+C to stop.\n");
 
+  void pruneMediaCacheIfEnabled().catch(() => {});
+
   const hasCloudSync = Boolean((process.env.CLOUDFLARE_WORKER_URL ?? "").trim() && (process.env.CLOUDFLARE_WORKER_ADMIN_KEY || process.env.ADMIN_API_KEY || "").trim());
   if ((process.env.META_ACCESS_TOKEN ?? "").trim() && (process.env.CLOUDFLARE_WORKER_URL ?? "").trim()) {
     setTimeout(() => {
@@ -5042,10 +5916,16 @@ server.listen(PORT, LISTEN_HOST, () => {
     }, 2500).unref();
   }
 
+  const publicUrlOverride =
+    (process.env.CLOUD_PUBLIC_URL || process.env.PUBLIC_STUDIO_URL || "").trim().replace(/\/+$/, "") || undefined;
+  const tunnelDisabled = process.env.DISABLE_TUNNEL === "1" || process.env.INSTAFORGE_AUTO_TUNNEL === "0";
+  if (publicUrlOverride && tunnelDisabled) {
+    currentTunnelUrl = publicUrlOverride;
+  }
+
   if (hasCloudSync) {
-    const publicUrlOverride = (process.env.PUBLIC_STUDIO_URL ?? "").trim().replace(/\/+$/, "") || undefined;
     const namedTunnelToken = (process.env.CLOUDFLARED_TUNNEL_TOKEN ?? "").trim() || undefined;
-    if (process.env.DISABLE_TUNNEL !== "1") {
+    if (!tunnelDisabled) {
       tunnelHandle = startCloudflareTunnel(actualPort, {
         publicUrl: publicUrlOverride,
         tunnelToken: namedTunnelToken,

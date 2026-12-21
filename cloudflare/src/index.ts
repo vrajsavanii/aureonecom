@@ -21,6 +21,8 @@ import {
   handleCloudGDriveOAuthCallback,
   handleCloudIgOAuthCallback,
   handleMediaProxyRequest,
+  handleTempMediaServe,
+  handleTempMediaUpload,
   loadCloudIgStore,
   loadCloudPixiiPool,
   mutateCloudPixiiPool,
@@ -63,6 +65,45 @@ function getPollerStub(env: Env): DurableObjectStub | null {
   return ns.get(ns.idFromName("global"));
 }
 
+async function resolveAutoDmAuth(
+  env: Env,
+  targetIgId?: string,
+): Promise<{ token: string; igUserId: string; brand: string } | null> {
+  const store = await loadCloudIgStore(env.AUTODM_KV, env as CloudEnv).catch(() => ({ activeIgUserId: null, accounts: [] }));
+  const envBrand = (env.BRAND_HANDLE || "aureonvendor").replace(/^@+/, "");
+  const envIgId = (env.META_IG_USER_ID || "").trim();
+  const envToken = (env.META_ACCESS_TOKEN || "").trim();
+
+  const cleanTarget = (targetIgId ?? "").trim();
+  if (cleanTarget) {
+    const matched = store.accounts.find((a) => a.igUserId === cleanTarget && a.token.trim());
+    if (matched) {
+      return {
+        token: matched.token.trim(),
+        igUserId: matched.igUserId,
+        brand: matched.username.replace(/^@+/, "") || envBrand,
+      };
+    }
+    if (store.accounts.length === 0 && envToken && (!envIgId || envIgId === cleanTarget)) {
+      return { token: envToken, igUserId: envIgId || cleanTarget, brand: envBrand };
+    }
+    return null;
+  }
+
+  const active =
+    store.accounts.find((a) => a.igUserId === store.activeIgUserId && a.token.trim()) ??
+    store.accounts.find((a) => Boolean(a.token.trim()));
+  if (active) {
+    return {
+      token: active.token.trim(),
+      igUserId: active.igUserId,
+      brand: active.username.replace(/^@+/, "") || envBrand,
+    };
+  }
+  if (!envToken) return null;
+  return { token: envToken, igUserId: envIgId, brand: envBrand };
+}
+
 export class AutoDmPoller {
   private memState: WorkerAutoDmState | null = null;
   private nextIntervalMs = 3_000;
@@ -77,26 +118,29 @@ export class AutoDmPoller {
 
   private defaults() {
     return {
-      brand: (this.env.BRAND_HANDLE || "aurnecom").replace(/^@+/, ""),
+      brand: (this.env.BRAND_HANDLE || "aureonvendor").replace(/^@+/, ""),
       igUserId: this.env.META_IG_USER_ID || "",
     };
   }
 
-  private async getState(forceReload = false): Promise<WorkerAutoDmState> {
-    if (!this.memState || forceReload) {
-      this.memState = await loadWorkerState(this.env.AUTODM_KV, this.defaults());
+  private async getState(forceReload = false, authDefaults?: { brand: string; igUserId: string }): Promise<WorkerAutoDmState> {
+    const defs = authDefaults ?? this.defaults();
+    if (!this.memState || forceReload || (defs.igUserId && this.memState.igUserId !== defs.igUserId)) {
+      this.memState = await loadWorkerState(this.env.AUTODM_KV, defs);
     }
     return this.memState;
   }
 
   async alarm(): Promise<void> {
-    const token = (this.env.META_ACCESS_TOKEN ?? "").trim();
+    const auth = await resolveAutoDmAuth(this.env);
+    const token = auth?.token ?? "";
     const version = this.env.META_GRAPH_VERSION || "v23.0";
 
     const pubState = await advanceCloudPublishJobs(this.env.AUTODM_KV, this.env as CloudEnv).catch(() => ({ activeRemaining: 0 }));
     this.hasPendingPublish = pubState.activeRemaining > 0;
 
-    const state = await this.getState(false);
+    const defs = auth ? { brand: auth.brand, igUserId: auth.igUserId } : this.defaults();
+    const state = await this.getState(false, defs);
     if (!state.pollingEnabled || !token) {
       if (this.hasPendingPublish) {
         await this.ctx.storage.setAlarm(Date.now() + 3_000);
@@ -109,7 +153,7 @@ export class AutoDmPoller {
         kv: this.env.AUTODM_KV,
         token,
         version,
-        defaults: this.defaults(),
+        defaults: defs,
         source: "cron",
         dryRun: false,
         fastMode: true,
@@ -136,10 +180,11 @@ export class AutoDmPoller {
       this.nextIntervalMs = computeAdaptivePollIntervalMs(undefined, err instanceof Error ? err.message : String(err));
       console.error(JSON.stringify({ event: "fast_poll_error", error: err instanceof Error ? err.message : String(err) }));
     } finally {
-      const latest = await this.getState(false).catch(() => null);
+      const latestAuth = await resolveAutoDmAuth(this.env).catch(() => null);
+      const latest = await this.getState(false, latestAuth ? { brand: latestAuth.brand, igUserId: latestAuth.igUserId } : undefined).catch(() => null);
       if (this.hasPendingPublish) {
         await this.ctx.storage.setAlarm(Date.now() + Math.min(3_000, this.nextIntervalMs));
-      } else if (latest?.pollingEnabled && token) {
+      } else if (latest?.pollingEnabled && latestAuth?.token) {
         await this.ctx.storage.setAlarm(Date.now() + this.nextIntervalMs);
       }
     }
@@ -147,7 +192,8 @@ export class AutoDmPoller {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const token = (this.env.META_ACCESS_TOKEN ?? "").trim();
+    const auth = await resolveAutoDmAuth(this.env).catch(() => null);
+    const token = auth?.token ?? "";
 
     if (request.method === "POST" && url.pathname === "/ensure-publish") {
       this.hasPendingPublish = true;
@@ -156,7 +202,11 @@ export class AutoDmPoller {
     }
 
     if (request.method === "POST" && (url.pathname === "/sync" || url.pathname === "/ensure")) {
-      const state = await this.getState(url.pathname === "/sync");
+      const syncAuth = await resolveAutoDmAuth(this.env).catch(() => null);
+      const state = await this.getState(
+        url.pathname === "/sync",
+        syncAuth ? { brand: syncAuth.brand, igUserId: syncAuth.igUserId } : undefined,
+      );
       if (this.hasPendingPublish) {
         await this.ctx.storage.setAlarm(Date.now() + 1_500);
       } else if (!state.pollingEnabled || !token) {
@@ -255,8 +305,9 @@ function htmlPage(title: string, bodyHtml: string): Response {
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    const brand = (env.BRAND_HANDLE || "aurnecom").replace(/^@+/, "");
-    const igUserId = env.META_IG_USER_ID || "";
+    const activeAuth = await resolveAutoDmAuth(env).catch(() => null);
+    const brand = activeAuth?.brand || (env.BRAND_HANDLE || "aureonvendor").replace(/^@+/, "");
+    const igUserId = activeAuth?.igUserId || env.META_IG_USER_ID || "";
     const version = env.META_GRAPH_VERSION || "v23.0";
 
     try {
@@ -335,6 +386,12 @@ export default {
         return await handleMediaProxyRequest(request, env as CloudEnv, url);
       }
 
+      // Public unguessable temporary media download endpoint for Instagram Graph API fetches
+      const tempMatch = /^\/media\/temp\/([a-f0-9]{16,64})(?:\/[^/]+)?$/i.exec(url.pathname);
+      if ((request.method === "GET" || request.method === "HEAD") && tempMatch) {
+        return await handleTempMediaServe(request, env.AUTODM_KV, tempMatch[1]);
+      }
+
       // Meta Webhook verification
       if (request.method === "GET" && url.pathname === "/webhook") {
         const mode = url.searchParams.get("hub.mode") ?? "";
@@ -363,6 +420,7 @@ export default {
         const body = JSON.parse(new TextDecoder().decode(rawBuf) || "{}") as {
           object?: string;
           entry?: Array<{
+            id?: string;
             changes?: Array<{
               field?: string;
               value?: {
@@ -375,11 +433,18 @@ export default {
           }>;
         };
 
-        const token = (env.META_ACCESS_TOKEN ?? "").trim();
-        if (body.object === "instagram" && token && Array.isArray(body.entry)) {
+        if (body.object === "instagram" && Array.isArray(body.entry)) {
           ctx.waitUntil(
             (async () => {
               for (const ent of body.entry ?? []) {
+                const entryIgId = typeof ent.id === "string" ? ent.id.trim() : "";
+                const entryAuth = await resolveAutoDmAuth(env, entryIgId || undefined);
+                if (!entryAuth?.token) {
+                  if (entryIgId) {
+                    console.log(JSON.stringify({ event: "webhook_ignored_unconnected_account", igUserId: entryIgId }));
+                  }
+                  continue;
+                }
                 for (const change of ent.changes ?? []) {
                   if (change.field !== "comments") continue;
                   const val = change.value;
@@ -388,9 +453,9 @@ export default {
                   if (!mediaId || !commentId) continue;
                   const entry = await handleWebhookComment({
                     kv: env.AUTODM_KV,
-                    token,
+                    token: entryAuth.token,
                     version,
-                    defaults: { brand, igUserId },
+                    defaults: { brand: entryAuth.brand, igUserId: entryAuth.igUserId },
                     mediaId,
                     comment: {
                       id: commentId,
@@ -497,14 +562,14 @@ export default {
         }
 
         if (request.method === "POST" && url.pathname === "/api/run") {
-          const token = (env.META_ACCESS_TOKEN ?? "").trim();
-          if (!token) return Response.json({ error: "META_ACCESS_TOKEN secret is not configured" }, { status: 400 });
+          const auth = await resolveAutoDmAuth(env);
+          if (!auth?.token) return Response.json({ error: "META_ACCESS_TOKEN secret is not configured" }, { status: 400 });
           const body = (await request.json().catch(() => ({}))) as { dryRun?: boolean };
           const report = await runWorkerPollCycle({
             kv: env.AUTODM_KV,
-            token,
+            token: auth.token,
             version,
-            defaults: { brand, igUserId },
+            defaults: { brand: auth.brand, igUserId: auth.igUserId },
             source: "manual",
             dryRun: body.dryRun === true,
             allRules: true,
@@ -579,6 +644,9 @@ export default {
             asins?: string[];
             country?: string;
             prompt?: string;
+            galleryPrompt?: string;
+            videoFormats?: string | string[];
+            videoPrompt?: string;
             targetIgUserId?: string;
             targetUsername?: string;
             targetAccount?: string;
@@ -588,6 +656,14 @@ export default {
             asins: Array.isArray(body.asins) ? body.asins : [],
             country: body.country,
             prompt: body.prompt,
+            galleryPrompt: typeof body.galleryPrompt === "string" ? body.galleryPrompt : undefined,
+            videoFormats:
+              typeof body.videoFormats === "string"
+                ? body.videoFormats
+                : Array.isArray(body.videoFormats)
+                  ? body.videoFormats.map(String).join(",")
+                  : undefined,
+            videoPrompt: typeof body.videoPrompt === "string" ? body.videoPrompt : undefined,
             targetIgUserId: typeof body.targetIgUserId === "string" ? body.targetIgUserId : undefined,
             targetUsername: typeof body.targetUsername === "string" ? body.targetUsername : typeof body.targetAccount === "string" ? body.targetAccount : undefined,
             allowCrossPost: body.allowCrossPost === true,
@@ -673,6 +749,9 @@ export default {
         if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/api/media/proxy") {
           return await handleMediaProxyRequest(request, env as CloudEnv, url);
         }
+        if (request.method === "POST" && url.pathname === "/api/media/upload") {
+          return await handleTempMediaUpload(request, env.AUTODM_KV, url);
+        }
 
         if (request.method === "POST" && url.pathname === "/api/chat") {
           const body = (await request.json().catch(() => ({}))) as { message?: string };
@@ -737,12 +816,17 @@ export default {
             token: String(body.token ?? ""),
             igUserId: body.igUserId,
           });
+          const poller = getPollerStub(env);
+          if (poller) ctx.waitUntil(poller.fetch("https://poller/sync", { method: "POST" }).catch(() => {}));
           return Response.json(res);
         }
 
         if (request.method === "POST" && url.pathname === "/api/instagram/accounts/select") {
           const body = (await request.json().catch(() => ({}))) as { igUserId?: string };
-          return Response.json(await selectCloudIgAccount(env.AUTODM_KV, env as CloudEnv, String(body.igUserId ?? "")));
+          const res = await selectCloudIgAccount(env.AUTODM_KV, env as CloudEnv, String(body.igUserId ?? ""));
+          const poller = getPollerStub(env);
+          if (poller) ctx.waitUntil(poller.fetch("https://poller/sync", { method: "POST" }).catch(() => {}));
+          return Response.json(res);
         }
 
         if (request.method === "POST" && url.pathname === "/api/instagram/accounts/branding") {
@@ -757,7 +841,10 @@ export default {
 
         if (request.method === "POST" && url.pathname === "/api/instagram/disconnect") {
           const body = (await request.json().catch(() => ({}))) as { igUserId?: string };
-          return Response.json({ igAccounts: await removeCloudIgAccount(env.AUTODM_KV, env as CloudEnv, body.igUserId) });
+          const res = { igAccounts: await removeCloudIgAccount(env.AUTODM_KV, env as CloudEnv, body.igUserId) };
+          const poller = getPollerStub(env);
+          if (poller) ctx.waitUntil(poller.fetch("https://poller/sync", { method: "POST" }).catch(() => {}));
+          return Response.json(res);
         }
 
         if (request.method === "POST" && url.pathname === "/api/accounts") {
@@ -861,13 +948,12 @@ export default {
   },
 
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    const token = (env.META_ACCESS_TOKEN ?? "").trim();
-    if (!token) {
+    const auth = await resolveAutoDmAuth(env).catch(() => null);
+    if (!auth?.token) {
       console.log(JSON.stringify({ event: "cron_skipped", reason: "missing_meta_token" }));
       return;
     }
-    const brand = (env.BRAND_HANDLE || "aurnecom").replace(/^@+/, "");
-    const igUserId = env.META_IG_USER_ID || "";
+    const { token, brand, igUserId } = auth;
     const version = env.META_GRAPH_VERSION || "v23.0";
 
     ctx.waitUntil(

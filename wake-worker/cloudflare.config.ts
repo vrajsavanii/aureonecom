@@ -1,0 +1,35 @@
+import { bindings, defineConfig, defineWorker, exports } from "cf/config";
+import type { InferEnv, UnwrapConfig } from "cf/config";
+
+const workerConfig = defineWorker({
+  name: "aureon-studio-wake",
+  compatibilityDate: "2026-12-21",
+  compatibilityFlags: ["nodejs_compat"],
+  workersDev: true,
+  entrypoint: "./src/index.ts",
+  observability: {
+    enabled: true,
+    logs: { enabled: true, headSamplingRate: 1 },
+    traces: { enabled: true, headSamplingRate: 0.05 },
+  },
+  exports: {
+    LightningAuthVault: exports.durableObject({ storage: "sqlite" }),
+  },
+  env: {
+    LIGHTNING_AUTH_VAULT: bindings.durableObject({
+      worker: "aureon-studio-wake",
+      exportName: "LightningAuthVault",
+    }),
+    APP_URL: bindings.text("https://4173-REPLACE_STUDIO_ID-app.studios.litng.ai"),
+    LIGHTNING_API_BASE: bindings.text("https://platform.lightning.ai"),
+    LIGHTNING_PROJECT_ID: bindings.secret(),
+    LIGHTNING_STUDIO_ID: bindings.secret(),
+    WAKE_PIN: bindings.secret(),
+  },
+});
+
+export type Env = InferEnv<UnwrapConfig<typeof workerConfig>>;
+
+export default defineConfig({
+  worker: workerConfig,
+});

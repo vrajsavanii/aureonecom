@@ -18,9 +18,9 @@ const workerConfig = defineWorker({
   env: {
     AUTODM_KV: bindings.kv(),
     AUTODM_POLLER: bindings.durableObject({ worker: "aureon-autodm", exportName: "AutoDmPoller" }),
-    BRAND_HANDLE: bindings.text("aurnecom"),
+    BRAND_HANDLE: bindings.text("aureonvendor"),
     META_GRAPH_VERSION: bindings.text("v23.0"),
-    META_IG_USER_ID: bindings.text("17841422567308341"),
+    META_IG_USER_ID: bindings.text("17841471235123751"),
     META_APP_ID: bindings.secret(),
     META_ACCESS_TOKEN: bindings.secret(),
     META_APP_SECRET: bindings.secret(),

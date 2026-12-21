@@ -9,10 +9,38 @@
  * instagram_content_publish. Local files are not reachable by Meta, so callers
  * must pass public HTTPS URLs.
  */
+import { execFile, spawn } from "node:child_process";
+import path from "node:path";
+import { stat, readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 
 export type IgAccount = { igUserId: string; username: string; followers?: number };
-export type PublishMedia = { url: string; kind: "image" | "video" };
+export type PublishTarget = "instagram" | "facebook";
+export type FacebookPageInfo = {
+  pageId: string;
+  pageName: string;
+  pageToken: string;
+  tasks: string[];
+};
+export type FbPublishCapabilities = {
+  ready: boolean;
+  granted: string[];
+  missing: string[];
+  linkedPage: { pageId: string; pageName: string; canCreateContent: boolean } | null;
+  note: string;
+};
+export type FacebookPublishResult = {
+  postId: string;
+  pageId: string;
+  pageName: string;
+  permalink: string | null;
+};
+export type PublishMedia = {
+  url: string;
+  kind: "image" | "video";
+  localFile?: string;
+  fallbackUrl?: () => Promise<string>;
+};
 
 export type IgAudioTrack = {
   audioId: string;
@@ -63,6 +91,7 @@ async function graph(
   endpoint: string,
   params: Record<string, string | undefined> = {},
   method: "GET" | "POST" = "GET",
+  label = "Instagram",
 ): Promise<Json> {
   const url = new URL(`${hostFor(token)}/${VERSION}/${endpoint.replace(/^\/+/, "")}`);
   const form = new URLSearchParams();
@@ -84,21 +113,7 @@ async function graph(
     });
   }
 
-  const text = await res.text();
-  let json: Json;
-  try {
-    json = JSON.parse(text) as Json;
-  } catch {
-    throw new Error(`Instagram ${endpoint}: ${text.slice(0, 200)}`);
-  }
-
-  const error = json.error as Json | undefined;
-  if (!res.ok || error) {
-    const message = error?.error_user_msg || error?.message || text.slice(0, 200);
-    const code = error?.code ? ` (${error.code}${error.error_subcode ? `/${error.error_subcode}` : ""})` : "";
-    throw new Error(`Instagram: ${message}${code}`);
-  }
-  return json;
+  return parseGraphResponse(endpoint, res, await res.text(), label);
 }
 
 /**
@@ -208,17 +223,125 @@ export async function resolveAllAccounts(token: string, hint?: string): Promise<
   );
 }
 
+async function uploadBinaryResumable(uri: string, token: string, filePath: string): Promise<void> {
+  const info = await stat(filePath);
+  const fileSize = String(info.size);
+
+  if (process.platform === "win32") {
+    try {
+      const configLines = [
+        `url = "${uri.replace(/"/g, '\\"')}"`,
+        `request = "POST"`,
+        `header = "Authorization: OAuth ${token.replace(/"/g, '\\"')}"`,
+        `header = "offset: 0"`,
+        `header = "file_size: ${fileSize}"`,
+        `data-binary = "@${filePath.replace(/\\/g, "/").replace(/"/g, '\\"')}"`,
+      ].join("\n");
+
+      const { stdout, stderr, code } = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve) => {
+        const child = spawn("curl.exe", ["-sS", "-m", "300", "-K", "-"], { windowsHide: true });
+        let out = "";
+        let errOut = "";
+        child.stdout.on("data", (d) => (out += String(d)));
+        child.stderr.on("data", (d) => (errOut += String(d)));
+        child.on("error", (err) => resolve({ stdout: out, stderr: err.message, code: 1 }));
+        child.on("close", (exitCode) => resolve({ stdout: out, stderr: errOut, code: typeof exitCode === "number" ? exitCode : 1 }));
+        child.stdin.write(configLines);
+        child.stdin.end();
+      });
+
+      const trimmed = stdout.trim();
+      let parsed: Json | null = null;
+      try {
+        parsed = trimmed ? (JSON.parse(trimmed) as Json) : null;
+      } catch {
+        parsed = null;
+      }
+      if (code === 0 && parsed?.success) return;
+      if (parsed && (parsed.success === false || parsed.error)) {
+        const errMsg = parsed.debug_info?.message || parsed.error?.message || trimmed.slice(0, 160);
+        const err = new Error(`Meta resumable rejection: ${errMsg || "unknown error"}`);
+        (err as Error & { metaRejected?: boolean }).metaRejected = true;
+        throw err;
+      }
+    } catch (curlErr) {
+      if ((curlErr as Error & { metaRejected?: boolean }).metaRejected) {
+        throw curlErr;
+      }
+    }
+  }
+
+  const bytes = await readFile(filePath);
+  const res = await fetch(uri, {
+    method: "POST",
+    headers: {
+      Authorization: `OAuth ${token}`,
+      offset: "0",
+      file_size: fileSize,
+    },
+    body: new Uint8Array(bytes),
+    signal: AbortSignal.timeout(300_000),
+  });
+  const text = (await res.text()).trim();
+  const json = text ? (JSON.parse(text) as Json) : {};
+  if (!res.ok || json.success === false) {
+    throw new Error(`Resumable upload HTTP ${res.status}: ${json?.debug_info?.message || json?.error?.message || text.slice(0, 160)}`);
+  }
+}
+
 async function createContainer(
   token: string,
   igUserId: string,
   media: PublishMedia,
-  options: { carousel?: boolean; caption?: string; audioId?: string | null; audioVolume?: number; videoVolume?: number } = {},
+  options: { carousel?: boolean; caption?: string; audioId?: string | null; audioVolume?: number; videoVolume?: number; onStage?: (text: string) => void } = {},
 ): Promise<string> {
+  const canTryResumable =
+    media.kind === "video" &&
+    Boolean(media.localFile) &&
+    !options.carousel &&
+    !token.startsWith("IG") &&
+    !(process.env.META_GRAPH_ORIGIN ?? "").trim() &&
+    !(process.env.PUBLIC_MEDIA_BASE ?? "").trim();
+
+  if (canTryResumable && media.localFile) {
+    try {
+      const resParams: Record<string, string | undefined> = {
+        media_type: "REELS",
+        upload_type: "resumable",
+        share_to_feed: "true",
+      };
+      if (options.caption) resParams.caption = options.caption.slice(0, 2200);
+      if (options.audioId) {
+        resParams.audio_configuration = JSON.stringify({
+          audio_id: options.audioId,
+          audio_volume: options.audioVolume ?? 100,
+          video_volume: options.videoVolume ?? 0,
+        });
+      }
+      const created = await graph(token, `${igUserId}/media`, resParams, "POST");
+      const id = String(created.id ?? "");
+      const uri = typeof created.uri === "string" ? created.uri.trim() : "";
+      if (id && uri) {
+        options.onStage?.("Uploading Reel directly to Instagram");
+        await uploadBinaryResumable(uri, token, media.localFile);
+        return id;
+      }
+    } catch (err) {
+      if (!media.url && !media.fallbackUrl) throw err;
+    }
+  }
+
+  let resolvedUrl = media.url;
+  if (!resolvedUrl && media.fallbackUrl) {
+    options.onStage?.("Uploading media to public host");
+    resolvedUrl = await media.fallbackUrl();
+  }
+
   const params: Record<string, string | undefined> = {};
   if (media.kind === "video") {
     // Reels are not allowed as carousel children; those use plain VIDEO.
     params.media_type = options.carousel ? "VIDEO" : "REELS";
-    params.video_url = media.url;
+    params.video_url = resolvedUrl;
     if (!options.carousel) params.share_to_feed = "true";
     if (!options.carousel && options.audioId) {
       params.audio_configuration = JSON.stringify({
@@ -228,7 +351,7 @@ async function createContainer(
       });
     }
   } else {
-    params.image_url = media.url;
+    params.image_url = resolvedUrl;
   }
   if (options.carousel) params.is_carousel_item = "true";
   if (options.caption) params.caption = options.caption.slice(0, 2200);
@@ -336,7 +459,9 @@ export async function publishToInstagram(input: {
       audioId: input.audioId,
       audioVolume: input.audioVolume,
       videoVolume: input.videoVolume,
+      onStage,
     });
+    onStage(`Processing ${media[0].kind} on Instagram`);
     await waitReady(token, creation, 300_000);
   } else {
     let completed = 0;
@@ -392,18 +517,33 @@ export type DmCapabilities = {
   note: string;
 };
 
-function parseGraphResponse(endpoint: string, res: Response, text: string): Json {
+function parseGraphResponse(endpoint: string, res: Response, text: string, label = "Instagram"): Json {
   let json: Json;
   try {
     json = JSON.parse(text) as Json;
   } catch {
-    throw new Error(`Instagram ${endpoint}: ${text.slice(0, 200)}`);
+    throw new Error(`${label} ${endpoint}: ${text.slice(0, 200)}`);
   }
   const error = json.error as Json | undefined;
   if (!res.ok || error) {
     const message = error?.error_user_msg || error?.message || text.slice(0, 200);
     const code = error?.code ? ` (${error.code}${error.error_subcode ? `/${error.error_subcode}` : ""})` : "";
-    throw new Error(`Instagram: ${message}${code}`);
+    if (/pages_manage_posts/i.test(String(message))) {
+      throw new Error(
+        `${label}: ${message}${code} — Your token lacks pages_manage_posts (in Meta App Dashboard, add the "Manage everything on your Page" use case -> pages_manage_posts permission, ensure App is in Development Mode or approved in App Review, then reconnect your token).`,
+      );
+    }
+    if (error?.error_subcode === 2534041 || /disabled access to instagram direct messages/i.test(String(message))) {
+      throw new Error(
+        `${label}: ${message}${code} — Open the Instagram mobile app on this account -> Settings and privacy -> Messages and story replies -> Message controls -> Connected tools -> turn ON "Allow access to messages".`,
+      );
+    }
+    if (/\b230\b/.test(String(error?.code ?? "")) && /pages_messaging/i.test(String(message))) {
+      throw new Error(
+        `${label}: ${message}${code} — Add pages_messaging permission to your Meta EAA token (or connect via Instagram Login IG... token with instagram_business_manage_messages).`,
+      );
+    }
+    throw new Error(`${label}: ${message}${code}`);
   }
   return json;
 }
@@ -455,18 +595,20 @@ export async function checkDmCapabilities(token: string): Promise<DmCapabilities
     ? (perms.data as Json[]).filter((p) => p.status === "granted").map((p) => String(p.permission ?? ""))
     : [];
   const hasComments = granted.includes("instagram_manage_comments");
-  const hasMessaging = granted.includes("instagram_manage_messages") || granted.includes("pages_messaging");
+  const hasIgMessaging = granted.includes("instagram_manage_messages");
+  const hasPageMessaging = granted.includes("pages_messaging");
   const missing: string[] = [];
   if (!hasComments) missing.push("instagram_manage_comments");
-  if (!hasMessaging) missing.push("instagram_manage_messages", "pages_messaging");
+  if (!hasIgMessaging) missing.push("instagram_manage_messages");
+  if (!hasPageMessaging) missing.push("pages_messaging");
 
   return {
-    ready: hasComments && hasMessaging,
+    ready: hasComments && hasIgMessaging && hasPageMessaging,
     loginType: "facebook",
     granted,
     missing,
     note:
-      hasComments && hasMessaging
+      hasComments && hasIgMessaging && hasPageMessaging
         ? "Token has all Instagram Private Reply scopes. Note: until Meta App Review approves Advanced Access & the App is switched to Live Mode, DMs only deliver reliably to App Admins/Developers/Testers."
         : `Add ${missing.join(", ")} to your Meta token to enable live sending (your Reel link mappings below can still be saved now).`,
   };
@@ -585,6 +727,8 @@ export async function sendCommentPrivateReply(
         pageAuthCache.delete(cacheKey);
         auth = await resolvePageMessagingAuth(token, input.igUserId);
         res = await graphJson(auth.pageToken, `${auth.pageId}/messages`, payload, "https://graph.facebook.com");
+      } else if (/\b230\b|pages_messaging/i.test(msg) && input.igUserId?.trim()) {
+        res = await graphJson(auth.pageToken, `${encodeURIComponent(input.igUserId.trim())}/messages`, payload, "https://graph.facebook.com");
       } else {
         throw err;
       }
@@ -608,4 +752,273 @@ export async function replyToComment(
   if (!message) throw new Error("Comment reply text cannot be empty");
   const res = await graph(token, `${encodeURIComponent(cleanId)}/replies`, { message }, "POST");
   return { id: typeof res.id === "string" ? res.id : null };
+}
+
+async function fbGraph(
+  token: string,
+  endpoint: string,
+  params: Record<string, string | undefined> = {},
+  method: "GET" | "POST" = "GET",
+): Promise<Json> {
+  return graph(token, endpoint, params, method, "Facebook Page");
+}
+
+/** Finds the linked Facebook Page (e.g. Aureon) for a connected Instagram account via `me/accounts`. */
+export async function resolveLinkedFacebookPage(token: string, igUserId?: string): Promise<FacebookPageInfo> {
+  const clean = token.trim();
+  if (!clean) throw new Error("Connect an account first.");
+  if (clean.startsWith("IG")) {
+    throw new Error("Facebook Page publishing requires a Facebook Login token (EAA...), not an Instagram-only (IG...) token.");
+  }
+  const pages = await fbGraph(clean, "me/accounts", {
+    fields: "id,name,access_token,tasks,instagram_business_account{id,username}",
+  });
+  const list = Array.isArray(pages.data) ? (pages.data as Json[]) : [];
+  const wantedId = (igUserId ?? "").trim();
+  const matched =
+    (wantedId ? list.find((p) => String(p.instagram_business_account?.id ?? "") === wantedId) : undefined) ??
+    list.find((p) => Boolean(p.instagram_business_account?.id) && Boolean(p.access_token)) ??
+    list.find((p) => Boolean(p.id) && Boolean(p.access_token));
+  const pageId = String(matched?.id ?? "").trim();
+  const pageToken = String(matched?.access_token ?? "").trim();
+  const pageName = String(matched?.name ?? "Facebook Page").trim() || "Facebook Page";
+  const tasks = Array.isArray(matched?.tasks) ? matched.tasks.map((t: unknown) => String(t)) : [];
+  if (!pageId || !pageToken) {
+    throw new Error("No linked Facebook Page with access token found on this Meta login (ensure pages_show_list is granted).");
+  }
+  return { pageId, pageName, pageToken, tasks };
+}
+
+/** Checks whether the active token has `pages_manage_posts` and a linked Facebook Page to publish Reels/Albums. */
+export async function checkFacebookPageCapabilities(token: string, igUserId?: string): Promise<FbPublishCapabilities> {
+  const clean = token.trim();
+  if (!clean) {
+    return { ready: false, granted: [], missing: ["pages_manage_posts"], linkedPage: null, note: "Connect an account first." };
+  }
+  if (clean.startsWith("IG")) {
+    return {
+      ready: false,
+      granted: [],
+      missing: ["pages_manage_posts", "pages_show_list"],
+      linkedPage: null,
+      note: "Instagram-only login (IG...) cannot post to a Facebook Page — reconnect with Facebook Login + pages_manage_posts.",
+    };
+  }
+  const permsRes = await graph(clean, "me/permissions").catch(() => null);
+  const granted = new Set<string>();
+  for (const row of (Array.isArray(permsRes?.data) ? permsRes.data : []) as Json[]) {
+    if (row?.status === "granted" && typeof row.permission === "string") {
+      granted.add(row.permission);
+    }
+  }
+  const required = ["pages_show_list", "pages_read_engagement", "pages_manage_posts"];
+  const missing = required.filter((s) => !granted.has(s));
+  const page = await resolveLinkedFacebookPage(clean, igUserId).catch(() => null);
+  const canCreateContent = Boolean(page && (page.tasks.length === 0 || page.tasks.includes("CREATE_CONTENT") || page.tasks.includes("MANAGE")));
+  const ready = Boolean(missing.length === 0 && page && canCreateContent);
+
+  let note = "";
+  if (!page) {
+    note = "No linked Facebook Page found on this token.";
+  } else if (missing.includes("pages_manage_posts")) {
+    note = `Linked Page "${page.pageName}" found, but token is missing pages_manage_posts permission — generate a token with pages_manage_posts to post on Facebook.`;
+  } else if (!canCreateContent) {
+    note = `Linked Page "${page.pageName}" does not grant CREATE_CONTENT task to this user.`;
+  } else {
+    note = `Ready to publish Reels & Albums to Facebook Page "${page.pageName}".`;
+  }
+  return {
+    ready,
+    granted: [...granted],
+    missing,
+    linkedPage: page ? { pageId: page.pageId, pageName: page.pageName, canCreateContent } : null,
+    note,
+  };
+}
+
+async function postFacebookPhotoFile(
+  pageToken: string,
+  pageId: string,
+  filePath: string,
+  fields: Record<string, string>,
+): Promise<Json> {
+  const endpoint = `${hostFor(pageToken)}/${VERSION}/${encodeURIComponent(pageId)}/photos`;
+  const bytes = await readFile(filePath);
+  const fd = new FormData();
+  for (const [k, v] of Object.entries(fields)) {
+    if (v !== undefined && v !== "") fd.set(k, v);
+  }
+  fd.set("access_token", pageToken);
+  const ext = path.extname(filePath).toLowerCase();
+  const mime = ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg";
+  fd.set("source", new Blob([bytes], { type: mime }), path.basename(filePath));
+
+  const res = await fetch(endpoint, { method: "POST", body: fd, signal: AbortSignal.timeout(120_000) });
+  return parseGraphResponse(`${pageId}/photos`, res, await res.text(), "Facebook Page");
+}
+
+function normalizeFbPermalink(raw: unknown, fallbackId: string, kind: "reel" | "post"): string | null {
+  if (typeof raw === "string" && raw.trim()) {
+    const s = raw.trim();
+    if (/^https?:\/\//i.test(s)) return s;
+    if (s.startsWith("/")) return `https://www.facebook.com${s}`;
+  }
+  if (!fallbackId) return null;
+  return kind === "reel" ? `https://www.facebook.com/reel/${encodeURIComponent(fallbackId)}` : `https://www.facebook.com/${encodeURIComponent(fallbackId)}`;
+}
+
+/** Publishes an image, multi-photo album, or Reel video to the linked Facebook Page (e.g. Aureon). */
+export async function publishToFacebookPage(input: {
+  token: string;
+  igUserId?: string;
+  page?: FacebookPageInfo;
+  caption: string;
+  media: PublishMedia[];
+  onStage?: (text: string) => void;
+}): Promise<FacebookPublishResult> {
+  const { token, igUserId, caption, media, onStage = () => {} } = input;
+  if (media.length === 0) throw new Error("Pick at least one image or reel");
+
+  const page = input.page ?? (await resolveLinkedFacebookPage(token, igUserId));
+  const { pageId, pageName, pageToken } = page;
+  const cleanCaption = caption.slice(0, 2200);
+
+  if (media.length === 1 && media[0].kind === "video") {
+    const item = media[0];
+    onStage(`Starting Facebook Reel on ${pageName}`);
+    const started = await fbGraph(
+      pageToken,
+      `${pageId}/video_reels`,
+      { upload_phase: "start" },
+      "POST",
+    );
+    const videoId = String(started.video_id ?? "").trim();
+    const uploadUrl = String(started.upload_url ?? "").trim();
+    if (!videoId || !uploadUrl) {
+      throw new Error(`Facebook Page "${pageName}" did not return video_reels upload_url`);
+    }
+
+    if (item.localFile) {
+      onStage(`Uploading Reel to FB Page ${pageName}`);
+      await uploadBinaryResumable(uploadUrl, pageToken, item.localFile);
+    } else {
+      let videoUrl = item.url;
+      if (!videoUrl && item.fallbackUrl) videoUrl = await item.fallbackUrl();
+      if (!videoUrl) throw new Error("Missing Reel URL or local file for Facebook upload");
+      onStage(`Transferring Reel URL to FB Page ${pageName}`);
+      const upRes = await fetch(uploadUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `OAuth ${pageToken}`,
+          file_url: videoUrl,
+        },
+        signal: AbortSignal.timeout(180_000),
+      });
+      const upJson = (await upRes.json().catch(() => ({}))) as Json;
+      if (!upRes.ok || upJson.success === false || upJson.error) {
+        throw new Error(`Facebook Reel upload failed: ${upJson?.error?.message || upJson?.debug_info?.message || `HTTP ${upRes.status}`}`);
+      }
+    }
+
+    onStage(`Publishing Reel on FB Page ${pageName}`);
+    await fbGraph(
+      pageToken,
+      `${pageId}/video_reels`,
+      {
+        upload_phase: "finish",
+        video_id: videoId,
+        video_state: "PUBLISHED",
+        description: cleanCaption,
+      },
+      "POST",
+    );
+
+    const details = await fbGraph(pageToken, videoId, { fields: "permalink_url" }).catch(() => ({} as Json));
+    return {
+      postId: videoId,
+      pageId,
+      pageName,
+      permalink: normalizeFbPermalink(details.permalink_url, videoId, "reel"),
+    };
+  }
+
+  const imageItems = media.filter((m) => m.kind === "image");
+  if (imageItems.length === 0) {
+    throw new Error("No images available to publish to Facebook Page");
+  }
+
+  if (imageItems.length === 1) {
+    const one = imageItems[0];
+    onStage(`Publishing photo to FB Page ${pageName}`);
+    let posted: Json;
+    if (one.localFile) {
+      posted = await postFacebookPhotoFile(pageToken, pageId, one.localFile, {
+        message: cleanCaption,
+        published: "true",
+      });
+    } else {
+      let imgUrl = one.url;
+      if (!imgUrl && one.fallbackUrl) imgUrl = await one.fallbackUrl();
+      posted = await fbGraph(
+        pageToken,
+        `${pageId}/photos`,
+        { url: imgUrl, message: cleanCaption, published: "true" },
+        "POST",
+      );
+    }
+    const postId = String(posted.post_id ?? posted.id ?? "").trim();
+    if (!postId) throw new Error(`Facebook Page "${pageName}" did not return photo post id`);
+    const details = await fbGraph(pageToken, postId, { fields: "permalink_url" }).catch(() => ({} as Json));
+    return {
+      postId,
+      pageId,
+      pageName,
+      permalink: normalizeFbPermalink(details.permalink_url, postId, "post"),
+    };
+  }
+
+  let uploadedCount = 0;
+  onStage(`Uploading ${imageItems.length} photos to FB Page ${pageName}`);
+  const photoIds = await mapWithConcurrency(imageItems, 4, async (item) => {
+    let created: Json;
+    if (item.localFile) {
+      created = await postFacebookPhotoFile(pageToken, pageId, item.localFile, {
+        published: "false",
+      });
+    } else {
+      let imgUrl = item.url;
+      if (!imgUrl && item.fallbackUrl) imgUrl = await item.fallbackUrl();
+      created = await fbGraph(
+        pageToken,
+        `${pageId}/photos`,
+        { url: imgUrl, published: "false" },
+        "POST",
+      );
+    }
+    const photoId = String(created.id ?? "").trim();
+    if (!photoId) throw new Error(`Facebook Page "${pageName}" photo upload failed`);
+    uploadedCount += 1;
+    onStage(`Uploaded ${uploadedCount}/${imageItems.length} photos to FB Page ${pageName}`);
+    return photoId;
+  });
+
+  onStage(`Publishing album on FB Page ${pageName}`);
+  const feedPost = await fbGraph(
+    pageToken,
+    `${pageId}/feed`,
+    {
+      message: cleanCaption,
+      attached_media: JSON.stringify(photoIds.map((media_fbid) => ({ media_fbid }))),
+    },
+    "POST",
+  );
+  const postId = String(feedPost.id ?? "").trim();
+  if (!postId) throw new Error(`Facebook Page "${pageName}" feed publish failed`);
+  const details = await fbGraph(pageToken, postId, { fields: "permalink_url" }).catch(() => ({} as Json));
+  return {
+    postId,
+    pageId,
+    pageName,
+    permalink: normalizeFbPermalink(details.permalink_url, postId, "post"),
+  };
 }

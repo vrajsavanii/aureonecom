@@ -146,6 +146,63 @@ export type PublicMediaAsset = {
   driveUrl?: string;
 };
 
+const VALID_IMAGE_PREFIXES: Array<{ mime: string; check: (buf: Buffer) => boolean }> = [
+  { mime: "image/jpeg", check: (b) => b.byteLength >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  { mime: "image/png", check: (b) => b.byteLength >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 },
+  {
+    mime: "image/webp",
+    check: (b) => b.byteLength >= 12 && b.subarray(0, 4).toString("ascii") === "RIFF" && b.subarray(8, 12).toString("ascii") === "WEBP",
+  },
+  { mime: "image/gif", check: (b) => b.byteLength >= 4 && b.subarray(0, 4).toString("ascii") === "GIF8" },
+];
+
+/** Fetches the head of a hosted media URL and confirms it serves real image/video bytes (not 0 bytes or HTML error pages). */
+export async function verifyHostedMediaUrl(url: string, expectedMime: string): Promise<{ ok: boolean; reason?: string }> {
+  try {
+    const res = await fetch(url, {
+      headers: {
+        range: "bytes=0-63",
+        "user-agent": "facebookexternalhit/1.1",
+      },
+      redirect: "follow",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok && res.status !== 206) {
+      return { ok: false, reason: `HTTP ${res.status}` };
+    }
+    const ct = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    if (/^(text\/|application\/(xhtml|json|xml)|message\/)/i.test(ct)) {
+      return { ok: false, reason: `unexpected content-type ${ct || "unknown"}` };
+    }
+    const cr = res.headers.get("content-range") ?? "";
+    const crTotal = /\/(\d+)$/.exec(cr)?.[1];
+    const cl = res.headers.get("content-length");
+    if (cl === "0" && !crTotal) {
+      return { ok: false, reason: "empty 0-byte response" };
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength === 0) {
+      return { ok: false, reason: "empty body" };
+    }
+    const headAscii = buf.subarray(0, 16).toString("utf8").trimStart().toLowerCase();
+    if (headAscii.startsWith("<!doctype") || headAscii.startsWith("<html") || headAscii.startsWith("{")) {
+      return { ok: false, reason: "HTML/JSON error body returned instead of media" };
+    }
+    const imageRule = VALID_IMAGE_PREFIXES.find((r) => r.mime === expectedMime.toLowerCase());
+    if (imageRule && !imageRule.check(buf)) {
+      return { ok: false, reason: `invalid ${expectedMime} header bytes (${buf.subarray(0, 4).toString("hex")})` };
+    }
+    if (expectedMime === "video/mp4" || expectedMime === "video/quicktime") {
+      if (buf.byteLength < 12 || !buf.subarray(4, 12).includes("ftyp")) {
+        return { ok: false, reason: "invalid MP4/MOV header (missing ftyp box)" };
+      }
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 const VIDEO_MIME: Record<string, string> = {
   ".mp4": "video/mp4",
   ".webm": "video/webm",
@@ -242,7 +299,7 @@ export async function publicMediaAsset(
   file: string,
   folder: string,
   outRoot: string,
-  options: { permanent?: boolean; gdrive?: Partial<GDriveConfig> | null } = {},
+  options: { permanent?: boolean; gdrive?: Partial<GDriveConfig> | null; preferWorker?: boolean; verify?: boolean } = {},
 ): Promise<PublicMediaAsset> {
   const rel = path.relative(outRoot, file);
   const key =
@@ -304,20 +361,74 @@ export async function publicMediaAsset(
     };
   }
 
+  // On Lightning AI / cloud hosts, prefer serving directly over CLOUD_PUBLIC_URL (https)
+  // after self-probing with Meta's crawler User-Agent so we skip tunnel/catbox fallbacks.
+  const cloudPublicBase = (process.env.CLOUD_PUBLIC_URL ?? "").trim().replace(/\/+$/, "");
+  const isPublicMediaExt = Boolean(IMAGE_MIME[ext] || VIDEO_MIME[ext]);
+  const isDotPath = key.split("/").some((seg) => seg.startsWith("."));
+  if (/^https:\/\//i.test(cloudPublicBase) && isPublicMediaExt && !isDotPath && !/trycloudflare\.com/i.test(cloudPublicBase)) {
+    const directUrl = `${cloudPublicBase}/api/media?p=${encodeURIComponent(key)}`;
+    const probe = await verifyHostedMediaUrl(directUrl, mime);
+    if (probe.ok) {
+      if (driveChanged) {
+        cache[key] = {
+          url: directUrl,
+          size: info.size,
+          ...(driveFileId ? { driveFileId, driveViewUrl, driveDirectUrl } : {}),
+        };
+        await writeFile(cacheFile, JSON.stringify(cache, null, 2), "utf8").catch(() => {});
+      }
+      return {
+        url: directUrl,
+        ...(driveFileId ? { driveFileId, driveViewUrl, driveUrl: driveDirectUrl } : {}),
+      };
+    }
+  }
+
   const notExpired = !hit?.expiresAt || hit.expiresAt > Date.now();
   const matchesPermanent = !options.permanent || !hit?.expiresAt;
   if (hit && hit.size === info.size && /^https:\/\//i.test(hit.url) && notExpired && matchesPermanent) {
-    if (driveChanged) {
-      cache[key] = { ...hit, ...(driveFileId ? { driveFileId, driveViewUrl, driveDirectUrl } : {}) };
-      await writeFile(cacheFile, JSON.stringify(cache, null, 2), "utf8").catch(() => {});
+    let cacheValid = true;
+    if (options.verify) {
+      const check = await verifyHostedMediaUrl(hit.url, mime);
+      cacheValid = check.ok;
     }
-    return {
-      url: hit.url,
-      ...(driveFileId ? { driveFileId, driveViewUrl, driveUrl: driveDirectUrl } : {}),
-    };
+    if (cacheValid) {
+      if (driveChanged) {
+        cache[key] = { ...hit, ...(driveFileId ? { driveFileId, driveViewUrl, driveDirectUrl } : {}) };
+        await writeFile(cacheFile, JSON.stringify(cache, null, 2), "utf8").catch(() => {});
+      }
+      return {
+        url: hit.url,
+        ...(driveFileId ? { driveFileId, driveViewUrl, driveUrl: driveDirectUrl } : {}),
+      };
+    }
   }
 
   const bytes = await readFile(file);
+  const workerUrl = (process.env.CLOUDFLARE_WORKER_URL ?? "").trim().replace(/\/+$/, "");
+  const workerKey = (process.env.CLOUDFLARE_WORKER_ADMIN_KEY || process.env.ADMIN_API_KEY || "").trim();
+  const cloudflareHost = async (): Promise<Uploaded> => {
+    if (!workerUrl || !workerKey) throw new Error("Cloudflare Worker media host not configured");
+    if (bytes.byteLength > 24 * 1024 * 1024) throw new Error("File exceeds 24 MiB Worker KV upload limit");
+    const ttlSec = options.permanent ? 604_800 : 86_400;
+    const uploadEndpoint = `${workerUrl}/api/media/upload?name=${encodeURIComponent(path.basename(file))}&ttl=${ttlSec}`;
+    const res = await fetch(uploadEndpoint, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${workerKey}`,
+        "content-type": mime,
+      },
+      body: new Uint8Array(bytes),
+      signal: AbortSignal.timeout(120_000),
+    });
+    const text = (await res.text()).trim();
+    const json = JSON.parse(text) as { ok?: boolean; url?: string; error?: string };
+    if (!res.ok || !json?.url || !/^https?:\/\//i.test(json.url)) {
+      throw new Error(`worker HTTP ${res.status}: ${json?.error || text.slice(0, 140) || "upload failed"}`);
+    }
+    return { url: json.url, ttlMs: Math.round(ttlSec * 500) };
+  };
   const catboxHost = () =>
     uploadMultipartHost(
       "https://catbox.moe/user/api.php",
@@ -348,15 +459,27 @@ export async function publicMediaAsset(
       return { url: direct, ttlMs: 45 * 60_000 };
     });
 
-  const hosts: Array<() => Promise<Uploaded>> = options.permanent
-    ? [catboxHost, uguuHost, tmpfilesHost]
-    : [uguuHost, tmpfilesHost, catboxHost];
+  const hasWorker = Boolean(workerUrl && workerKey);
+  const hosts: Array<() => Promise<Uploaded>> = options.preferWorker && hasWorker
+    ? [cloudflareHost, catboxHost, uguuHost, tmpfilesHost]
+    : options.permanent
+      ? hasWorker
+        ? [catboxHost, cloudflareHost, uguuHost, tmpfilesHost]
+        : [catboxHost, uguuHost, tmpfilesHost]
+      : [uguuHost, tmpfilesHost, catboxHost];
 
   const errors: string[] = [];
   let uploaded: Uploaded | null = null;
   for (const runHost of hosts) {
     try {
-      uploaded = await runHost();
+      const candidate = await runHost();
+      if (options.verify) {
+        const check = await verifyHostedMediaUrl(candidate.url, mime);
+        if (!check.ok) {
+          throw new Error(`${new URL(candidate.url).hostname} validation failed (${check.reason})`);
+        }
+      }
+      uploaded = candidate;
       break;
     } catch (err) {
       errors.push((err as Error).message);
@@ -387,7 +510,7 @@ export async function publicUrl(
   file: string,
   folder: string,
   outRoot: string,
-  options: { permanent?: boolean; gdrive?: Partial<GDriveConfig> | null } = {},
+  options: { permanent?: boolean; gdrive?: Partial<GDriveConfig> | null; preferWorker?: boolean; verify?: boolean } = {},
 ): Promise<string> {
   const asset = await publicMediaAsset(file, folder, outRoot, options);
   return asset.url;

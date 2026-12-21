@@ -4,23 +4,36 @@ import { computeAdaptivePollIntervalMs } from "../src/engine";
 import type { Env } from "../cloudflare.config";
 
 class MemoryKv {
-  store = new Map<string, string>();
+  store = new Map<string, string | ArrayBuffer>();
+  metas = new Map<string, unknown>();
   puts = 0;
 
   async get(key: string, type?: string): Promise<any> {
     const val = this.store.get(key) ?? null;
     if (val === null) return null;
-    if (type === "json") return JSON.parse(val);
+    if (type === "arrayBuffer") {
+      return val instanceof ArrayBuffer ? val : new TextEncoder().encode(val).buffer;
+    }
+    if (type === "json") return JSON.parse(String(val));
     return val;
   }
 
-  async put(key: string, value: string): Promise<void> {
+  async getWithMetadata(key: string, opts?: { type?: string }): Promise<{ value: any; metadata: any }> {
+    const value = await this.get(key, opts?.type);
+    return { value, metadata: this.metas.get(key) ?? null };
+  }
+
+  async put(key: string, value: string | ArrayBuffer, opts?: { metadata?: unknown }): Promise<void> {
     this.puts += 1;
     this.store.set(key, value);
+    if (opts && "metadata" in opts) {
+      this.metas.set(key, opts.metadata);
+    }
   }
 
   async delete(key: string): Promise<void> {
     this.store.delete(key);
+    this.metas.delete(key);
   }
 }
 
@@ -1406,5 +1419,348 @@ describe("Cloudflare 24/7 Auto-DM Worker", () => {
     expect(dupGenRes.status).toBe(400);
     const dupErr = (await dupGenRes.json()) as { error: string };
     expect(dupErr.error).toContain("already published on @page_beta");
+  });
+
+  test("isolates Aureon Auto-DM and comment replies from removed previous accounts and per-account Page cache", async () => {
+    const kv = new MemoryKv();
+    const env = makeEnv(kv, {
+      BRAND_HANDLE: "aureonvendor",
+      META_IG_USER_ID: "17841471235123751",
+      META_ACCESS_TOKEN: "EAA_NEW_AUREON_TOKEN",
+    });
+
+    // Seed stale previous-account KV records (old @aurnecom page auth cache & old connected IG entry)
+    await kv.put("autodm:page_auth", JSON.stringify({ pageId: "pg_old", pageToken: "OLD_PAGE_TOK", cachedAt: Date.now() }));
+    await kv.put(
+      "cloud:ig:accounts",
+      JSON.stringify({
+        activeIgUserId: "17841422567308341",
+        accounts: [
+          { igUserId: "17841422567308341", username: "aurnecom", token: "EAA_OLD_TOKEN", loginType: "facebook", addedAt: "2026-12-01T00:00:00Z" },
+        ],
+      }),
+    );
+
+    const dmsSent: Array<{ url: string; commentId: string; text: string }> = [];
+    const repliesSent: Array<{ url: string; body: string }> = [];
+
+    globalThis.fetch = (async (input, init) => {
+      const u = String(input);
+      if (u.includes("/17841471235123751?") || u.includes("/17841471235123751&")) {
+        return new Response(JSON.stringify({ id: "17841471235123751", username: "aureonvendor" }), { status: 200 });
+      }
+      if (u.includes("me/accounts")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: "pg_noble", name: "Noble Value", access_token: "TOK_NOBLE", instagram_business_account: { id: "17841474578344533", username: "noble.value" } },
+              { id: "pg_aureon", name: "Aureon", access_token: "TOK_AUREON", instagram_business_account: { id: "17841471235123751", username: "aureonvendor" } },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes("/reel_aureon_1?")) {
+        return new Response(
+          JSON.stringify({
+            id: "reel_aureon_1",
+            media_product_type: "REELS",
+            permalink: "https://www.instagram.com/reel/AUREON1/",
+            caption: "Try this product (ASIN B0HH59PG6W) today!",
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes("/pg_aureon/messages")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}"));
+        dmsSent.push({ url: u, commentId: parsed.recipient.comment_id, text: parsed.message.text });
+        return new Response(JSON.stringify({ recipient_id: "rcpt_1", message_id: "msg_1" }), { status: 200 });
+      }
+      if (u.includes("/replies")) {
+        repliesSent.push({ url: u, body: String(init?.body ?? "") });
+        return new Response(JSON.stringify({ id: "cr_aureon_1" }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+
+    // 1. Connect ONLY Aureon account (with igUserId hint) and disconnect old @aurnecom account
+    const connRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/instagram/connect", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ token: "EAA_NEW_AUREON_TOKEN", igUserId: "17841471235123751" }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(connRes.status).toBe(200);
+
+    const discRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/instagram/disconnect", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ igUserId: "17841422567308341" }),
+      }),
+      env,
+      makeCtx(),
+    );
+    const discJson = (await discRes.json()) as { igAccounts: { activeIgUserId: string; accounts: Array<{ igUserId: string; username: string }> } };
+    expect(discJson.igAccounts.activeIgUserId).toBe("17841471235123751");
+    expect(discJson.igAccounts.accounts.map((a) => a.username)).toEqual(["aureonvendor"]);
+
+    // 2. Webhook for unconnected @noble.value or removed @aurnecom is ignored; @aureonvendor triggers DM + public reply via pg_aureon
+    const hookPayload = JSON.stringify({
+      object: "instagram",
+      entry: [
+        {
+          id: "17841474578344533",
+          changes: [{ field: "comments", value: { id: "cm_other", text: "link", from: { id: "u0", username: "other" }, media: { id: "reel_aureon_1" } } }],
+        },
+        {
+          id: "17841471235123751",
+          changes: [{ field: "comments", value: { id: "cm_aureon", text: "link please", from: { id: "u1", username: "rahul_in", name: "Rahul" }, media: { id: "reel_aureon_1" } } }],
+        },
+      ],
+    });
+    const sig = await signMetaBody(hookPayload, "app_secret_123");
+    const hookCtx = makeCtx() as ExecutionContext & { flush: () => Promise<void> };
+    const hookRes = await worker.fetch(
+      new Request("https://example.workers.dev/webhook", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-hub-signature-256": sig },
+        body: hookPayload,
+      }),
+      env,
+      hookCtx,
+    );
+    expect(hookRes.status).toBe(200);
+    await hookCtx.flush();
+
+    expect(dmsSent.length).toBe(1);
+    expect(dmsSent[0].commentId).toBe("cm_aureon");
+    expect(dmsSent[0].url).toContain("/pg_aureon/messages");
+    expect(dmsSent[0].text).toContain("https://www.amazon.in/dp/B0HH59PG6W");
+    expect(dmsSent[0].text).toContain("@aureonvendor");
+    expect(repliesSent.length).toBe(1);
+    expect(new URLSearchParams(repliesSent[0].body).get("message")).toContain("check your DM");
+  });
+
+  test("uploads and serves binary temp media with Content-Length and HTTP Range 206 support", async () => {
+    const kv = new MemoryKv();
+    const env = makeEnv(kv);
+
+    const unauth = await worker.fetch(
+      new Request("https://example.workers.dev/api/media/upload?name=slide.jpg", {
+        method: "POST",
+        headers: { "content-type": "image/jpeg" },
+        body: Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(unauth.status).toBe(401);
+
+    const sampleBytes = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+    const upRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/media/upload?name=01-slide.ig.jpg", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer admin_secret_123",
+          "content-type": "image/jpeg",
+        },
+        body: sampleBytes,
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(upRes.status).toBe(200);
+    const upJson = (await upRes.json()) as { ok: boolean; url: string; size: number };
+    expect(upJson.ok).toBe(true);
+    expect(upJson.size).toBe(8);
+    expect(upJson.url).toMatch(/^https:\/\/example\.workers\.dev\/media\/temp\/[a-f0-9]+\/01-slide\.ig\.jpg$/);
+
+    const fullRes = await worker.fetch(new Request(upJson.url), env, makeCtx());
+    expect(fullRes.status).toBe(200);
+    expect(fullRes.headers.get("content-type")).toBe("image/jpeg");
+    expect(fullRes.headers.get("content-length")).toBe("8");
+    expect(new Uint8Array(await fullRes.arrayBuffer())).toEqual(sampleBytes);
+
+    const rangeRes = await worker.fetch(
+      new Request(upJson.url, { headers: { range: "bytes=0-3" } }),
+      env,
+      makeCtx(),
+    );
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get("content-range")).toBe("bytes 0-3/8");
+    expect(new Uint8Array(await rangeRes.arrayBuffer())).toEqual(Uint8Array.from([0xff, 0xd8, 0xff, 0xe0]));
+  });
+
+  test("translates 200/2534041 DM disabled error cleanly and cools down repeated fast-poll retries until fixed or run manually", async () => {
+    const kv = new MemoryKv();
+    const env = makeEnv(kv, { META_IG_USER_ID: "17841471235123751", META_ACCESS_TOKEN: "EAA_TEST_DM_2534041" });
+    const nowIso = new Date().toISOString();
+    let dmDisabled = true;
+    let dmCalls = 0;
+    let replyCalls = 0;
+
+    globalThis.fetch = (async (input) => {
+      const url = String(input);
+      if (url.includes("me/accounts")) {
+        return new Response(
+          JSON.stringify({ data: [{ id: "pg_dm", access_token: "PAGE_TOK", instagram_business_account: { id: "17841471235123751" } }] }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/17841471235123751/media")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "reel_dm_2534041",
+                media_product_type: "REELS",
+                media_type: "VIDEO",
+                permalink: "https://www.instagram.com/reel/dm2534041/",
+                caption: "Check this out! ASIN B0HN1X7HLV",
+                comments: {
+                  data: [{ id: "cm_blocked_1", text: "Link please", username: "vrajsavanii", timestamp: nowIso }],
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/pg_dm/messages")) {
+        dmCalls += 1;
+        if (dmDisabled) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 200,
+                error_subcode: 2534041,
+                message: "(#200) The account owner has disabled access to instagram direct messages.",
+              },
+            }),
+            { status: 400 },
+          );
+        }
+        return new Response(JSON.stringify({ recipient_id: "u1", message_id: "msg_ok_1" }), { status: 200 });
+      }
+      if (url.includes("/replies")) {
+        replyCalls += 1;
+        return new Response(JSON.stringify({ id: "rep_ok_1" }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+
+    // 1. First cron poll hits 200/2534041 -> clear actionable instructions + records error
+    const ctx1 = makeCtx() as ExecutionContext & { flush: () => Promise<void> };
+    await worker.scheduled({} as ScheduledController, env, ctx1);
+    await ctx1.flush();
+    expect(dmCalls).toBe(1);
+    expect(replyCalls).toBe(0);
+
+    const state1 = await (await worker.fetch(
+      new Request("https://example.workers.dev/api/state", { headers: { authorization: "Bearer admin_secret_123" } }),
+      env,
+      makeCtx(),
+    )).json() as { state: any; logs: any[] };
+    expect(state1.logs.length).toBe(1);
+    expect(state1.logs[0].ok).toBe(false);
+    expect(state1.logs[0].error).toContain("Allow access to messages");
+    expect(state1.state.rules.reel_dm_2534041.lastError).toContain("2534041");
+
+    // 2. Immediate second cron poll must respect cooldown: no duplicate /messages API call or log spam
+    const putsBeforeCooldown = kv.puts;
+    const ctx2 = makeCtx() as ExecutionContext & { flush: () => Promise<void> };
+    await worker.scheduled({} as ScheduledController, env, ctx2);
+    await ctx2.flush();
+    expect(dmCalls).toBe(1);
+    expect(kv.puts).toBe(putsBeforeCooldown);
+
+    // 3. Once IG owner flips "Allow access to messages" ON, manual /api/run immediately sends BOTH DM & comment reply cleanly
+    dmDisabled = false;
+    const runRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/run", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ dryRun: false }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(runRes.status).toBe(200);
+    const runJson = (await runRes.json()) as { report: { sent: number; commentReplied: number; failed: number } };
+    expect(runJson.report.sent).toBe(1);
+    expect(runJson.report.commentReplied).toBe(1);
+    expect(runJson.report.failed).toBe(0);
+    expect(dmCalls).toBe(2);
+    expect(replyCalls).toBe(1);
+  });
+
+  test("falls back from /{pageId}/messages to /{igUserId}/messages cleanly when Meta returns #230 pages_messaging", async () => {
+    const kv = new MemoryKv();
+    const env = makeEnv(kv, { META_IG_USER_ID: "17841471235123999", META_ACCESS_TOKEN: "EAA_TEST_230_FALLBACK" });
+    const nowIso = new Date().toISOString();
+    const hitEndpoints: string[] = [];
+
+    globalThis.fetch = (async (input) => {
+      const url = String(input);
+      if (url.includes("me/accounts")) {
+        return new Response(
+          JSON.stringify({ data: [{ id: "pg_230", access_token: "PAGE_TOK", instagram_business_account: { id: "17841471235123999" } }] }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/17841471235123999/media")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "reel_230_test",
+                media_product_type: "REELS",
+                media_type: "VIDEO",
+                permalink: "https://www.instagram.com/reel/230test/",
+                caption: "Product ASIN B0HQ1BM77L",
+                comments: { data: [{ id: "cm_230_1", text: "link", username: "buyer_230", timestamp: nowIso }] },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/pg_230/messages")) {
+        hitEndpoints.push("page/messages");
+        return new Response(
+          JSON.stringify({ error: { code: 230, message: "(#230) Requires pages_messaging permission to manage the object" } }),
+          { status: 400 },
+        );
+      }
+      if (url.includes("/17841471235123999/messages")) {
+        hitEndpoints.push("ig/messages");
+        return new Response(JSON.stringify({ recipient_id: "u_230", message_id: "m_230_ok" }), { status: 200 });
+      }
+      if (url.includes("/cm_230_1/replies")) {
+        hitEndpoints.push("comment/replies");
+        return new Response(JSON.stringify({ id: "cr_230_ok" }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+
+    const runRes = await worker.fetch(
+      new Request("https://example.workers.dev/api/run", {
+        method: "POST",
+        headers: { authorization: "Bearer admin_secret_123", "content-type": "application/json" },
+        body: JSON.stringify({ dryRun: false }),
+      }),
+      env,
+      makeCtx(),
+    );
+    expect(runRes.status).toBe(200);
+    const runJson = (await runRes.json()) as { report: { sent: number; commentReplied: number; failed: number } };
+    expect(runJson.report.sent).toBe(1);
+    expect(runJson.report.commentReplied).toBe(1);
+    expect(runJson.report.failed).toBe(0);
+    expect(hitEndpoints).toEqual(["page/messages", "ig/messages", "comment/replies"]);
   });
 });

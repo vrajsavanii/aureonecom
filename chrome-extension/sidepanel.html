@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pixii Gallery Image Generator</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <div>
+          <h1>Pixii Image Studio</h1>
+          <p class="subtitle">Campaign Gallery Automation</p>
+        </div>
+      </div>
+      <button id="refreshTabBtn" class="icon-btn" type="button" title="Recheck active tab">Refresh</button>
+    </header>
+
+    <section class="status-card" aria-live="polite">
+      <div class="status-row">
+        <span id="connBadge" class="badge badge-warn">Checking tab…</span>
+        <span id="pageCount" class="meta-text">0 images on page</span>
+      </div>
+      <p id="connDetail" class="detail-text">Open your Pixii /campaign page to generate images.</p>
+    </section>
+
+    <section class="action-card">
+      <button id="actionBtn" class="primary-btn" type="button">Generate 3 Images</button>
+
+      <div class="progress-wrap">
+        <div class="progress-head">
+          <span id="statusText" class="status-text">Ready</span>
+          <strong id="counterText" class="counter-text">0 / 3</strong>
+        </div>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="3" aria-valuenow="0" id="progressTrack">
+          <div class="progress-fill" id="progressFill"></div>
+        </div>
+      </div>
+
+      <p id="errorBox" class="error-box hidden" role="alert"></p>
+    </section>
+
+    <section class="form-card">
+      <div class="field-head">
+        <label for="promptInput">Idea Prompt</label>
+        <button id="resetPromptBtn" class="link-btn" type="button">Reset default</button>
+      </div>
+      <textarea
+        id="promptInput"
+        rows="4"
+        placeholder="Describe the gallery images to generate (or add 3 lines, 1 per image)..."
+      ></textarea>
+      <p class="hint">Tip: Leave 1 prompt to auto-vary each shot, or write 3 separate lines (one per image).</p>
+
+      <div class="controls-row">
+        <span class="control-label">Images</span>
+        <div class="count-pills" role="group" aria-label="Image count">
+          <button class="pill" type="button" data-count="1">1</button>
+          <button class="pill" type="button" data-count="2">2</button>
+          <button class="pill active" type="button" data-count="3">3</button>
+          <button class="pill" type="button" data-count="4">4</button>
+        </div>
+      </div>
+
+      <label class="toggle-row">
+        <input id="varyAnglesInput" type="checkbox" checked />
+        <span>Auto-vary shot focus across each image</span>
+      </label>
+    </section>
+
+    <section class="log-card">
+      <div class="field-head">
+        <span class="control-label">Activity</span>
+        <button id="clearLogBtn" class="link-btn" type="button">Clear</button>
+      </div>
+      <div id="logList" class="log-list">
+        <div class="log-empty">No recent activity yet.</div>
+      </div>
+    </section>
+  </div>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>

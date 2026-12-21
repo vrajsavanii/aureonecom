@@ -240,9 +240,10 @@ function defaultPixiiSteps(): CloudJobStep[] {
     { id: "boot", label: "Launch Cloud Runner & Chromium", state: "pending" },
     { id: "login", label: "Sign in to Pixii", state: "pending" },
     { id: "setup", label: "Configure Amazon India ASIN", state: "pending" },
-    { id: "images", label: "Generate Carousel Images", state: "pending" },
-    { id: "videos", label: "Render Hindi Product Reels", state: "pending" },
-    { id: "upload", label: "Upload Media to Cloud Gallery", state: "pending" },
+    { id: "images", label: "Generate Default Listing Images", state: "pending" },
+    { id: "gallery", label: "Generate 3 High-Conversion Prompt Images", state: "pending" },
+    { id: "videos", label: "Render 3 Hindi DM-Link Reels", state: "pending" },
+    { id: "upload", label: "Upload Images & Reels to Cloud Gallery", state: "pending" },
   ];
 }
 
@@ -310,10 +311,11 @@ export async function loadCloudIgStore(kv: KVNamespace, env: CloudEnv): Promise<
 
   const envToken = (env.META_ACCESS_TOKEN ?? "").trim();
   const envIgId = (env.META_IG_USER_ID ?? "").trim();
-  if (envToken && envIgId && !accounts.some((a) => a.igUserId === envIgId)) {
+  // Seed env fallback only before KV store has ever been initialized, so disconnected accounts stay removed.
+  if (raw === null && envToken && envIgId && !accounts.some((a) => a.igUserId === envIgId)) {
     accounts.unshift({
       igUserId: envIgId,
-      username: (env.BRAND_HANDLE || "aurnecom").replace(/^@+/, ""),
+      username: (env.BRAND_HANDLE || "aureonvendor").replace(/^@+/, ""),
       token: envToken,
       loginType: envToken.startsWith("IG") ? "instagram" : "facebook",
       addedAt: new Date().toISOString(),
@@ -391,7 +393,7 @@ function resolveCloudIgCredentials(
   const envToken = (env.META_ACCESS_TOKEN ?? "").trim();
   const envIgId = (env.META_IG_USER_ID ?? "").trim();
   if (envToken && envIgId) {
-    const username = (env.BRAND_HANDLE || "aurnecom").replace(/^@+/, "");
+    const username = (env.BRAND_HANDLE || "aureonvendor").replace(/^@+/, "");
     return {
       token: envToken,
       igUserId: envIgId,
@@ -681,7 +683,7 @@ export async function startCloudIgOAuth(
   const authorizeUrl =
     provider === "instagram"
       ? `https://api.instagram.com/oauth/authorize?enable_fb_login=0&force_authentication=1&client_id=${encodeURIComponent(creds.igAppId)}&redirect_uri=${encodeURIComponent(availability.redirectUri)}&response_type=code&scope=${encodeURIComponent("instagram_business_basic,instagram_business_content_publish,instagram_business_manage_comments,instagram_business_manage_messages")}&state=${encodeURIComponent(state)}`
-      : `https://www.facebook.com/${encodeURIComponent(version)}/dialog/oauth?client_id=${encodeURIComponent(creds.fbAppId)}&redirect_uri=${encodeURIComponent(availability.redirectUri)}&response_type=code&scope=${encodeURIComponent("instagram_basic,instagram_content_publish,instagram_manage_comments,instagram_manage_messages,pages_show_list,pages_read_engagement")}&state=${encodeURIComponent(state)}`;
+      : `https://www.facebook.com/${encodeURIComponent(version)}/dialog/oauth?client_id=${encodeURIComponent(creds.fbAppId)}&redirect_uri=${encodeURIComponent(availability.redirectUri)}&response_type=code&scope=${encodeURIComponent("instagram_basic,instagram_content_publish,instagram_manage_comments,instagram_manage_messages,pages_messaging,pages_show_list,pages_read_engagement,pages_manage_posts")}&state=${encodeURIComponent(state)}`;
 
   return {
     ok: true,
@@ -1338,6 +1340,9 @@ export async function dispatchGithubGeneration(
     asins: string[];
     country?: string;
     prompt?: string;
+    galleryPrompt?: string;
+    videoFormats?: string;
+    videoPrompt?: string;
     targetIgUserId?: string;
     targetUsername?: string;
     allowCrossPost?: boolean;
@@ -1404,6 +1409,9 @@ export async function dispatchGithubGeneration(
         asins: asins.join(","),
         country: (input.country || "IN").toUpperCase().slice(0, 2),
         prompt: input.prompt || "",
+        galleryPrompt: input.galleryPrompt || "",
+        videoFormats: input.videoFormats || "",
+        videoPrompt: input.videoPrompt || "",
         jobIds: created.map((j) => j.id).join(","),
         targetIgUserId: targetCreds?.igUserId ?? "",
         targetUsername: targetCreds?.username ?? "",
@@ -1946,6 +1954,119 @@ export async function handleMediaProxyRequest(request: Request, env: CloudEnv, u
   });
 }
 
+const TEMP_MEDIA_PREFIX = "temp:media:";
+const MAX_TEMP_MEDIA_BYTES = 24 * 1024 * 1024;
+
+type TempMediaMeta = {
+  contentType?: string;
+  filename?: string;
+  size?: number;
+};
+
+/** Stores verified image/video bytes in KV briefly (24h default) so Instagram fetches raw bytes reliably. */
+export async function handleTempMediaUpload(
+  request: Request,
+  kv: KVNamespace,
+  url: URL,
+): Promise<Response> {
+  const rawName = (url.searchParams.get("name") || request.headers.get("x-media-name") || "media.bin").trim();
+  const safeName = rawName.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80) || "media.bin";
+  const contentType = (request.headers.get("content-type") || "application/octet-stream").split(";")[0].trim().toLowerCase();
+  if (!/^(image\/(jpeg|jpg|png|webp|gif|avif|heic)|video\/(mp4|quicktime|webm)|application\/octet-stream)$/i.test(contentType)) {
+    return Response.json({ error: `Unsupported media content-type: ${contentType}` }, { status: 400 });
+  }
+
+  const buf = await request.arrayBuffer();
+  if (buf.byteLength === 0) {
+    return Response.json({ error: "Empty media body" }, { status: 400 });
+  }
+  if (buf.byteLength > MAX_TEMP_MEDIA_BYTES) {
+    return Response.json({ error: `Media exceeds ${Math.round(MAX_TEMP_MEDIA_BYTES / (1024 * 1024))} MiB KV limit` }, { status: 413 });
+  }
+
+  const ttlRaw = Number(url.searchParams.get("ttl") || 86_400);
+  const ttl = Number.isFinite(ttlRaw) ? Math.max(300, Math.min(604_800, Math.round(ttlRaw))) : 86_400;
+  const id = crypto.randomUUID().replace(/-/g, "");
+
+  await kv.put(`${TEMP_MEDIA_PREFIX}${id}`, buf, {
+    expirationTtl: ttl,
+    metadata: { contentType, filename: safeName, size: buf.byteLength } satisfies TempMediaMeta,
+  });
+
+  return Response.json({
+    ok: true,
+    id,
+    size: buf.byteLength,
+    ttl,
+    url: `${url.origin}/media/temp/${id}/${encodeURIComponent(safeName)}`,
+  });
+}
+
+/** Serves temporary KV-stored media with exact MIME type, Content-Length, and HTTP Range 206 support. */
+export async function handleTempMediaServe(
+  request: Request,
+  kv: KVNamespace,
+  mediaId: string,
+): Promise<Response> {
+  const id = mediaId.trim().toLowerCase();
+  if (!/^[a-f0-9]{16,64}$/.test(id)) {
+    return Response.json({ error: "Invalid media id" }, { status: 400 });
+  }
+  const { value, metadata } = await kv.getWithMetadata<TempMediaMeta>(`${TEMP_MEDIA_PREFIX}${id}`, {
+    type: "arrayBuffer",
+  });
+  if (!value) {
+    return Response.json({ error: "Media expired or not found" }, { status: 404 });
+  }
+
+  const total = value.byteLength;
+  const contentType = metadata?.contentType || "application/octet-stream";
+  const baseHeaders: Record<string, string> = {
+    "content-type": contentType,
+    "accept-ranges": "bytes",
+    "cache-control": "public, max-age=86400",
+    "access-control-allow-origin": "*",
+  };
+
+  const rangeHeader = (request.headers.get("range") || "").trim();
+  const rangeMatch = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader);
+  if (rangeMatch) {
+    const startRaw = rangeMatch[1];
+    const endRaw = rangeMatch[2];
+    let start = startRaw ? Number(startRaw) : 0;
+    let end = endRaw ? Number(endRaw) : total - 1;
+    if (!startRaw && endRaw) {
+      const suffix = Number(endRaw);
+      start = Math.max(0, total - suffix);
+      end = total - 1;
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
+      return new Response(null, {
+        status: 416,
+        headers: { ...baseHeaders, "content-range": `bytes */${total}` },
+      });
+    }
+    end = Math.min(end, total - 1);
+    const slice = value.slice(start, end + 1);
+    return new Response(request.method === "HEAD" ? null : slice, {
+      status: 206,
+      headers: {
+        ...baseHeaders,
+        "content-length": String(slice.byteLength),
+        "content-range": `bytes ${start}-${end}/${total}`,
+      },
+    });
+  }
+
+  return new Response(request.method === "HEAD" ? null : value, {
+    status: 200,
+    headers: {
+      ...baseHeaders,
+      "content-length": String(total),
+    },
+  });
+}
+
 export async function upsertCloudRuns(kv: KVNamespace, incomingRuns: CloudRunRecord[]): Promise<CloudRunRecord[]> {
   const current = await loadCloudRuns(kv);
   const byId = new Map<string, CloudRunRecord>();
@@ -2129,9 +2250,10 @@ export async function executeCloudChatTurn(
       actions.push({ tool: "write_caption", summary: `Drafted ${mode} caption via ${cap.provider}`, ok: true });
       replyText = `Drafted ${mode} caption for ${asins[0]} (${cap.provider}):\n\n${cap.text}`;
     } else if (asins.length > 0 && wantsScrape && !wantsGen) {
-      const sc = await scrapeAsinInCloud(kv, env, asins[0], "IN", true);
-      actions.push({ tool: "scrape_asin", summary: sc ? `Scraped ${sc.title}` : `Could not scrape ${asins[0]}`, ok: Boolean(sc) });
-      replyText = sc ? `Scraped **${sc.asin}**: ${sc.title}${sc.price ? ` (${sc.currency ?? ""}${sc.price})` : ""}` : `Scrape failed — verify APIFY_TOKEN in Cloudflare secrets.`;
+      const forceRefresh = /\b(re-?scrape|refresh|force)\b/i.test(lower);
+      const sc = await scrapeAsinInCloud(kv, env, asins[0], "IN", forceRefresh);
+      actions.push({ tool: "scrape_asin", summary: sc ? `${forceRefresh ? "Refreshed" : "Loaded"} ${sc.title}` : `Could not scrape ${asins[0]}`, ok: Boolean(sc) });
+      replyText = sc ? `${forceRefresh ? "Refreshed" : "Saved"} **${sc.asin}**: ${sc.title}${sc.price ? ` (${sc.currency ?? ""}${sc.price})` : ""}` : `Scrape failed — verify APIFY_TOKEN in Cloudflare secrets.`;
     } else if (asins.length > 0 && (wantsGen || asins.length >= 1)) {
       const targetMatch = /(?:^|\s)@([A-Za-z0-9._]{2,40})\b/.exec(text);
       const targetAcc = targetMatch ? targetMatch[1] : undefined;

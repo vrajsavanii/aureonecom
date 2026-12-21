@@ -15,6 +15,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { chromium, type Browser } from "playwright";
 import { findFfmpeg } from "./audio";
+import { mapWithConcurrency } from "./instagram";
 
 const execFileAsync = promisify(execFile);
 
@@ -94,7 +95,10 @@ export function buildPixiiVisualPrompt(input: {
   return userText ? `${userText}\n\n${brandLine}` : brandLine;
 }
 
-/** Keeps the universal 10s-max Reel structure while adding per-page brand voice/channel context. */
+/**
+ * Keeps the universal 10s-max Reel structure while inserting per-page brand context
+ * BEFORE the closing [7-10s CTA] Hindi DM-link line so the ending CTA is never buried.
+ */
 export function buildBrandedVideoPrompt(input: {
   baseVideoPrompt: string;
   profile?: Partial<IgBrandProfile> | null;
@@ -119,7 +123,17 @@ export function buildBrandedVideoPrompt(input: {
   if (extraUser) extras.push(`Focus: ${extraUser}`);
 
   if (extras.length === 0) return base;
-  return base ? `${base} ${extras.join(". ")}.` : `${extras.join(". ")}.`;
+  const extraText = extras.join(". ");
+  if (!base) return `${extraText}.`;
+
+  // Insert branding/focus right before [7-10s CTA] when present so the Hindi closing CTA stays at the very end.
+  const ctaIdx = base.search(/\[7-10s\s*CTA\]/i);
+  if (ctaIdx > 0) {
+    const before = base.slice(0, ctaIdx).replace(/[;\s.]+$/, "");
+    const after = base.slice(ctaIdx).trim();
+    return `${before}; ${extraText}; ${after}`;
+  }
+  return `${extraText}. ${base}`;
 }
 
 /** Parses optional per-page hashtag preferences into normalized `#tag` tokens. */
@@ -400,7 +414,7 @@ export async function applyVideoWatermark(
     for (const codec of codecs) {
       const codecArgs =
         codec === "libx264"
-          ? ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"]
+          ? ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-threads", "0", "-pix_fmt", "yuv420p"]
           : ["-c:v", "mpeg4", "-q:v", "4"];
       try {
         await execFileAsync(
@@ -473,28 +487,201 @@ export async function applyBrandingToRunMedia(
   let stampedVideos = 0;
 
   try {
-    for (const rel of options.carousels) {
-      const full = path.join(runDir, rel);
-      const ok = await applyImageWatermark(full, {
-        text: label,
-        position: profile.watermarkPosition,
-        sharedBrowser: browser,
-      }).catch(() => false);
-      if (ok) stampedImages++;
-    }
+    const [imgResults, vidResults] = await Promise.all([
+      mapWithConcurrency(options.carousels, 4, async (rel) => {
+        const full = path.join(runDir, rel);
+        return applyImageWatermark(full, {
+          text: label,
+          position: profile.watermarkPosition,
+          sharedBrowser: browser,
+        }).catch(() => false);
+      }),
+      mapWithConcurrency(options.reels, 3, async (rel) => {
+        const full = path.join(runDir, rel);
+        return applyVideoWatermark(full, {
+          text: label,
+          position: profile.watermarkPosition,
+          sharedBrowser: browser,
+        }).catch(() => false);
+      }),
+    ]);
 
-    for (const rel of options.reels) {
-      const full = path.join(runDir, rel);
-      const ok = await applyVideoWatermark(full, {
-        text: label,
-        position: profile.watermarkPosition,
-        sharedBrowser: browser,
-      }).catch(() => false);
-      if (ok) stampedVideos++;
-    }
+    stampedImages = imgResults.filter(Boolean).length;
+    stampedVideos = vidResults.filter(Boolean).length;
 
     return { stampedImages, stampedVideos, watermarkText: stampedImages > 0 || stampedVideos > 0 ? label : null };
   } finally {
+    if (ownBrowser) await ownBrowser.close().catch(() => {});
+  }
+}
+
+/** Renders a high-contrast centered CTA pill PNG (e.g. `Comment "DM" for Link`) for Reels. */
+async function renderReelCtaOverlayPng(
+  browser: Browser,
+  label: string,
+  videoShortSide: number,
+  videoHeight: number,
+): Promise<{ png: Buffer; width: number; height: number; bottomMargin: number }> {
+  const fontPx = Math.max(20, Math.min(62, Math.round(videoShortSide * 0.044)));
+  const bottomMargin = Math.max(48, Math.round((videoHeight || 1920) * 0.16));
+  const page = await browser.newPage({
+    viewport: { width: Math.max(480, Math.round(videoShortSide)), height: 220 },
+  });
+  try {
+    const out = await page.evaluate(
+      ({ text, fontSize }) => {
+        const fontSpec = `800 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+        const probe = document.createElement("canvas");
+        const pctx = probe.getContext("2d")!;
+        pctx.font = fontSpec;
+        const measured = pctx.measureText(text).width;
+
+        const padX = Math.round(fontSize * 0.78);
+        const padY = Math.round(fontSize * 0.4);
+        const dotSize = Math.round(fontSize * 0.34);
+        const dotGap = Math.round(fontSize * 0.36);
+
+        const pillW = Math.ceil(measured + padX * 2 + dotSize + dotGap);
+        const pillH = Math.ceil(fontSize + padY * 2);
+        const c = document.createElement("canvas");
+        c.width = pillW + 16;
+        c.height = pillH + 16;
+        const ctx = c.getContext("2d")!;
+        const x = 8;
+        const y = 8;
+        const r = Math.floor(pillH / 2);
+
+        ctx.save();
+        ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
+        ctx.shadowBlur = 14;
+        ctx.shadowOffsetY = 4;
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.lineTo(x + pillW - r, y);
+        ctx.quadraticCurveTo(x + pillW, y, x + pillW, y + r);
+        ctx.lineTo(x + pillW, y + pillH - r);
+        ctx.quadraticCurveTo(x + pillW, y + pillH, x + pillW - r, y + pillH);
+        ctx.lineTo(x + r, y + pillH);
+        ctx.quadraticCurveTo(x, y + pillH, x, y + pillH - r);
+        ctx.lineTo(x, y + r);
+        ctx.quadraticCurveTo(x, y, x + r, y);
+        ctx.closePath();
+        ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+        ctx.fill();
+        ctx.restore();
+
+        ctx.lineWidth = Math.max(2, Math.round(fontSize * 0.06));
+        ctx.strokeStyle = "rgba(251, 191, 36, 0.92)";
+        ctx.stroke();
+
+        // Warm amber CTA indicator dot
+        ctx.beginPath();
+        ctx.arc(x + padX + dotSize / 2, y + pillH / 2, dotSize / 2, 0, Math.PI * 2);
+        ctx.fillStyle = "#FBBF24";
+        ctx.fill();
+
+        ctx.font = fontSpec;
+        ctx.fillStyle = "#FFFFFF";
+        ctx.textBaseline = "middle";
+        ctx.fillText(text, x + padX + dotSize + dotGap, y + pillH / 2 + 1);
+
+        return {
+          b64: c.toDataURL("image/png").split(",")[1] ?? "",
+          width: c.width,
+          height: c.height,
+        };
+      },
+      { text: label, fontSize: fontPx },
+    );
+    if (!out.b64) throw new Error("Failed to encode Reel CTA overlay PNG");
+    return { png: Buffer.from(out.b64, "base64"), width: out.width, height: out.height, bottomMargin };
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
+/** Overlays a centered bottom-safe-zone CTA pill (e.g. `Comment "DM" for Link`) onto an MP4 Reel via FFmpeg. */
+export async function applyReelCtaOverlay(
+  videoPath: string,
+  options: {
+    text: string;
+    sharedBrowser?: Browser;
+  },
+): Promise<boolean> {
+  const label = options.text.trim();
+  if (!label || !existsSync(videoPath)) return false;
+
+  const ffmpegPath = await findFfmpeg().catch(() => null);
+  if (!ffmpegPath) {
+    console.warn(`  ! FFmpeg unavailable — skipped Reel CTA overlay on ${path.basename(videoPath)}`);
+    return false;
+  }
+
+  const dims = await probeVideoSize(ffmpegPath, videoPath);
+  const shortSide = Math.min(dims.width || 1080, dims.height || 1920);
+  const ownBrowser = options.sharedBrowser ? null : await chromium.launch({ headless: true });
+  const browser = options.sharedBrowser ?? ownBrowser!;
+  const tmpDir = path.join(os.tmpdir(), `aureon-cta-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  const pngPath = path.join(tmpDir, "cta.png");
+  const outPath = path.join(tmpDir, `out${path.extname(videoPath) || ".mp4"}`);
+
+  try {
+    await mkdir(tmpDir, { recursive: true });
+    const badge = await renderReelCtaOverlayPng(browser, label, shortSide, dims.height || 1920);
+    await writeFile(pngPath, badge.png);
+
+    const coords = `(W-w)/2:H-h-${badge.bottomMargin}`;
+    const codecs = ["libx264", "mpeg4"];
+    let stamped = false;
+    for (const codec of codecs) {
+      const codecArgs =
+        codec === "libx264"
+          ? ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-threads", "0", "-pix_fmt", "yuv420p"]
+          : ["-c:v", "mpeg4", "-q:v", "4"];
+      try {
+        await execFileAsync(
+          ffmpegPath,
+          [
+            "-y",
+            "-i",
+            videoPath,
+            "-i",
+            pngPath,
+            "-filter_complex",
+            `[0:v][1:v]overlay=${coords}`,
+            ...codecArgs,
+            "-c:a",
+            "copy",
+            "-movflags",
+            "+faststart",
+            outPath,
+          ],
+          { timeout: 180_000, maxBuffer: 10 * 1024 * 1024 },
+        );
+        const st = await stat(outPath).catch(() => null);
+        if (st && st.size > 5_000) {
+          stamped = true;
+          break;
+        }
+      } catch {
+        // try next encoder
+      }
+    }
+    if (!stamped) {
+      console.warn(`  ! Could not composite CTA overlay onto ${path.basename(videoPath)} — kept original video`);
+      return false;
+    }
+
+    try {
+      await rename(outPath, videoPath);
+    } catch {
+      const sameDirTmp = `${videoPath}.cta.tmp${path.extname(videoPath) || ".mp4"}`;
+      await copyFile(outPath, sameDirTmp);
+      await rename(sameDirTmp, videoPath);
+    }
+    return true;
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     if (ownBrowser) await ownBrowser.close().catch(() => {});
   }
 }

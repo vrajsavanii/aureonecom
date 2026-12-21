@@ -2,16 +2,24 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { chromium, type BrowserContext, type Locator, type Page } from "playwright";
+import { chromium, type BrowserContext, type Locator, type Page, type Response } from "playwright";
 import { hydrateContextFromSession, type PixiiAccount } from "./accounts";
 import {
   applyBrandingToRunMedia,
+  applyReelCtaOverlay,
   buildBrandedVideoPrompt,
   buildPixiiVisualPrompt,
   normalizeBrandProfile,
   type IgBrandProfile,
 } from "./branding";
-import { DEFAULT_VIDEO_PROMPT, type SiteConfig } from "./config";
+import {
+  DEFAULT_GALLERY_PROMPT,
+  DEFAULT_REEL_CTA_OVERLAY,
+  DEFAULT_VIDEO_PROMPT,
+  resolveGalleryPrompts,
+  type SiteConfig,
+} from "./config";
+import { mapWithConcurrency } from "./instagram";
 
 /** Persistent profile: log in once, every later run reuses the session. */
 export const PROFILE_DIR = path.resolve(".browser-profile");
@@ -20,6 +28,9 @@ export type RunVerification = {
   complete: boolean;
   carouselsSaved: number;
   expectedCarousels: number;
+  defaultCarousels?: number;
+  extraCarousels?: number;
+  expectedExtraImages?: number;
   reelsSaved: number;
   expectedReels: number;
   missingCarousels: number;
@@ -34,18 +45,28 @@ export type RunResult = {
   asin: string;
   generationId: string;
   carousels: string[];
+  defaultImages: string[];
+  extraImages: string[];
+  galleryPromptUsed?: string | null;
+  newExtraImages: number;
   reels: string[];
   files: string[];
   mediaUrls: string[];
   reused: boolean;
   newVideos: number;
   didGenerate: boolean;
+  creditExhausted?: boolean;
+  galleryCreditExhausted?: boolean;
+  videoCreditExhausted?: boolean;
+  postSaveRetries?: number;
   verification: RunVerification;
   targetIgUserId?: string | null;
   targetUsername?: string | null;
   brandName?: string | null;
   watermarkApplied?: boolean;
   watermarkedFor?: string | null;
+  reelCtaOverlayApplied?: boolean;
+  reelCtaOverlayText?: string | null;
 };
 
 /** Step updates the UI turns into the progress list. */
@@ -75,6 +96,52 @@ export async function launch(visible: boolean, width = 1440, height = 900, profi
   return ctx;
 }
 
+const AUTH_FAILURE_TEXT_RE =
+  /(incorrect (?:username|email|password)|user does not exist|user is not confirmed|not confirmed|password attempts exceeded|attempt limit exceeded|notauthorizedexception|usernotfoundexception|usernotconfirmedexception|limitexceededexception|invalid (?:credentials|username|email|password|login)|wrong (?:username|email|password)|(?:login|sign-?in|auth(?:entication)?) failed|account (?:is )?(?:disabled|locked|suspended)|user (?:is )?(?:disabled|locked)|too many (?:failed )?(?:attempts|requests))/i;
+
+async function detectVisiblePixiiLoginError(page: Page): Promise<string | null> {
+  const selectorGroups = [
+    '[role="alert"], [data-sonner-toast], [role="status"], [aria-live="assertive"], [aria-live="polite"], .toast, [role="dialog"]',
+    '[class*="error"], [class*="destructive"], .alert',
+  ];
+  for (const selector of selectorGroups) {
+    const alerts = page.locator(selector);
+    const count = await alerts.count().catch(() => 0);
+    for (let i = 0; i < count; i++) {
+      const el = alerts.nth(i);
+      if (!(await el.isVisible().catch(() => false))) continue;
+      const txt = ((await el.innerText().catch(() => "")) || "").replace(/\s+/g, " ").trim();
+      if (txt && AUTH_FAILURE_TEXT_RE.test(txt)) {
+        return txt.slice(0, 240);
+      }
+    }
+  }
+  return null;
+}
+
+async function extractAuthResponseError(res: Response): Promise<string | null> {
+  if (res.status() < 400) return null;
+  if (!/(cognito|amazonaws\.com|auth|login|sign-?in|oauth2?|token)/i.test(res.url())) return null;
+  try {
+    const text = await res.text().catch(() => "");
+    if (!text) return null;
+    const json = JSON.parse(text) as Record<string, unknown>;
+    const nestedErr = json.error && typeof json.error === "object" ? (json.error as Record<string, unknown>) : null;
+    const raw =
+      (typeof json.message === "string" && json.message) ||
+      (typeof json.Message === "string" && json.Message) ||
+      (typeof json.error_description === "string" && json.error_description) ||
+      (nestedErr && typeof nestedErr.message === "string" && nestedErr.message) ||
+      (typeof json.error === "string" && json.error) ||
+      (typeof json.__type === "string" && json.__type) ||
+      "";
+    const msg = raw.replace(/\s+/g, " ").trim().slice(0, 240);
+    return msg || null;
+  } catch {
+    return null;
+  }
+}
+
 /** Sign in to Pixii automatically if redirected to `/login` and credentials are configured. */
 export async function ensurePixiiLogin(
   page: Page,
@@ -100,7 +167,7 @@ export async function ensurePixiiLogin(
       }
       if (ready) break;
     }
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(150);
   }
   if (!onLogin) return true;
 
@@ -120,15 +187,114 @@ export async function ensurePixiiLogin(
   await page.locator('input[type="email"]').first().waitFor({ state: "visible", timeout: 15_000 });
   await page.locator('input[type="email"]').first().fill(email);
   await page.locator('input[type="password"]').first().fill(password);
-  await page.getByRole("button", { name: /^Login$/i }).first().click();
 
+  const isLoggedIn = async () => {
+    if (page.isClosed()) return false;
+    const stillOnLoginUrl = /\/login/i.test(page.url());
+    const passwordCount = await page.locator('input[type="password"]').count().catch(() => 1);
+    return !stillOnLoginUrl && passwordCount === 0;
+  };
+
+  let capturedAuthError: string | null = null;
+  let failureDetectedAt = 0;
+  let loggedIn = false;
+  const pendingResponseChecks = new Set<Promise<void>>();
+
+  const onResponse = (res: Response) => {
+    if (res.status() < 400) return;
+    const task = (async () => {
+      const msg = await extractAuthResponseError(res);
+      if (msg && !capturedAuthError) {
+        capturedAuthError = msg;
+        if (!failureDetectedAt) failureDetectedAt = Date.now();
+      }
+    })();
+    pendingResponseChecks.add(task);
+    void task.finally(() => pendingResponseChecks.delete(task));
+  };
+
+  page.on("response", onResponse);
   try {
-    await page.waitForURL((u) => !/\/login/i.test(u.toString()), { timeout: 45_000 });
-  } catch {
-    throw new Error(`Pixii login failed or stalled for ${email} (still on ${page.url()})`);
+    await page.getByRole("button", { name: /^Login$/i }).first().click();
+
+    const loginDeadline = Date.now() + 45_000;
+    let visibleAuthError: string | null = null;
+
+    while (Date.now() < loginDeadline) {
+      if (await isLoggedIn()) {
+        loggedIn = true;
+        break;
+      }
+      if (page.isClosed()) break;
+
+      if (!visibleAuthError) {
+        visibleAuthError = await detectVisiblePixiiLoginError(page);
+        if (visibleAuthError && !failureDetectedAt) {
+          failureDetectedAt = Date.now();
+        }
+      }
+
+      const candidateReason = capturedAuthError || visibleAuthError;
+      if (candidateReason && failureDetectedAt > 0 && Date.now() - failureDetectedAt >= 300) {
+        if (pendingResponseChecks.size > 0) {
+          await Promise.race([Promise.allSettled([...pendingResponseChecks]), page.waitForTimeout(100)]);
+        }
+        if (await isLoggedIn()) {
+          loggedIn = true;
+          break;
+        }
+        const finalReason = capturedAuthError || visibleAuthError || candidateReason;
+        throw new Error(`Pixii login failed for ${email}: ${finalReason} (still on ${page.url()})`);
+      }
+
+      await page.waitForTimeout(150);
+    }
+
+    if (!loggedIn) {
+      if (pendingResponseChecks.size > 0 && !page.isClosed()) {
+        await Promise.race([Promise.allSettled([...pendingResponseChecks]), page.waitForTimeout(300)]);
+      }
+      if (!visibleAuthError && !page.isClosed()) {
+        visibleAuthError = await detectVisiblePixiiLoginError(page);
+      }
+      const lateReason = capturedAuthError || visibleAuthError;
+      if (lateReason) {
+        if (!page.isClosed()) {
+          const remaining = failureDetectedAt > 0 ? 300 - (Date.now() - failureDetectedAt) : 300;
+          if (remaining > 0) await page.waitForTimeout(remaining);
+        }
+        if (await isLoggedIn()) {
+          loggedIn = true;
+        } else {
+          const finalReason = capturedAuthError || visibleAuthError || lateReason;
+          throw new Error(`Pixii login failed for ${email}: ${finalReason} (still on ${page.url()})`);
+        }
+      }
+    }
+
+    if (!loggedIn) {
+      throw new Error(`Pixii login failed or stalled for ${email} (still on ${page.url()})`);
+    }
+  } finally {
+    page.off("response", onResponse);
   }
 
-  await page.waitForTimeout(2_500);
+  if (readySelector) {
+    const readyDeadline = Date.now() + 3_500;
+    while (Date.now() < readyDeadline) {
+      let ready = false;
+      for (const one of candidates(readySelector)) {
+        if ((await toLocator(page, one).first().count().catch(() => 0)) > 0) {
+          ready = true;
+          break;
+        }
+      }
+      if (ready) break;
+      await page.waitForTimeout(150);
+    }
+  } else {
+    await page.waitForTimeout(400);
+  }
   if (!page.url().startsWith(targetUrl.split("?")[0])) {
     await page.goto(targetUrl, { waitUntil: "domcontentloaded" });
   }
@@ -239,29 +405,32 @@ async function pickOptional(page: Page, spec: string, timeoutMs: number): Promis
         // Not a valid/allowed selector on this page — try the next fallback.
       }
     }
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(150);
   }
   return null;
 }
 
-/** Like pickOptional, but prioritizes a currently visible element matching the selector candidates. */
+/** Like pickOptional, but prioritizes a currently visible element matching the selector candidates (exact role names first). */
 async function pickVisibleOptional(page: Page, spec: string, timeoutMs: number): Promise<Locator | null> {
   const list = candidates(spec);
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    for (const one of list) {
-      try {
-        const base = toLocator(page, one);
-        const count = await base.count();
-        for (let i = 0; i < count; i++) {
-          const candidate = base.nth(i);
-          if (await candidate.isVisible().catch(() => false)) return candidate;
+    for (const exactFirst of [true, false]) {
+      for (const one of list) {
+        if (exactFirst && !/^role=/i.test(one)) continue;
+        try {
+          const base = exactFirst ? toLocator(page, one, true) : toLocator(page, one);
+          const count = await base.count();
+          for (let i = 0; i < count; i++) {
+            const candidate = base.nth(i);
+            if (await candidate.isVisible().catch(() => false)) return candidate;
+          }
+        } catch {
+          // Not a valid/allowed selector on this page — try the next fallback.
         }
-      } catch {
-        // Not a valid/allowed selector on this page — try the next fallback.
       }
     }
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(150);
   }
   return null;
 }
@@ -385,15 +554,20 @@ async function fetchHttpBytesWithRetry(
   throw new Error(lastErr);
 }
 
-/** Saves one media URL into carousels/ (images) or reels/ (videos); null when too small or non-media. */
-async function saveMedia(
+type FetchedMediaAsset = {
+  bytes: Buffer;
+  ext: string;
+  isVideo: boolean;
+  url: string;
+};
+
+/** Fetches + validates one media URL without writing to disk yet so parallel fetches keep deterministic numbering. */
+async function fetchMediaAsset(
   context: BrowserContext | null,
   page: Page | null,
   url: string,
-  dir: string,
-  counters: { carousels: number; reels: number },
   minBytes: number,
-): Promise<SavedMedia | null> {
+): Promise<FetchedMediaAsset | null> {
   let bytes: Buffer;
   let contentType = "";
 
@@ -404,7 +578,6 @@ async function saveMedia(
     bytes = Buffer.from(b64, "base64");
   } else if (url.startsWith("blob:")) {
     if (!page) return null;
-    // blob URLs only exist inside the page, so read both bytes and MIME type there.
     const { b64, type } = await page.evaluate(async (u) => {
       const r = await fetch(u);
       const blob = await r.blob();
@@ -429,17 +602,26 @@ async function saveMedia(
   const fromUrl = path.extname(new URL(url, baseForUrl).pathname).split("?")[0].toLowerCase();
   const ext = EXT_BY_TYPE[contentType] ?? (fromUrl.length <= 5 && fromUrl.length > 1 ? fromUrl : ".bin");
   const isVideo = /^video\//i.test(contentType) || REEL_EXT.has(ext.toLowerCase());
-  const folder = isVideo ? "reels" : "carousels";
-  const prefix = isVideo ? "reel" : "carousel";
-  let num = isVideo ? ++counters.reels : ++counters.carousels;
-  let rel = `${folder}/${String(num).padStart(2, "0")}-${prefix}${ext}`;
+  return { bytes, ext, isVideo, url };
+}
+
+/** Writes an already-fetched asset into carousels/ (images) or reels/ (videos) using monotonic counters. */
+async function writeFetchedMediaAsset(
+  asset: FetchedMediaAsset,
+  dir: string,
+  counters: { carousels: number; reels: number },
+): Promise<SavedMedia> {
+  const folder = asset.isVideo ? "reels" : "carousels";
+  const prefix = asset.isVideo ? "reel" : "carousel";
+  let num = asset.isVideo ? ++counters.reels : ++counters.carousels;
+  let rel = `${folder}/${String(num).padStart(2, "0")}-${prefix}${asset.ext}`;
   while (existsSync(path.join(dir, rel))) {
-    num = isVideo ? ++counters.reels : ++counters.carousels;
-    rel = `${folder}/${String(num).padStart(2, "0")}-${prefix}${ext}`;
+    num = asset.isVideo ? ++counters.reels : ++counters.carousels;
+    rel = `${folder}/${String(num).padStart(2, "0")}-${prefix}${asset.ext}`;
   }
   await mkdir(path.join(dir, folder), { recursive: true });
-  await writeFile(path.join(dir, rel), bytes);
-  return { path: rel, kind: isVideo ? "reel" : "carousel", url, size: bytes.byteLength };
+  await writeFile(path.join(dir, rel), asset.bytes);
+  return { path: rel, kind: asset.isVideo ? "reel" : "carousel", url: asset.url, size: asset.bytes.byteLength };
 }
 
 /** Reads every result media URL currently on the page, across all fallbacks. */
@@ -487,10 +669,11 @@ async function collectMedia(page: Page, spec: string): Promise<string[]> {
 
 async function waitForMedia(page: Page, spec: string, baseline: number, timeoutMs: number): Promise<string[]> {
   const deadline = Date.now() + timeoutMs;
+  const pollMs = Math.min(400, Math.max(120, Math.round(timeoutMs / 60)));
   while (Date.now() < deadline) {
     const found = await collectMedia(page, spec);
     if (found.length > baseline) return found;
-    await page.waitForTimeout(1_000);
+    await page.waitForTimeout(pollMs);
   }
   return collectMedia(page, spec);
 }
@@ -505,6 +688,12 @@ async function markFormatTrigger(page: Page): Promise<boolean> {
       return r.width > 0 && r.height > 0;
     };
 
+    const isFormatButton = (el: Element | null): el is HTMLElement => {
+      if (!isVisibleEl(el)) return false;
+      const meta = `${el.textContent ?? ""} ${el.getAttribute("aria-label") ?? ""} ${el.getAttribute("title") ?? ""}`.trim();
+      return !/^(?:←|back(?:\s+to\s+tools)?|close|collapse|expand)\b/i.test(meta);
+    };
+
     const label = [...document.querySelectorAll("div,span,p,label")].find((n) => {
       if (n.children.length > 0) return false;
       const t = (n.textContent ?? "").trim();
@@ -512,7 +701,7 @@ async function markFormatTrigger(page: Page): Promise<boolean> {
     });
     let box = label?.parentElement ?? null;
     for (let i = 0; i < 4 && box; i++) {
-      const btn = [...box.querySelectorAll('button, [role="combobox"], [role="button"]')].find(isVisibleEl);
+      const btn = [...box.querySelectorAll('button, [role="combobox"], [role="button"]')].find(isFormatButton);
       if (btn) {
         btn.setAttribute("data-video-format", "1");
         btn.scrollIntoView({ block: "center", behavior: "instant" as ScrollBehavior });
@@ -537,34 +726,499 @@ async function markFormatTrigger(page: Page): Promise<boolean> {
   });
 }
 
-/** Picks a format in the Video panel and checks the dropdown really shows it. */
+/** Preserves the closing `[7-10s CTA]` Hindi DM-link line if a textarea enforces `maxLength`. */
+export function fitVideoPromptToMaxLength(prompt: string, maxLength: number): string {
+  const clean = prompt.trim();
+  if (!maxLength || maxLength <= 0 || clean.length <= maxLength) return clean;
+  const ctaMatch = /\[7-10s\s*CTA\][\s\S]*$/i.exec(clean) || /"प्रोडक्ट[^"]*"[\s\S]*$/.exec(clean);
+  if (!ctaMatch) return clean.slice(0, maxLength).trim();
+  const tail = ctaMatch[0].trim();
+  if (tail.length >= maxLength) return tail.slice(0, maxLength);
+  const headBudget = maxLength - tail.length - 3;
+  if (headBudget <= 20) return tail.slice(0, maxLength);
+  const head = clean.slice(0, ctaMatch.index).trim().slice(0, headBudget).replace(/[;\s.,-]+$/, "");
+  return head ? `${head}; ${tail}` : tail;
+}
+
+/** Fills a Playwright textarea respecting `maxLength` and verifies React committed the text. */
+async function fillTextareaVerified(box: Locator, value: string, preserveCtaTail = false): Promise<string> {
+  await box.scrollIntoViewIfNeeded().catch(() => {});
+  const maxLen = await box
+    .evaluate((el) => {
+      const ml = (el as HTMLTextAreaElement).maxLength;
+      return typeof ml === "number" && ml > 0 && ml < 100_000 ? ml : 0;
+    })
+    .catch(() => 0);
+  const finalText = preserveCtaTail
+    ? fitVideoPromptToMaxLength(value, maxLen)
+    : maxLen > 0 && value.length > maxLen
+      ? value.slice(0, maxLen).trim()
+      : value.trim();
+  await box.click().catch(() => {});
+  await box.fill(finalText);
+  const committed = await box.inputValue().catch(() => finalText);
+  if (committed.trim() !== finalText) {
+    await box.press("Control+a").catch(() => {});
+    await box.fill(finalText);
+  }
+  return finalText;
+}
+
+async function anyCandidateVisible(page: Page, spec: string): Promise<boolean> {
+  for (const one of candidates(spec)) {
+    try {
+      const loc = toLocator(page, one);
+      const count = await loc.count();
+      for (let i = 0; i < count; i++) {
+        if (await loc.nth(i).isVisible().catch(() => false)) return true;
+      }
+    } catch {
+      // ignore invalid selector candidate
+    }
+  }
+  return false;
+}
+
+/** Finds a visible right-panel campaign tool tile outside `<nav>`, trying exact matches before fuzzy fallbacks. */
+async function findCampaignToolTile(
+  page: Page,
+  tileSpec: string,
+  preferExactButtonName: string | undefined,
+  waitMs: number,
+  allowFuzzy: boolean,
+): Promise<Locator | null> {
+  const isVisibleOutsideNav = async (loc: Locator): Promise<boolean> => {
+    if (!(await loc.isVisible().catch(() => false))) return false;
+    const inNav = await loc.evaluate((el) => Boolean(el.closest("nav"))).catch(() => false);
+    return !inNav;
+  };
+
+  const deadline = Date.now() + waitMs;
+  while (true) {
+    if (preferExactButtonName) {
+      const exactBtns = page.getByRole("button", { name: preferExactButtonName, exact: true });
+      const count = await exactBtns.count().catch(() => 0);
+      for (let i = 0; i < count; i++) {
+        const cand = exactBtns.nth(i);
+        if (await isVisibleOutsideNav(cand)) return cand;
+      }
+    }
+    for (const one of candidates(tileSpec)) {
+      try {
+        if (/^role=/i.test(one)) {
+          const exactLocs = toLocator(page, one, true);
+          const count = await exactLocs.count().catch(() => 0);
+          for (let i = 0; i < count; i++) {
+            const cand = exactLocs.nth(i);
+            if (await isVisibleOutsideNav(cand)) return cand;
+          }
+          if (!allowFuzzy) continue;
+        }
+        const locs = toLocator(page, one);
+        const count = await locs.count().catch(() => 0);
+        for (let i = 0; i < count; i++) {
+          const cand = locs.nth(i);
+          if (await isVisibleOutsideNav(cand)) return cand;
+        }
+      } catch {
+        // Ignore invalid/non-matching candidate.
+      }
+    }
+    if (Date.now() >= deadline) return null;
+    await page.waitForTimeout(150);
+  }
+}
+
+async function clickRightPanelBack(page: Page): Promise<void> {
+  await page
+    .evaluate(() => {
+      const rightButtons = [...document.querySelectorAll('button, [role="button"]')].filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && r.left >= window.innerWidth * 0.5;
+      });
+      const backBtn = rightButtons.find((el) => {
+        const txt = `${el.textContent ?? ""} ${el.getAttribute("aria-label") ?? ""} ${el.getAttribute("title") ?? ""}`;
+        return /back|←|expand|tools/i.test(txt);
+      });
+      if (backBtn) (backBtn as HTMLElement).click();
+    })
+    .catch(() => {});
+}
+
+/** Opens a right-hand /campaign panel tool (Gallery Image or Video), backing out of any active subpanel first. */
+async function openCampaignRightPanelTool(
+  page: Page,
+  tileSpec: string,
+  isOpen: () => Promise<boolean>,
+  toolLabel: string,
+  dir: string,
+  preferExactButtonName?: string,
+): Promise<void> {
+  if (await isOpen()) return;
+
+  const maxAttempts = 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (await isOpen()) return;
+
+    let tile = await findCampaignToolTile(
+      page,
+      tileSpec,
+      preferExactButtonName,
+      attempt === 0 ? 1_000 : 1_800,
+      attempt > 0,
+    );
+    if (!tile) {
+      // Another right-panel tool (e.g. Gallery Image, A+ Content, or Video) may be open: step back or expand first.
+      await clickRightPanelBack(page);
+      await page.waitForTimeout(300);
+      if (await isOpen()) return;
+      tile = await findCampaignToolTile(page, tileSpec, preferExactButtonName, 2_500, true);
+    }
+
+    if (tile) {
+      await tile.scrollIntoViewIfNeeded().catch(() => {});
+      let clicked = true;
+      await tile.click({ timeout: 20_000 }).catch(async () => {
+        if (attempt === maxAttempts - 1) {
+          await tile!.click({ force: true, timeout: 10_000 }).catch(() => {
+            clicked = false;
+          });
+        } else {
+          clicked = false;
+        }
+      });
+      if (!clicked && attempt < maxAttempts - 1) {
+        await page.waitForTimeout(250);
+        continue;
+      }
+    } else if (attempt === maxAttempts - 1) {
+      const shot = path.resolve(dir || "out", `missing-${slug(toolLabel)}-tile.png`);
+      await mkdir(path.dirname(shot), { recursive: true });
+      await page.screenshot({ path: shot, fullPage: true }).catch(() => {});
+      throw new Error(`Could not find ${toolLabel} tile outside nav on ${page.url()} (tried: ${tileSpec}). Screenshot: ${shot}`);
+    } else {
+      await page.waitForTimeout(300);
+      continue;
+    }
+
+    const waitMs = attempt < maxAttempts - 1 ? 2_500 : 4_000;
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      if (await isOpen()) return;
+      await page.waitForTimeout(150);
+    }
+  }
+
+  if (!(await isOpen())) {
+    throw new Error(`Opened "${toolLabel}", but its controls did not appear`);
+  }
+}
+
+/** Opens the right-hand "Gallery Image" panel on Pixii (/campaign) if not already visible. */
+async function openGalleryImagePanel(page: Page, cfg: SiteConfig, dir: string): Promise<void> {
+  await openCampaignRightPanelTool(
+    page,
+    cfg.selectors.galleryTile,
+    async () =>
+      (await anyCandidateVisible(page, cfg.selectors.galleryGenerateButton)) &&
+      (await anyCandidateVisible(page, cfg.selectors.galleryIdeaBox)),
+    "Gallery Image",
+    dir,
+    "Gallery Image",
+  );
+}
+
+/** Waits for one newly generated Gallery Image URL after clicking Generate Visual. */
+async function waitForGalleryVisual(
+  page: Page,
+  mediaSpec: string,
+  genBtnSpec: string,
+  beforeUrls: Set<string>,
+  timeoutMs: number,
+  getCapturedLimitError?: () => string | null,
+): Promise<string[]> {
+  const started = Date.now();
+  const deadline = started + timeoutMs;
+  const pollMs = Math.min(1_200, Math.max(200, Math.round(timeoutMs / 80)));
+  let sawBusy = false;
+
+  await page.waitForTimeout(350);
+  const earlyCredit = getCapturedLimitError?.() || (await detectPixiiLimitError(page, 0));
+  if (earlyCredit) throw new PixiiCreditLimitError(`Insufficient Pixii credits: ${earlyCredit}`);
+
+  while (Date.now() < deadline) {
+    const creditErr = getCapturedLimitError?.() || (await detectPixiiLimitError(page, 0));
+    if (creditErr) throw new PixiiCreditLimitError(`Insufficient Pixii credits: ${creditErr}`);
+
+    const genBtn = await pickVisibleOptional(page, genBtnSpec, 200);
+    const btnBusy = genBtn
+      ? await genBtn
+          .evaluate((el) => {
+            const disabled = el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true";
+            const txt = (el.textContent ?? "").trim();
+            return disabled || /\b(generating|creating|loading|processing|rendering)\b/i.test(txt);
+          })
+          .catch(() => false)
+      : false;
+
+    const bannerBusy = await page
+      .evaluate(() =>
+        [...document.querySelectorAll("span, p, div, button")].some((el) => {
+          if (el.children.length > 2) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0 || r.width > 420 || r.height > 120) return false;
+          const t = (el.textContent ?? "").trim();
+          return (
+            /^generating(?:\s+(?:visual|image|your))?[.!…]*$/i.test(t) ||
+            /^~?\s*\d+\s*(?:min|mins|sec|secs)\s*(?:left|remaining)?[.!…]*$/i.test(t) ||
+            (/\b(?:generat|render|creat|process)\b/i.test(t) && /\b\d+\s*(?:min|mins|sec|secs)\b/i.test(t))
+          );
+        }),
+      )
+      .catch(() => false);
+
+    const busy = btnBusy || bannerBusy;
+    if (busy) sawBusy = true;
+    if ((sawBusy && !busy) || Date.now() - started > 4_000) {
+      await scrollThrough(page, 3);
+    }
+
+    const currentUrls = await collectMedia(page, mediaSpec);
+    const newOnes = currentUrls.filter((u) => !beforeUrls.has(u));
+    if (newOnes.length > 0 && !busy) {
+      return newOnes;
+    }
+    await page.waitForTimeout(pollMs);
+  }
+  throw new Error(`High-conversion Gallery Image did not finish within ${Math.round(timeoutMs / 60_000)} minutes`);
+}
+
+/**
+ * Stage 2 (replaces Pixii Videos): opens "Gallery Image" panel and generates `count`
+ * (default 3) extra high-conversion product images using the entered/default prompts.
+ */
+async function runGalleryImageStage(
+  page: Page,
+  cfg: SiteConfig,
+  prompts: string[],
+  alreadyExtrasCount: number,
+  options: {
+    brandProfile?: Partial<IgBrandProfile> | null;
+    targetUsername?: string | null;
+    existingAssetCount?: number;
+    shotIndices?: number[];
+  },
+  onEvent: ProgressFn,
+  dir: string,
+): Promise<{ urls: string[]; creditExhausted: boolean; shotIndexByUrl: Array<[string, number]> }> {
+  if (prompts.length === 0 || !cfg.selectors.galleryGenerateButton.trim()) {
+    return { urls: [], creditExhausted: false, shotIndexByUrl: [] };
+  }
+
+  const targetIndices = Array.isArray(options.shotIndices)
+    ? options.shotIndices.filter((i) => Number.isInteger(i) && i >= 0 && i < prompts.length)
+    : prompts.map((_, i) => i).slice(Math.max(0, alreadyExtrasCount));
+
+  if (!Array.isArray(options.shotIndices)) {
+    for (let i = 0; i < Math.min(alreadyExtrasCount, prompts.length); i++) {
+      onEvent({ kind: "skip", step: `gallery-${i + 1}`, detail: "Already generated on this listing" });
+    }
+  }
+  if (targetIndices.length === 0) {
+    console.log(`  · ${alreadyExtrasCount} extra prompt image(s) already on listing — skipping`);
+    return { urls: [], creditExhausted: false, shotIndexByUrl: [] };
+  }
+
+  const generatedUrls: string[] = [];
+  const shotIndexByUrl: Array<[string, number]> = [];
+  for (const [offset, idx] of targetIndices.entries()) {
+    const rawShotPrompt = prompts[idx];
+    const total = prompts.length;
+    console.log(`  · high-conversion gallery image ${idx + 1}/${total}…`);
+    onEvent({ kind: "step", step: `gallery-${idx + 1}`, detail: `Generating high-conversion image ${idx + 1}/${total}…` });
+
+    let capturedLimitError: string | null = null;
+    const pendingChecks = new Set<Promise<void>>();
+    const onResponse = (res: Response) => {
+      if (res.status() < 400) return;
+      const task = (async () => {
+        const msg = await extractCreditResponseError(res);
+        if (msg && !capturedLimitError) capturedLimitError = msg;
+      })();
+      pendingChecks.add(task);
+      void task.finally(() => pendingChecks.delete(task));
+    };
+
+    page.on("response", onResponse);
+    try {
+      await openGalleryImagePanel(page, cfg, dir);
+      const beforeSet = new Set(await collectMedia(page, cfg.selectors.resultMedia));
+
+      const shotPrompt = options.brandProfile
+        ? buildPixiiVisualPrompt({ userPrompt: rawShotPrompt, profile: options.brandProfile, username: options.targetUsername })
+        : rawShotPrompt;
+
+      if (shotPrompt && cfg.selectors.galleryIdeaBox.trim()) {
+        const box = await pickVisibleOptional(page, cfg.selectors.galleryIdeaBox, 8_000);
+        if (box) {
+          const committed = await fillTextareaVerified(box, shotPrompt, false);
+          console.log(`  · gallery prompt ${idx + 1}: ${committed.slice(0, 120)}${committed.length > 120 ? "…" : ""}`);
+        } else {
+          console.warn(`  ! gallery prompt box not found (${cfg.selectors.galleryIdeaBox})`);
+        }
+      }
+
+      const genBtn = await pickVisibleOptional(page, cfg.selectors.galleryGenerateButton, 8_000);
+      if (!genBtn) {
+        await clickSpec(page, cfg.selectors.galleryGenerateButton, "Generate Visual button", dir);
+      } else {
+        const enableDeadline = Date.now() + 10_000;
+        while (Date.now() < enableDeadline && (await genBtn.isDisabled().catch(() => false))) {
+          await page.waitForTimeout(150);
+        }
+        await genBtn.click({ timeout: 20_000 });
+      }
+
+      const newUrls = await waitForGalleryVisual(
+        page,
+        cfg.selectors.resultMedia,
+        cfg.selectors.galleryGenerateButton,
+        beforeSet,
+        cfg.timing.resultTimeoutMs,
+        () => capturedLimitError,
+      );
+      for (const u of newUrls) {
+        if (!generatedUrls.includes(u)) {
+          generatedUrls.push(u);
+          shotIndexByUrl.push([u, idx]);
+        }
+      }
+      console.log(`  · high-conversion gallery image ${idx + 1}/${total} ready (${newUrls.length} new)`);
+      onEvent({ kind: "finish", step: `gallery-${idx + 1}` });
+      if (offset + 1 < targetIndices.length) await page.waitForTimeout(250);
+    } catch (err) {
+      if (pendingChecks.size > 0 && !page.isClosed()) {
+        await Promise.race([Promise.allSettled([...pendingChecks]), page.waitForTimeout(250)]);
+      }
+      const limitReason =
+        err instanceof PixiiCreditLimitError
+          ? err.message
+          : capturedLimitError
+            ? `Insufficient Pixii credits: ${capturedLimitError}`
+            : await detectPixiiLimitError(page, 0).then((m) => (m ? `Insufficient Pixii credits: ${m}` : null));
+      if (limitReason) {
+        const domMediaCount =
+          generatedUrls.length +
+          (options.existingAssetCount ?? 0) +
+          (await collectMedia(page, cfg.selectors.resultMedia).catch(() => [])).length;
+        if (domMediaCount > 0) {
+          console.warn(
+            `  ! ${limitReason} — saving completed assets and skipping remaining ${targetIndices.length - offset} gallery image(s)`,
+          );
+          for (const remIdx of targetIndices.slice(offset)) {
+            onEvent({ kind: "skip", step: `gallery-${remIdx + 1}`, detail: "Skipped (insufficient Pixii credits)" });
+          }
+          return { urls: generatedUrls, creditExhausted: true, shotIndexByUrl };
+        }
+        throw new Error(limitReason);
+      }
+      throw err;
+    } finally {
+      page.off("response", onResponse);
+    }
+  }
+
+  return { urls: generatedUrls, creditExhausted: false, shotIndexByUrl };
+}
+
+/** Picks a format in the legacy Video panel and checks the dropdown really shows it. */
 async function chooseVideoFormat(page: Page, cfg: SiteConfig, format: string) {
   let found = false;
-  for (let attempt = 0; attempt < 30; attempt++) {
+  for (let attempt = 0; attempt < 60; attempt++) {
     found = await markFormatTrigger(page);
     if (found) break;
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(150);
   }
   if (!found) throw new Error("Could not find the video Format dropdown");
   await page.locator('[data-video-format="1"]').scrollIntoViewIfNeeded().catch(() => {});
   await page.click('[data-video-format="1"]', { timeout: 20_000 });
-  await page.waitForTimeout(900);
+  await page.waitForTimeout(200);
 
-  await clickSpec(page, cfg.selectors.videoFormatOption.replace(/\{name\}/g, format), `video format ${format}`);
-  await page.waitForTimeout(1_200);
+  const optSpec = cfg.selectors.videoFormatOption.replace(/\{name\}/g, format);
+  const visibleOpt = await pickVisibleOptional(page, optSpec, 6_000);
+  if (visibleOpt) {
+    await visibleOpt.scrollIntoViewIfNeeded().catch(() => {});
+    await visibleOpt.click({ timeout: 20_000 });
+  } else {
+    await clickSpec(page, optSpec, `video format ${format}`);
+  }
 
-  await markFormatTrigger(page);
-  const shown = ((await page.innerText('[data-video-format="1"]').catch(() => "")) || "").replace(/\s+/g, " ").trim();
   const wanted = format.split(" ").pop() ?? format;
+  let shown = "";
+  const switchDeadline = Date.now() + 2_200;
+  while (Date.now() < switchDeadline) {
+    await markFormatTrigger(page);
+    shown = ((await page.innerText('[data-video-format="1"]').catch(() => "")) || "").replace(/\s+/g, " ").trim();
+    if (shown.toLowerCase().includes(wanted.toLowerCase())) break;
+    await page.waitForTimeout(120);
+  }
   if (!shown.toLowerCase().includes(wanted.toLowerCase())) {
     throw new Error(`The video format did not switch to ${format} — the dropdown shows "${shown}"`);
   }
   console.log(`  · video format is ${shown}`);
 }
 
+class PixiiCreditLimitError extends Error {}
+
+const CREDIT_LIMIT_TEXT_RE =
+  /(out of credits|insufficient credits|no credits|0 credits|credits? exhausted|credit limit|not enough credits|low credits|need (?:more |\d+ )?credits|requires? \d+ credits|monthly limit|free limit|plan limit|quota (?:exceeded|limit)|limit (?:exceeded|reached)|upgrade (?:your )?plan|upgrade (?:now )?to (?:continue|generate|unlock)|buy (?:more )?credits|insufficient_credits|payment required)/i;
+
+async function extractCreditResponseError(res: Response): Promise<string | null> {
+  if (res.status() < 400) return null;
+  try {
+    const text = await res.text().catch(() => "");
+    if (!text) return res.status() === 402 ? "HTTP 402 Payment Required" : null;
+    let extracted = "";
+    try {
+      const json = JSON.parse(text) as Record<string, unknown>;
+      const nestedErr = json.error && typeof json.error === "object" ? (json.error as Record<string, unknown>) : null;
+      extracted =
+        (typeof json.message === "string" && json.message) ||
+        (typeof json.Message === "string" && json.Message) ||
+        (typeof json.detail === "string" && json.detail) ||
+        (typeof json.error_description === "string" && json.error_description) ||
+        (nestedErr && typeof nestedErr.message === "string" && nestedErr.message) ||
+        (typeof json.error === "string" && json.error) ||
+        (typeof json.code === "string" && json.code) ||
+        "";
+    } catch {
+      extracted = text;
+    }
+    const normalized = extracted.replace(/\s+/g, " ").trim();
+    const combined = `${normalized} ${text.slice(0, 300)}`;
+    if (res.status() === 402 || CREDIT_LIMIT_TEXT_RE.test(combined)) {
+      return (normalized || `HTTP ${res.status()} credit/quota limit`).slice(0, 180);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /** Waits for the countdown banner to clear and a new <video> card with populated source to appear. */
-async function waitForVideo(page: Page, before: number, timeoutMs: number) {
+async function waitForVideo(
+  page: Page,
+  before: number,
+  timeoutMs: number,
+  getCapturedLimitError?: () => string | null,
+) {
   const deadline = Date.now() + timeoutMs;
+  const pollMs = Math.min(1_500, Math.max(250, Math.round(timeoutMs / 60)));
+
+  await page.waitForTimeout(300);
+  const earlyCredit = getCapturedLimitError?.() || (await detectPixiiLimitError(page, 0));
+  if (earlyCredit) throw new PixiiCreditLimitError(`Insufficient Pixii credits: ${earlyCredit}`);
+
   while (Date.now() < deadline) {
     const state = await page.evaluate(() => {
       const busy = [...document.querySelectorAll("body *")].some((el) => {
@@ -585,13 +1239,24 @@ async function waitForVideo(page: Page, before: number, timeoutMs: number) {
       return { videos: videoNodes.length, readyVideos, busy };
     });
     if (state.videos > before && state.readyVideos > before && !state.busy) return;
-    await page.waitForTimeout(4_000);
+
+    const creditErr = getCapturedLimitError?.() || (await detectPixiiLimitError(page, 0));
+    if (creditErr) throw new PixiiCreditLimitError(`Insufficient Pixii credits: ${creditErr}`);
+
+    await page.waitForTimeout(pollMs);
   }
   throw new Error(`The video was still generating after ${Math.round(timeoutMs / 60_000)} minutes`);
 }
 
 /** Right-hand Video panel: pick the format, press Generate Video, wait for the result. */
-async function runVideoStage(page: Page, cfg: SiteConfig, prompt: string, onEvent: ProgressFn, dir: string): Promise<number> {
+async function runVideoStage(
+  page: Page,
+  cfg: SiteConfig,
+  prompt: string,
+  onEvent: ProgressFn,
+  dir: string,
+  existingAssetCount = 0,
+): Promise<{ generated: number; creditExhausted: boolean }> {
   // A listing that already has videos keeps them: never pay twice for the same result.
   const already = await page.locator("video").count();
   const formats = cfg.videoFormats.slice(already);
@@ -600,73 +1265,110 @@ async function runVideoStage(page: Page, cfg: SiteConfig, prompt: string, onEven
   }
   if (formats.length === 0) {
     console.log(`  · ${already} video(s) already on this listing — skipping video generation`);
-    return 0;
+    return { generated: 0, creditExhausted: false };
   }
   if (already > 0) console.log(`  · ${already} video(s) already there — generating the remaining ${formats.length}`);
 
   let generated = 0;
   for (const [i, format] of formats.entries()) {
-    let genVisible = false;
-    for (const one of candidates(cfg.selectors.videoGenerateButton)) {
-      if (await toLocator(page, one).first().isVisible().catch(() => false)) {
-        genVisible = true;
-        break;
-      }
-    }
-    if (!genVisible) {
-      const exactVideoTile = page.getByRole("button", { name: "Video", exact: true }).first();
-      if (await exactVideoTile.isVisible().catch(() => false)) {
-        await exactVideoTile.click({ timeout: 20_000 });
-      } else {
-        await clickSpec(page, cfg.selectors.videoTile, "Video tile", dir);
-      }
-      await page.waitForTimeout(1_800);
-    }
+    let capturedLimitError: string | null = null;
+    const pendingChecks = new Set<Promise<void>>();
+    const onResponse = (res: Response) => {
+      if (res.status() < 400) return;
+      const task = (async () => {
+        const msg = await extractCreditResponseError(res);
+        if (msg && !capturedLimitError) capturedLimitError = msg;
+      })();
+      pendingChecks.add(task);
+      void task.finally(() => pendingChecks.delete(task));
+    };
 
-    console.log(`  · video ${already + i + 1}/${cfg.videoFormats.length}: ${format}`);
-    onEvent({ kind: "step", step: `video-${already + i + 1}`, detail: `Generating ${format}…` });
-    await chooseVideoFormat(page, cfg, format);
+    page.on("response", onResponse);
+    try {
+      await openCampaignRightPanelTool(
+        page,
+        cfg.selectors.videoTile,
+        () => anyCandidateVisible(page, cfg.selectors.videoGenerateButton),
+        "Video",
+        dir,
+        "Video",
+      );
 
-    const videoPrompt = (typeof cfg.videoPrompt === "string" ? cfg.videoPrompt : DEFAULT_VIDEO_PROMPT).trim() || prompt.trim();
-    if (videoPrompt && cfg.selectors.videoIdeaBox.trim()) {
-      const box = await pickVisibleOptional(page, cfg.selectors.videoIdeaBox, 12_000);
-      if (box) {
-        await box.scrollIntoViewIfNeeded().catch(() => {});
-        await box.click().catch(() => {});
-        await box.fill(videoPrompt);
-        console.log(`  · video prompt: ${videoPrompt}`);
-      } else {
-        console.warn(`  ! video prompt box not found (${cfg.selectors.videoIdeaBox}) — generating without prompt`);
+      console.log(`  · video ${already + i + 1}/${cfg.videoFormats.length}: ${format}`);
+      onEvent({ kind: "step", step: `video-${already + i + 1}`, detail: `Generating ${format}…` });
+      await chooseVideoFormat(page, cfg, format);
+
+      const rawVideoPrompt = (typeof cfg.videoPrompt === "string" ? cfg.videoPrompt : DEFAULT_VIDEO_PROMPT).trim() || prompt.trim();
+      if (rawVideoPrompt && cfg.selectors.videoIdeaBox.trim()) {
+        const box = await pickVisibleOptional(page, cfg.selectors.videoIdeaBox, 12_000);
+        if (box) {
+          const videoPrompt = await fillTextareaVerified(box, rawVideoPrompt, true);
+          console.log(`  · video prompt: ${videoPrompt}`);
+        } else {
+          console.warn(`  ! video prompt box not found (${cfg.selectors.videoIdeaBox}) — generating without prompt`);
+        }
       }
-    }
 
-    const before = await page.locator("video").count();
-    await clickSpec(page, cfg.selectors.videoGenerateButton, "Generate Video button", dir);
-    await waitForVideo(page, before, cfg.timing.videoTimeoutMs);
-    generated++;
-    console.log(`  · video ${already + i + 1} ready`);
-    onEvent({ kind: "finish", step: `video-${already + i + 1}` });
-    await page.waitForTimeout(2_000);
+      const before = await page.locator("video").count();
+      await clickSpec(page, cfg.selectors.videoGenerateButton, "Generate Video button", dir);
+      await waitForVideo(page, before, cfg.timing.videoTimeoutMs, () => capturedLimitError);
+      generated++;
+      console.log(`  · video ${already + i + 1} ready`);
+      onEvent({ kind: "finish", step: `video-${already + i + 1}` });
+      await page.waitForTimeout(300);
+    } catch (err) {
+      if (pendingChecks.size > 0 && !page.isClosed()) {
+        await Promise.race([Promise.allSettled([...pendingChecks]), page.waitForTimeout(250)]);
+      }
+      const limitReason =
+        err instanceof PixiiCreditLimitError
+          ? err.message
+          : capturedLimitError
+            ? `Insufficient Pixii credits: ${capturedLimitError}`
+            : await detectPixiiLimitError(page, 0).then((m) => (m ? `Insufficient Pixii credits: ${m}` : null));
+
+      if (limitReason) {
+        const domMediaCount =
+          generated +
+          already +
+          (await collectMedia(page, cfg.selectors.resultMedia).catch(() => [])).length +
+          (await page.locator("video").count().catch(() => 0));
+        if (existingAssetCount > 0 || domMediaCount > 0) {
+          console.warn(`  ! ${limitReason} — saving completed assets and skipping remaining ${formats.length - i} video(s)`);
+          for (let rem = i; rem < formats.length; rem++) {
+            onEvent({ kind: "skip", step: `video-${already + rem + 1}`, detail: "Skipped (insufficient Pixii credits)" });
+          }
+          return { generated, creditExhausted: true };
+        }
+        throw new Error(limitReason);
+      }
+      throw err;
+    } finally {
+      page.off("response", onResponse);
+    }
   }
-  return generated;
+  return { generated, creditExhausted: false };
 }
 
 /**
  * The gallery loads thumbnails lazily (inside window or scrollable main panes), so scroll
  * top-to-bottom before collecting or only the first screenful ends up saved.
  */
-async function scrollThrough(page: Page, steps = 10) {
+async function scrollThrough(page: Page, steps = 6) {
   await page.mouse.move(500, 500).catch(() => {});
   for (let i = 0; i < steps; i++) {
-    await page.mouse.wheel(0, 900).catch(() => {});
-    await page.evaluate((stepIdx) => {
-      for (const el of document.querySelectorAll("main, [role='main'], section, div")) {
-        if (el.scrollHeight > el.clientHeight + 40 && el.clientHeight > 120) {
-          el.scrollTop = Math.min(el.scrollHeight, Math.round((el.scrollHeight * (stepIdx + 1)) / 8));
+    await page.mouse.wheel(0, 1200).catch(() => {});
+    await page.evaluate(
+      ({ stepIdx, totalSteps }) => {
+        for (const el of document.querySelectorAll("main, [role='main'], section, div")) {
+          if (el.scrollHeight > el.clientHeight + 40 && el.clientHeight > 120) {
+            el.scrollTop = Math.min(el.scrollHeight, Math.round((el.scrollHeight * (stepIdx + 1)) / totalSteps));
+          }
         }
-      }
-    }, i).catch(() => {});
-    await page.waitForTimeout(350);
+      },
+      { stepIdx: i, totalSteps: Math.max(1, steps) },
+    ).catch(() => {});
+    await page.waitForTimeout(120);
   }
   await page.evaluate(() => {
     window.scrollTo(0, 0);
@@ -674,7 +1376,7 @@ async function scrollThrough(page: Page, steps = 10) {
       if (el.scrollHeight > el.clientHeight + 40) el.scrollTop = 0;
     }
   }).catch(() => {});
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(200);
 }
 
 /**
@@ -699,9 +1401,14 @@ async function runFreshFlow(page: Page, cfg: SiteConfig, item: string, prompt: s
       .replace(/\{country\}/g, cfg.country)
       .replace(/\{name\}/g, wantName);
     await clickSpec(page, option, `marketplace option ${wantName}`);
-    await page.waitForTimeout(1_200);
+    let shown = "";
+    const chipDeadline = Date.now() + 2_500;
+    while (Date.now() < chipDeadline) {
+      shown = ((await trigger.innerText().catch(() => "")) || "").replace(/\s+/g, " ").trim();
+      if (shown.toUpperCase().includes(cfg.country.toUpperCase()) || shown.includes(wantName)) break;
+      await page.waitForTimeout(100);
+    }
 
-    const shown = ((await trigger.innerText().catch(() => "")) || "").replace(/\s+/g, " ").trim();
     if (!shown.toUpperCase().includes(cfg.country.toUpperCase()) && !shown.includes(wantName)) {
       throw new Error(`Marketplace did not switch to ${wantName} (${cfg.country}) — the chip shows "${shown}"`);
     }
@@ -739,13 +1446,17 @@ async function runFreshFlow(page: Page, cfg: SiteConfig, item: string, prompt: s
 }
 
 /** Detects explicit Pixii out-of-credits or plan-limit toast/dialog messages without matching normal page chrome. */
-async function detectPixiiLimitError(page: Page): Promise<string | null> {
-  await page.waitForTimeout(800);
-  const alerts = page.locator('[role="alert"], [data-sonner-toast], [role="dialog"], .toast');
+async function detectPixiiLimitError(page: Page, initialWaitMs = 250): Promise<string | null> {
+  if (initialWaitMs > 0) await page.waitForTimeout(initialWaitMs);
+  const alerts = page.locator(
+    '[role="alert"], [data-sonner-toast], [role="dialog"], .toast, [role="status"], [aria-live="assertive"], [aria-live="polite"]',
+  );
   const count = await alerts.count().catch(() => 0);
   for (let i = 0; i < count; i++) {
-    const txt = ((await alerts.nth(i).innerText().catch(() => "")) || "").replace(/\s+/g, " ").trim();
-    if (/(out of credits|insufficient credits|no credits|0 credits|credits? exhausted|credit limit|not enough credits|monthly limit|free limit)/i.test(txt)) {
+    const el = alerts.nth(i);
+    if (!(await el.isVisible().catch(() => false))) continue;
+    const txt = ((await el.innerText().catch(() => "")) || "").replace(/\s+/g, " ").trim();
+    if (txt && CREDIT_LIMIT_TEXT_RE.test(txt)) {
       return txt.slice(0, 140);
     }
   }
@@ -765,9 +1476,16 @@ export async function generateOne(
   visible: boolean,
   prompt = "",
   onEvent: ProgressFn = () => {},
-  account?: Pick<PixiiAccount, "id" | "label" | "email" | "password"> | null,
+  account?: (Pick<PixiiAccount, "id" | "label" | "email" | "password"> & { generations?: number }) | null,
   options: {
     skipRecentWork?: boolean;
+    resumeExisting?: boolean;
+    galleryPrompt?: string;
+    galleryImageCount?: number;
+    videoFormats?: string[];
+    videoPrompt?: string;
+    reelCtaOverlayEnabled?: boolean;
+    reelCtaOverlayText?: string;
     targetIgUserId?: string | null;
     targetUsername?: string | null;
     brandProfile?: Partial<IgBrandProfile> | null;
@@ -791,17 +1509,24 @@ export async function generateOne(
   const visualPrompt = brandProfile
     ? buildPixiiVisualPrompt({ userPrompt: prompt, profile: brandProfile, username: targetUsername })
     : prompt;
+  const overrideFormats = Array.isArray(options.videoFormats) ? options.videoFormats : cfg.videoFormats;
+  const baseVidPrompt = (options.videoPrompt ?? "").trim() || cfg.videoPrompt;
   const effectiveCfg = brandProfile
     ? {
         ...cfg,
+        videoFormats: overrideFormats,
         videoPrompt: buildBrandedVideoPrompt({
-          baseVideoPrompt: cfg.videoPrompt,
+          baseVideoPrompt: baseVidPrompt,
           profile: brandProfile,
           username: targetUsername,
           userPrompt: prompt,
         }),
       }
-    : cfg;
+    : {
+        ...cfg,
+        videoFormats: overrideFormats,
+        videoPrompt: baseVidPrompt,
+      };
 
   const asin = asinFolderName(item);
   const { dir, generationId } = uniqueGenerationDir(outRoot, asin);
@@ -817,19 +1542,27 @@ export async function generateOne(
 
   // Sidebar -> Recent Work keeps earlier generations: opening one skips the ASIN
   // step and the ~2 min analysis entirely, and spends no credits.
+  // Skip the lookup completely on 0-generation accounts to eliminate cold-start delays.
   let reused = false;
-  if (!options.skipRecentWork && effectiveCfg.selectors.recentWorkItem.trim()) {
+  const shouldCheckRecent =
+    !options.skipRecentWork &&
+    effectiveCfg.selectors.recentWorkItem.trim() &&
+    (options.resumeExisting === true || !account || (account.generations ?? 0) > 0);
+  if (shouldCheckRecent) {
     const spec = effectiveCfg.selectors.recentWorkItem.replace(/\{item\}/g, item);
-    let existing = await pickOptional(page, spec, 20_000);
+    let existing = await pickOptional(page, spec, 2_500);
     if (!existing) {
-      // The sidebar fills in late on a cold load; one reload usually brings it back.
-      await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
-      existing = await pickOptional(page, spec, 20_000);
+      // Only reload once if the dashboard itself didn't finish hydrating yet (e.g. Listings tile missing).
+      const hasListingsUi = await pickOptional(page, effectiveCfg.selectors.listingsTile, 300);
+      if (!hasListingsUi) {
+        await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
+        existing = await pickOptional(page, spec, 2_500);
+      }
     }
     if (existing) {
       await existing.scrollIntoViewIfNeeded().catch(() => {});
       await existing.click({ timeout: 30_000 });
-      await page.waitForTimeout(2_500);
+      await page.waitForTimeout(900);
       reused = true;
       console.log("  · opened the saved generation from Recent Work");
       onEvent({ kind: "note", detail: "Opened the saved generation — no new analysis needed" });
@@ -840,6 +1573,9 @@ export async function generateOne(
   } else if (options.skipRecentWork) {
     console.log("  · fresh rerun requested — running full listing generation");
     onEvent({ kind: "note", detail: "Running a fresh full generation…" });
+  } else if (account && (account.generations ?? 0) === 0) {
+    console.log("  · fresh Pixii account (0 generations) — skipping Recent Work lookup");
+    onEvent({ kind: "note", detail: "Analysing the product — starting fast fresh generation…" });
   }
 
   const baseline = reused ? 0 : await runFreshFlow(page, effectiveCfg, item, visualPrompt);
@@ -855,7 +1591,7 @@ export async function generateOne(
       .catch(() => {});
     await clickSpec(page, effectiveCfg.selectors.visualsButton, "Go to Visuals button", dir);
     console.log(`  · clicked Go to Visuals (${page.url()})`);
-    await page.waitForTimeout(2_500);
+    await page.waitForTimeout(450);
   }
 
   let mediaUrls: string[];
@@ -869,30 +1605,89 @@ export async function generateOne(
     mediaUrls = await waitForMedia(page, effectiveCfg.selectors.resultMedia, baseline, effectiveCfg.timing.resultTimeoutMs);
   }
 
+  const requestedExtraCount =
+    typeof options.galleryImageCount === "number" && Number.isFinite(options.galleryImageCount)
+      ? Math.max(0, Math.min(6, Math.round(options.galleryImageCount)))
+      : effectiveCfg.galleryImageCount ?? 0;
+  const rawGalleryPrompt = (options.galleryPrompt ?? "").trim() || effectiveCfg.galleryPrompt || DEFAULT_GALLERY_PROMPT;
+  const galleryShotPrompts = resolveGalleryPrompts(rawGalleryPrompt, requestedExtraCount);
+  const effectiveCfgWithGallery = {
+    ...effectiveCfg,
+    galleryImageCount: requestedExtraCount,
+    galleryPrompt: rawGalleryPrompt,
+  };
+
   onEvent({ kind: "finish", step: "images" });
 
-  await page.waitForTimeout(effectiveCfg.timing.settleMs);
+  await page.waitForTimeout(Math.min(effectiveCfg.timing.settleMs, 1_200));
   await scrollThrough(page);
+  mediaUrls = await collectMedia(page, effectiveCfg.selectors.resultMedia);
 
-  // The right-hand Video panel generates the UGC / listing videos, one per format.
+  // Stage 2: Generate extra high-conversion prompt images in the "Gallery Image" panel.
+  const isPixiiHost = /pixii\.ai/i.test(effectiveCfg.url);
+  const baseDefaultExpected = isPixiiHost ? 6 : 2;
+  const initialImageCount = mediaUrls.filter((u) => classifyMediaUrl(u) !== "reel").length;
+  const alreadyExtrasCount =
+    reused && (options.resumeExisting === true || !options.galleryPrompt?.trim())
+      ? Math.max(0, initialImageCount - baseDefaultExpected)
+      : 0;
+  let extraGeneratedUrls: string[] = [];
+  let galleryCreditExhausted = false;
+  const extraUrlShotIndex = new Map<string, number>();
+  if (galleryShotPrompts.length > 0 && effectiveCfg.selectors.galleryGenerateButton.trim()) {
+    const galleryRes = await runGalleryImageStage(
+      page,
+      effectiveCfgWithGallery,
+      galleryShotPrompts,
+      alreadyExtrasCount,
+      { brandProfile, targetUsername, existingAssetCount: mediaUrls.length },
+      onEvent,
+      dir,
+    );
+    extraGeneratedUrls = galleryRes.urls;
+    galleryCreditExhausted = galleryRes.creditExhausted;
+    for (const [u, idx] of galleryRes.shotIndexByUrl) extraUrlShotIndex.set(u, idx);
+    if (extraGeneratedUrls.length > 0) {
+      await page.waitForTimeout(350);
+      await scrollThrough(page, 4);
+    }
+  }
+  const extraUrlSet = new Set(extraGeneratedUrls);
+
+  // Legacy optional Video stage only runs when `videoFormats` is explicitly populated.
   let newVideos = 0;
+  let videoCreditExhausted = false;
   if (effectiveCfg.videoFormats.length > 0 && effectiveCfg.selectors.videoGenerateButton.trim()) {
-    newVideos = await runVideoStage(page, effectiveCfg, visualPrompt, onEvent, dir);
-    await page.waitForTimeout(3_000);
-    await scrollThrough(page);
+    const videoRes = await runVideoStage(
+      page,
+      effectiveCfg,
+      visualPrompt,
+      onEvent,
+      dir,
+      mediaUrls.length + extraGeneratedUrls.length,
+    );
+    newVideos = videoRes.generated;
+    videoCreditExhausted = videoRes.creditExhausted;
+    if (newVideos > 0) {
+      await page.waitForTimeout(400);
+      await scrollThrough(page, 4);
+    }
   }
 
-  // Results stream in one by one: keep sampling until the count stops changing.
+  // Results stream in one by one: keep sampling until count stabilizes (exit immediately on 2nd stable hit).
   let stable = 0;
-  for (let attempt = 0; attempt < 25 && stable < 3; attempt++) {
+  for (let attempt = 0; attempt < 20; attempt++) {
     const now = await collectMedia(page, effectiveCfg.selectors.resultMedia);
     stable = now.length === mediaUrls.length ? stable + 1 : 0;
     mediaUrls = now;
-    await page.waitForTimeout(2_000);
+    if (stable >= 2) break;
+    await page.waitForTimeout(600);
   }
 
   onEvent({ kind: "step", step: "save" });
   const carousels: string[] = [];
+  const defaultImages: string[] = [];
+  const extraImages: string[] = [];
   const reels: string[] = [];
   const files: string[] = [];
   const counters = { carousels: 0, reels: 0 };
@@ -900,20 +1695,36 @@ export async function generateOne(
   const failedUrls: Array<{ url: string; error: string }> = [];
 
   const trySaveBatch = async (urlsToTry: string[]) => {
-    for (const url of urlsToTry) {
-      if (savedByUrl[url]) continue;
+    const pending = [...new Set(urlsToTry)].filter((u) => !savedByUrl[u]);
+    if (pending.length === 0) return;
+
+    // Download HTTP/data/blob bytes concurrently (5x faster),
+    // then allocate sequential 01..NN filenames strictly in original URL order.
+    const fetched = await mapWithConcurrency(pending, 5, async (url) => {
       try {
-        const saved = await saveMedia(context, page, url, dir, counters, effectiveCfg.output.minBytes);
-        if (saved) {
-          savedByUrl[url] = saved.path;
-          files.push(saved.path);
-          if (saved.kind === "reel") reels.push(saved.path);
-          else carousels.push(saved.path);
-        }
+        const asset = await fetchMediaAsset(context, page, url, effectiveCfg.output.minBytes);
+        return { url, asset, error: null as string | null };
       } catch (err) {
-        const msg = (err as Error).message || String(err);
-        failedUrls.push({ url, error: msg });
-        console.warn(`  ! could not save ${url.slice(0, 80)}: ${msg}`);
+        return { url, asset: null, error: (err as Error).message || String(err) };
+      }
+    });
+
+    for (const itemRes of fetched) {
+      if (itemRes.error) {
+        failedUrls.push({ url: itemRes.url, error: itemRes.error });
+        console.warn(`  ! could not save ${itemRes.url.slice(0, 80)}: ${itemRes.error}`);
+        continue;
+      }
+      if (!itemRes.asset) continue;
+      const saved = await writeFetchedMediaAsset(itemRes.asset, dir, counters);
+      savedByUrl[itemRes.url] = saved.path;
+      files.push(saved.path);
+      if (saved.kind === "reel") {
+        reels.push(saved.path);
+      } else {
+        carousels.push(saved.path);
+        if (extraUrlSet.has(itemRes.url)) extraImages.push(saved.path);
+        else defaultImages.push(saved.path);
       }
     }
   };
@@ -926,27 +1737,12 @@ export async function generateOne(
     failedUrls.length = 0;
     console.log(`  · retrying ${retryUrls.length} failed media download(s)…`);
     onEvent({ kind: "note", detail: `Retrying ${retryUrls.length} missed download(s)…` });
-    await page.waitForTimeout(2_500);
-    await scrollThrough(page);
+    await page.waitForTimeout(800);
+    await scrollThrough(page, 4);
     const refreshed = await collectMedia(page, effectiveCfg.selectors.resultMedia);
     const merged = [...new Set([...retryUrls, ...refreshed.filter((u) => !savedByUrl[u])])];
     mediaUrls = [...new Set([...mediaUrls, ...refreshed])];
     await trySaveBatch(merged);
-  }
-
-  // Ensure missing videos are generated/collected before closing the listing page.
-  if (effectiveCfg.videoFormats.length > 0 && effectiveCfg.selectors.videoGenerateButton.trim() && reels.length < effectiveCfg.videoFormats.length) {
-    const domVideos = await page.locator("video").count().catch(() => 0);
-    if (domVideos < effectiveCfg.videoFormats.length) {
-      console.log(`  · ${domVideos}/${effectiveCfg.videoFormats.length} video(s) on page — completing missing video(s)…`);
-      const extraVideos = await runVideoStage(page, effectiveCfg, visualPrompt, onEvent, dir);
-      newVideos += extraVideos;
-      await page.waitForTimeout(3_000);
-    }
-    await scrollThrough(page);
-    const refreshed = await collectMedia(page, effectiveCfg.selectors.resultMedia);
-    mediaUrls = [...new Set([...mediaUrls, ...refreshed])];
-    await trySaveBatch(refreshed.filter((u) => !savedByUrl[u]));
   }
 
   if (effectiveCfg.selectors.downloadButton.trim()) {
@@ -969,6 +1765,203 @@ export async function generateOne(
           // Site may only expose some downloads; keep going.
         }
       }
+      break;
+    }
+  }
+
+  // Post-save verification & missing-content completion on the SAME account & campaign page:
+  // 1) Re-scan DOM and retry transient failed downloads before spending any extra generation time.
+  // 2) If extra gallery prompt images or video formats are still missing, generate only the missing
+  //    items on this same listing, save them, and re-check completeness (up to 2 passes).
+  let postSaveRetries = 0;
+  const computePostSaveGaps = () => {
+    const pureDefaults = Math.max(0, defaultImages.length - alreadyExtrasCount);
+    const urlImgCountNow = mediaUrls.filter((u) => {
+      const byMap = savedByUrl[u];
+      const kind = byMap?.startsWith("reels/")
+        ? "reel"
+        : byMap?.startsWith("carousels/")
+          ? "carousel"
+          : classifyMediaUrl(u);
+      return kind === "carousel";
+    }).length;
+    const expectedCarouselsNow = Math.max(
+      urlImgCountNow,
+      (isPixiiHost ? 6 : Math.max(1, pureDefaults)) + requestedExtraCount,
+    );
+    const expectedReelsNow = effectiveCfg.videoFormats.length;
+    const extraSavedEffective = Math.min(requestedExtraCount, alreadyExtrasCount) + extraImages.length;
+    const missingExtras = Math.max(0, requestedExtraCount - extraSavedEffective);
+    const missingCarouselsNow = Math.max(0, expectedCarouselsNow - carousels.length);
+    const missingReelsNow = Math.max(0, expectedReelsNow - reels.length);
+    const needsCheck =
+      carousels.length === 0 || missingCarouselsNow > 0 || missingReelsNow > 0 || failedUrls.length > 0;
+    return { extraSavedEffective, missingExtras, missingCarouselsNow, missingReelsNow, needsCheck };
+  };
+
+  for (let verifyPass = 0; verifyPass < 2; verifyPass++) {
+    const gap = computePostSaveGaps();
+    if (!gap.needsCheck) break;
+    postSaveRetries++;
+    const prevSavedCount = carousels.length + reels.length;
+    const prevExtraGen = extraGeneratedUrls.length;
+    const prevNewVideos = newVideos;
+    const prevFailed = failedUrls.length;
+
+    console.log(
+      `  · post-save check ${verifyPass + 1}: ${carousels.length} img(s), ${reels.length} reel(s), ${gap.missingExtras} missing extra(s), ${gap.missingReelsNow} missing reel(s), ${failedUrls.length} failed URL(s)`,
+    );
+    onEvent({ kind: "note", detail: `Post-save check ${verifyPass + 1}: verifying saved files & checking for missing content…` });
+
+    // Step 1: re-scan page DOM for late-rendered media and retry any failed downloads.
+    await page.waitForTimeout(800);
+    await scrollThrough(page, 4);
+    const refreshedBeforeGen = await collectMedia(page, effectiveCfg.selectors.resultMedia);
+    const retryFailed = failedUrls.map((f) => f.url);
+    failedUrls.length = 0;
+    const toRecover = [...new Set([...retryFailed, ...refreshedBeforeGen.filter((u) => !savedByUrl[u])])];
+    mediaUrls = [...new Set([...mediaUrls, ...refreshedBeforeGen])];
+    await trySaveBatch(toRecover);
+
+    const afterRecover = computePostSaveGaps();
+    if (!afterRecover.needsCheck) {
+      console.log(`  · post-save check ${verifyPass + 1}: all missing media recovered from page`);
+      onEvent({ kind: "note", detail: "Post-save check passed — all missing media recovered" });
+      break;
+    }
+
+    // Step 2: generate any missing extra Gallery Image shots on the same listing.
+    if (
+      afterRecover.missingExtras > 0 &&
+      !galleryCreditExhausted &&
+      galleryShotPrompts.length > 0 &&
+      effectiveCfg.selectors.galleryGenerateButton.trim()
+    ) {
+      const savedShotIndices = new Set<number>();
+      for (let i = 0; i < Math.min(alreadyExtrasCount, requestedExtraCount); i++) savedShotIndices.add(i);
+      for (const [u, idx] of extraUrlShotIndex.entries()) {
+        if (savedByUrl[u]) savedShotIndices.add(idx);
+      }
+      let missingShotIndices = galleryShotPrompts.map((_, i) => i).filter((i) => !savedShotIndices.has(i));
+      if (missingShotIndices.length > afterRecover.missingExtras) {
+        missingShotIndices = missingShotIndices.slice(0, afterRecover.missingExtras);
+      } else if (missingShotIndices.length === 0) {
+        missingShotIndices = galleryShotPrompts
+          .map((_, i) => i)
+          .slice(Math.max(0, galleryShotPrompts.length - afterRecover.missingExtras));
+      }
+
+      console.log(
+        `  · post-save check ${verifyPass + 1}: generating ${missingShotIndices.length} missing gallery image(s) on same account…`,
+      );
+      onEvent({
+        kind: "note",
+        detail: `Generating ${missingShotIndices.length} missing gallery image(s) on same account…`,
+      });
+      try {
+        const extraGalRes = await runGalleryImageStage(
+          page,
+          effectiveCfgWithGallery,
+          galleryShotPrompts,
+          afterRecover.extraSavedEffective,
+          {
+            brandProfile,
+            targetUsername,
+            existingAssetCount: carousels.length + reels.length,
+            shotIndices: missingShotIndices,
+          },
+          onEvent,
+          dir,
+        );
+        galleryCreditExhausted = galleryCreditExhausted || extraGalRes.creditExhausted;
+        for (const [u, idx] of extraGalRes.shotIndexByUrl) extraUrlShotIndex.set(u, idx);
+        for (const u of extraGalRes.urls) {
+          extraUrlSet.add(u);
+          if (!extraGeneratedUrls.includes(u)) extraGeneratedUrls.push(u);
+        }
+        if (extraGalRes.urls.length > 0) {
+          await page.waitForTimeout(350);
+          await scrollThrough(page, 4);
+          const refreshedAfterGal = await collectMedia(page, effectiveCfg.selectors.resultMedia);
+          mediaUrls = [...new Set([...mediaUrls, ...refreshedAfterGal, ...extraGalRes.urls])];
+          await trySaveBatch([...extraGalRes.urls, ...refreshedAfterGal.filter((u) => !savedByUrl[u])]);
+
+          // If a previously failed extra gallery URL was replaced by a newly saved shot and we now
+          // have all requested extra images saved on disk, clear that superseded dead extra URL.
+          const extraSavedNow = Math.min(requestedExtraCount, alreadyExtrasCount) + extraImages.length;
+          if (extraSavedNow >= requestedExtraCount && failedUrls.length > 0) {
+            const deadExtras = new Set(failedUrls.map((f) => f.url).filter((u) => extraUrlSet.has(u) && !savedByUrl[u]));
+            if (deadExtras.size > 0) {
+              const keptFailed = failedUrls.filter((f) => !deadExtras.has(f.url));
+              failedUrls.length = 0;
+              failedUrls.push(...keptFailed);
+              mediaUrls = mediaUrls.filter((u) => !deadExtras.has(u));
+              console.log(`  · replaced ${deadExtras.size} failed extra gallery URL(s) with freshly generated image(s)`);
+            }
+          }
+        }
+      } catch (err) {
+        const msg = (err as Error).message || String(err);
+        if (carousels.length > 0 || reels.length > 0) {
+          console.warn(`  ! post-save gallery completion failed (${msg}) — keeping saved assets`);
+          onEvent({ kind: "note", detail: `Could not finish missing gallery image(s): ${msg}` });
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    // Step 3: ensure missing videos are generated/collected before leaving the listing page.
+    if (
+      !videoCreditExhausted &&
+      effectiveCfg.videoFormats.length > 0 &&
+      effectiveCfg.selectors.videoGenerateButton.trim() &&
+      reels.length < effectiveCfg.videoFormats.length
+    ) {
+      const domVideos = await page.locator("video").count().catch(() => 0);
+      try {
+        if (domVideos < effectiveCfg.videoFormats.length) {
+          console.log(
+            `  · post-save check ${verifyPass + 1}: ${domVideos}/${effectiveCfg.videoFormats.length} video(s) on page — completing missing video(s)…`,
+          );
+          onEvent({
+            kind: "note",
+            detail: `Generating ${effectiveCfg.videoFormats.length - domVideos} missing video(s) on same account…`,
+          });
+          const extraRes = await runVideoStage(
+            page,
+            effectiveCfg,
+            visualPrompt,
+            onEvent,
+            dir,
+            carousels.length + reels.length,
+          );
+          newVideos += extraRes.generated;
+          videoCreditExhausted = extraRes.creditExhausted;
+          if (extraRes.generated > 0) await page.waitForTimeout(400);
+        }
+        await scrollThrough(page, 4);
+        const refreshedAfterVid = await collectMedia(page, effectiveCfg.selectors.resultMedia);
+        mediaUrls = [...new Set([...mediaUrls, ...refreshedAfterVid])];
+        await trySaveBatch(refreshedAfterVid.filter((u) => !savedByUrl[u]));
+      } catch (err) {
+        const msg = (err as Error).message || String(err);
+        if (carousels.length > 0 || reels.length > 0) {
+          console.warn(`  ! post-save video completion failed (${msg}) — keeping saved assets`);
+          onEvent({ kind: "note", detail: `Could not finish missing video(s): ${msg}` });
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    const madeProgress =
+      carousels.length + reels.length > prevSavedCount ||
+      extraGeneratedUrls.length > prevExtraGen ||
+      newVideos > prevNewVideos ||
+      failedUrls.length < prevFailed;
+    if (!madeProgress) {
+      console.log(`  · post-save check ${verifyPass + 1}: no further progress possible on this listing — stopping check`);
       break;
     }
   }
@@ -997,6 +1990,25 @@ export async function generateOne(
     }
   }
 
+  const reelCtaEnabled =
+    typeof options.reelCtaOverlayEnabled === "boolean"
+      ? options.reelCtaOverlayEnabled
+      : effectiveCfg.reelCtaOverlayEnabled !== false;
+  const reelCtaText =
+    (options.reelCtaOverlayText !== undefined ? options.reelCtaOverlayText : effectiveCfg.reelCtaOverlayText ?? DEFAULT_REEL_CTA_OVERLAY).trim();
+  let reelCtaStamped = 0;
+  if (reelCtaEnabled && reelCtaText && reels.length > 0) {
+    onEvent({ kind: "note", detail: `Adding "${reelCtaText}" overlay to ${reels.length} reel(s)…` });
+    const sharedBrowser = context.browser() ?? undefined;
+    const ctaResults = await mapWithConcurrency(reels, 2, async (rel) =>
+      applyReelCtaOverlay(path.join(dir, rel), { text: reelCtaText, sharedBrowser }).catch(() => false),
+    );
+    reelCtaStamped = ctaResults.filter(Boolean).length;
+    if (reelCtaStamped > 0) {
+      console.log(`  · added "${reelCtaText}" CTA overlay to ${reelCtaStamped}/${reels.length} reel(s)`);
+    }
+  }
+
   onEvent({ kind: "finish", step: "save" });
 
   await writeFile(
@@ -1014,14 +2026,27 @@ export async function generateOne(
         brandName: brandProfile?.brandName || targetUsername || null,
         watermarkApplied: Boolean(watermarkRes.watermarkText),
         watermarkedFor: watermarkRes.watermarkText,
+        reelCtaOverlayApplied: reelCtaStamped > 0,
+        reelCtaOverlayText: reelCtaStamped > 0 ? reelCtaText : null,
         account: account ? { id: account.id, label: account.label, email: account.email } : null,
         pageUrl: page.url(),
         savedAt: new Date().toISOString(),
         reused,
+        ...(reused ? { priorExtraImagesCount: alreadyExtrasCount } : {}),
+        ...(postSaveRetries > 0 ? { postSaveRetries } : {}),
+        ...(galleryCreditExhausted ? { galleryCreditExhausted: true } : {}),
+        ...(videoCreditExhausted ? { videoCreditExhausted: true } : {}),
+        newExtraImages: extraGeneratedUrls.length,
         newVideos,
+        galleryImageCount: requestedExtraCount,
+        galleryPromptUsed: requestedExtraCount > 0 ? rawGalleryPrompt : null,
+        videoFormats: effectiveCfg.videoFormats,
         mediaUrls,
+        extraUrls: extraGeneratedUrls,
         savedByUrl,
         failedUrls,
+        defaultImages,
+        extraImages,
         carousels,
         reels,
         files,
@@ -1036,7 +2061,7 @@ export async function generateOne(
     console.warn("  no files saved — a screenshot was written to debug.png");
   }
 
-  const verification = await verifyRunCompleteness(dir, effectiveCfg);
+  const verification = await verifyRunCompleteness(dir, effectiveCfgWithGallery);
   if (existsSync(path.join(dir, "meta.json"))) {
     try {
       const updatedMeta = JSON.parse(await readFile(path.join(dir, "meta.json"), "utf8")) as Record<string, unknown>;
@@ -1049,18 +2074,27 @@ export async function generateOne(
 
   await dedupeAsinGenerations(outRoot, { onlyAsin: asin });
 
-  const didGenerate = !reused || newVideos > 0;
+  const didGenerate = !reused || extraGeneratedUrls.length > 0 || newVideos > 0;
+  const creditExhausted = galleryCreditExhausted || videoCreditExhausted;
   return {
     dir,
     asin,
     generationId,
     carousels,
+    defaultImages,
+    extraImages,
+    galleryPromptUsed: requestedExtraCount > 0 ? rawGalleryPrompt : null,
+    newExtraImages: extraGeneratedUrls.length,
     reels,
     files,
     mediaUrls,
     reused,
     newVideos,
     didGenerate,
+    ...(creditExhausted ? { creditExhausted: true } : {}),
+    ...(galleryCreditExhausted ? { galleryCreditExhausted: true } : {}),
+    ...(videoCreditExhausted ? { videoCreditExhausted: true } : {}),
+    ...(postSaveRetries > 0 ? { postSaveRetries } : {}),
     verification,
     targetIgUserId,
     targetUsername,
@@ -1136,7 +2170,7 @@ async function scanRunMediaOnDisk(dir: string): Promise<{
  */
 export async function verifyRunCompleteness(
   dir: string,
-  cfg: Pick<SiteConfig, "url" | "videoFormats" | "output">,
+  cfg: Pick<SiteConfig, "url" | "videoFormats" | "output"> & { galleryImageCount?: number },
 ): Promise<RunVerification> {
   const disk = await scanRunMediaOnDisk(dir);
   let meta: Record<string, unknown> = {};
@@ -1162,9 +2196,38 @@ export async function verifyRunCompleteness(
     else if (kind === "carousel") urlImgCount++;
   }
 
-  const isPixiiProd = /pixii\.ai/i.test(String(meta.site ?? "")) || /pixii\.ai/i.test(cfg.url);
-  const expectedCarousels = Math.max(urlImgCount, isPixiiProd ? 6 : 1);
-  const expectedReels = Math.max(cfg.videoFormats.length, urlVidCount);
+  const isPixiiProd =
+    /pixii\.ai/i.test(String(meta.site ?? "")) ||
+    /pixii\.ai/i.test(String(meta.pageUrl ?? "")) ||
+    /pixii\.ai/i.test(cfg.url);
+  const recordedExtras = Array.isArray(meta.extraImages)
+    ? meta.extraImages.filter((x): x is string => typeof x === "string" && x.length > 0)
+    : [];
+  const expectedExtraImages =
+    typeof meta.galleryImageCount === "number"
+      ? Math.max(0, meta.galleryImageCount)
+      : disk.reels.length === 0 && !meta.newVideos && (Array.isArray(meta.extraImages) || !existsSync(path.join(dir, "meta.json")))
+        ? Math.max(0, cfg.galleryImageCount ?? 0)
+        : 0;
+  const recordedDefaults = Array.isArray(meta.defaultImages)
+    ? meta.defaultImages.filter((x): x is string => typeof x === "string" && x.length > 0)
+    : [];
+  const hasExplicitPriorExtras =
+    typeof meta.priorExtraImagesCount === "number" && Number.isFinite(meta.priorExtraImagesCount);
+  const priorExtras = hasExplicitPriorExtras
+    ? Math.max(0, meta.priorExtraImagesCount as number)
+    : 0;
+  const reusedUnsplitExtras = meta.reused === true && recordedExtras.length === 0 && !hasExplicitPriorExtras;
+  const pureDefaultsCount = Math.max(0, recordedDefaults.length - priorExtras);
+  const minExpectedWithExtras =
+    expectedExtraImages > 0 && Array.isArray(meta.defaultImages) && !reusedUnsplitExtras
+      ? Math.max(isPixiiProd ? 6 : 1, pureDefaultsCount) + expectedExtraImages
+      : isPixiiProd
+        ? 6 + expectedExtraImages
+        : 1 + (reusedUnsplitExtras ? expectedExtraImages : 0);
+  const expectedCarousels = Math.max(urlImgCount, minExpectedWithExtras);
+  const configuredVideoFormats = Array.isArray(meta.videoFormats) ? meta.videoFormats : cfg.videoFormats;
+  const expectedReels = Math.max(configuredVideoFormats.length, urlVidCount);
 
   const carouselsSaved = disk.carousels.length;
   const reelsSaved = disk.reels.length;
@@ -1200,6 +2263,10 @@ export async function verifyRunCompleteness(
     complete: missingCarousels === 0 && missingReels === 0 && failedDownloads === 0,
     carouselsSaved,
     expectedCarousels,
+    ...(recordedDefaults.length > 0 ? { defaultCarousels: recordedDefaults.length } : {}),
+    ...(expectedExtraImages > 0 || recordedExtras.length > 0
+      ? { extraCarousels: recordedExtras.length, expectedExtraImages }
+      : {}),
     reelsSaved,
     expectedReels,
     missingCarousels,
@@ -1217,7 +2284,7 @@ export async function verifyRunCompleteness(
  */
 export async function repairRunFromMetaUrls(
   dir: string,
-  cfg: Pick<SiteConfig, "url" | "videoFormats" | "output">,
+  cfg: Pick<SiteConfig, "url" | "videoFormats" | "output"> & { galleryImageCount?: number },
 ): Promise<{ repaired: number; verification: RunVerification; errors: string[] }> {
   const metaPath = path.join(dir, "meta.json");
   if (!existsSync(metaPath)) {
@@ -1495,12 +2562,13 @@ export async function dedupeAsinGenerations(
       .filter((g) => g.hasMedia)
       .sort((a, b) => b.pubRank - a.pubRank || b.completeRank - a.completeRank || b.mediaScore - a.mediaScore || b.sortKey.localeCompare(a.sortKey));
     const emptyDone = group.filter((g) => !g.hasMedia && g.hasMeta).sort((a, b) => b.sortKey.localeCompare(a.sortKey));
+    const emptyAborted = group.filter((g) => !g.hasMedia && !g.hasMeta && g.pubRank === 0);
 
     let keeper: Candidate | null = null;
     let toRemove: Candidate[] = [];
     if (populated.length > 0) {
       keeper = populated[0];
-      toRemove = [...populated.slice(1), ...emptyDone];
+      toRemove = [...populated.slice(1), ...emptyDone, ...emptyAborted];
     } else if (emptyDone.length > 1) {
       keeper = emptyDone[0];
       toRemove = emptyDone.slice(1);

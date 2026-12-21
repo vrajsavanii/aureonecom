@@ -63,19 +63,33 @@ export type SiteConfig = {
     readyMarker: string;
     /** Optional: per-result download button, clicked to save the full-res file. */
     downloadButton: string;
-    /** Optional: the "Video" tile in the right-hand panel. */
+    /** Optional: the "Gallery Image" tile in the right-hand campaign panel. */
+    galleryTile: string;
+    /** Optional: the "Describe your idea" textarea inside Gallery Image. */
+    galleryIdeaBox: string;
+    /** Optional: the "Generate Visual" button inside Gallery Image. Set empty to skip extra images. */
+    galleryGenerateButton: string;
+    /** Optional legacy: the "Video" tile in the right-hand panel. */
     videoTile: string;
-    /** Optional: an option in the panel's format dropdown. `{name}` = the format. */
+    /** Optional legacy: an option in the panel's format dropdown. `{name}` = the format. */
     videoFormatOption: string;
-    /** Optional: the "Describe your idea" box in that panel. */
+    /** Optional legacy: the "Describe your idea" box in that panel. */
     videoIdeaBox: string;
-    /** Optional: the orange "Generate Video" button. Empty skips video generation. */
+    /** Optional legacy: the orange "Generate Video" button. Empty skips video generation. */
     videoGenerateButton: string;
   };
-  /** Formats to generate in order, e.g. two Talking UGC then one Listing Video. */
+  /** Optional number of extra high-conversion prompt images generated via Gallery Image (0 by default: default images + 3 Hindi Reels). */
+  galleryImageCount: number;
+  /** Prompt(s) entered in Gallery Image's "Describe your idea" box (one line per shot or a single high-conversion brief). */
+  galleryPrompt: string;
+  /** Legacy optional video formats (empty by default now that listings generate default + 3 prompt images). */
   videoFormats: string[];
-  /** Prompt entered in the video prompt box for every video generation. */
+  /** Legacy optional video prompt. */
   videoPrompt: string;
+  /** Whether to stamp a centered bottom-safe-zone CTA pill overlay onto generated Reels. */
+  reelCtaOverlayEnabled: boolean;
+  /** Text rendered in the Reel CTA pill overlay (e.g. `Comment "DM" for Link`). */
+  reelCtaOverlayText: string;
   timing: {
     /** How long a single generation may take before the run fails. */
     resultTimeoutMs: number;
@@ -92,8 +106,51 @@ export type SiteConfig = {
 
 const OVERRIDE_FILE = path.join(fileURLToPath(new URL("..", import.meta.url)), "config.local.json");
 
+export const DEFAULT_GALLERY_PROMPTS = [
+  "High-conversion lifestyle hero: show the product actively solving a real everyday problem in a bright modern Indian home, natural hand interaction, clean composition with clear focal point",
+  "Conversion trust close-up: crisp macro studio angle showing durable build quality, real hand-held size scale context, and top ergonomic benefits with minimal bold callouts",
+  "Ready-to-buy upgrade shot: aesthetic flat-lay with daily essentials under warm natural light showing effortless daily convenience and clear value contrast",
+] as const;
+
+export const DEFAULT_GALLERY_PROMPT = DEFAULT_GALLERY_PROMPTS.join("\n");
+
 export const DEFAULT_VIDEO_PROMPT =
-  'Create a 10s max Hindi product Reel using the auto-fetched listing details (strictly <=10 seconds, fast pacing, no filler): [0-2s Hook] Instant close-up solving a real daily problem in natural Hindi; [2-7s Demo] Show real usage, hand size context, and top 2 product benefits; [7-10s CTA] Clean hero shot ending clearly in Hindi: "प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें" ("comment anything to get the product link").';
+  '10s max Hindi Reel (<=10s, Hindi voiceover + Hindi text overlay in both Talking UGC & Listing Video; CTA: comment anything to get the product link): [0-2s Hook] Problem close-up in Hindi; [2-7s Demo] Real use & top 2 benefits; [7-10s CTA] End MUST speak clearly in Hindi & display closing text: "प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें, लिंक DM में पाएं"';
+
+export const DEFAULT_REEL_CTA_OVERLAY = 'Comment "DM" for Link';
+
+/**
+ * Resolves `count` distinct high-conversion Gallery Image prompts from user input:
+ * - 3+ non-empty lines (or `---` blocks): uses each line 1-to-1
+ * - 1 custom prompt: pairs it with high-conversion angle cues so all shots vary
+ * - empty: uses DEFAULT_GALLERY_PROMPTS
+ */
+export function resolveGalleryPrompts(rawPrompt: string | undefined | null, count = 3): string[] {
+  const n = Math.max(0, Math.min(6, Math.round(Number(count) || 0)));
+  if (n === 0) return [];
+  const clean = String(rawPrompt ?? "").trim();
+  if (!clean) {
+    return Array.from({ length: n }, (_, i) => DEFAULT_GALLERY_PROMPTS[i % DEFAULT_GALLERY_PROMPTS.length]);
+  }
+  const blocks = (clean.includes("\n---") ? clean.split(/\n-{3,}\n/g) : clean.split(/\r?\n+/))
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && !s.startsWith("#"));
+
+  if (blocks.length >= n) return blocks.slice(0, n);
+  if (blocks.length === 1) {
+    const base = blocks[0];
+    return Array.from({ length: n }, (_, i) => {
+      if (i === 0 && n === 1) return base;
+      const cue = DEFAULT_GALLERY_PROMPTS[i % DEFAULT_GALLERY_PROMPTS.length];
+      return `${base} (${cue})`;
+    });
+  }
+  return Array.from({ length: n }, (_, i) => {
+    if (i < blocks.length) return blocks[i];
+    const cue = DEFAULT_GALLERY_PROMPTS[i % DEFAULT_GALLERY_PROMPTS.length];
+    return `${blocks[0]} (${cue})`;
+  });
+}
 
 const DEFAULTS: SiteConfig = {
   name: "Pixii — Listing Builder",
@@ -113,14 +170,22 @@ const DEFAULTS: SiteConfig = {
     resultMedia: "main img, main video | img, video",
     readyMarker: "",
     downloadButton: "",
+    galleryTile: 'role=button:Gallery Image | text="Gallery Image"',
+    galleryIdeaBox:
+      'textarea[placeholder*="lifestyle" i] | textarea[aria-label*="idea" i] | textarea[placeholder*="idea" i] | textarea[placeholder*="describe" i] | textarea',
+    galleryGenerateButton: 'role=button:Generate Visual | text="Generate Visual"',
     videoTile: 'role=button:Video | text="Video"',
     videoFormatOption: 'role=menuitem:{name} | role=option:{name} | text="{name}"',
     videoIdeaBox:
       'textarea[aria-label*="idea" i] | textarea[placeholder*="idea" i] | textarea[aria-label*="prompt" i] | textarea[placeholder*="prompt" i] | textarea',
     videoGenerateButton: 'role=button:Generate Video | text="Generate Video"',
   },
+  galleryImageCount: 0,
+  galleryPrompt: DEFAULT_GALLERY_PROMPT,
   videoFormats: ["Talking UGC", "Talking UGC", "Listing Video"],
   videoPrompt: DEFAULT_VIDEO_PROMPT,
+  reelCtaOverlayEnabled: true,
+  reelCtaOverlayText: DEFAULT_REEL_CTA_OVERLAY,
   timing: {
     resultTimeoutMs: 900_000,
     settleMs: 4_000,
@@ -146,6 +211,9 @@ const SELECTOR_KEYS = [
   "resultMedia",
   "readyMarker",
   "downloadButton",
+  "galleryTile",
+  "galleryIdeaBox",
+  "galleryGenerateButton",
   "videoTile",
   "videoFormatOption",
   "videoIdeaBox",
@@ -170,6 +238,12 @@ export function loadConfig(): SiteConfig {
       const value = saved.selectors?.[key];
       if (typeof value === "string") cfg.selectors[key] = value.trim();
     }
+    if (typeof saved.galleryImageCount === "number" && Number.isFinite(saved.galleryImageCount)) {
+      cfg.galleryImageCount = Math.max(0, Math.min(6, Math.round(saved.galleryImageCount)));
+    }
+    if (typeof saved.galleryPrompt === "string") {
+      cfg.galleryPrompt = saved.galleryPrompt.trim();
+    }
     if (Array.isArray(saved.videoFormats)) {
       cfg.videoFormats = saved.videoFormats
         .filter((f): f is string => typeof f === "string")
@@ -178,6 +252,12 @@ export function loadConfig(): SiteConfig {
     }
     if (typeof saved.videoPrompt === "string") {
       cfg.videoPrompt = saved.videoPrompt.trim();
+    }
+    if (typeof saved.reelCtaOverlayEnabled === "boolean") {
+      cfg.reelCtaOverlayEnabled = saved.reelCtaOverlayEnabled;
+    }
+    if (typeof saved.reelCtaOverlayText === "string") {
+      cfg.reelCtaOverlayText = saved.reelCtaOverlayText.trim();
     }
   } catch {
     // A corrupt override file must not stop the app — fall back to defaults.
@@ -192,8 +272,12 @@ export function saveConfig(cfg: SiteConfig): void {
     url: cfg.url,
     country: cfg.country,
     selectors: cfg.selectors,
+    galleryImageCount: cfg.galleryImageCount,
+    galleryPrompt: cfg.galleryPrompt,
     videoFormats: cfg.videoFormats,
     videoPrompt: cfg.videoPrompt,
+    reelCtaOverlayEnabled: cfg.reelCtaOverlayEnabled,
+    reelCtaOverlayText: cfg.reelCtaOverlayText,
   };
   writeFileSync(OVERRIDE_FILE, `${JSON.stringify(out, null, 2)}\n`, "utf8");
 }

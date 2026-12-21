@@ -96,7 +96,17 @@ const MAX_RECENT_IDS = 500;
 const MAX_LOGS = 60;
 const RULES_PER_CRON_TICK = 2;
 
+const ACCOUNT_DM_ERR_COOLDOWN_MS = 3 * 60_000;
+const COMMENT_ERR_COOLDOWN_MS = 60_000;
+
 const memPageAuthCache = new Map<string, { pageId: string; pageToken: string; cachedAt: number }>();
+const memFailedCommentCooldown = new Map<string, { at: number; err: string }>();
+
+function failedCooldownMs(msg: string): number {
+  return /2534041|disabled access to instagram direct messages|\(200|\(190|\(10\b/i.test(msg)
+    ? ACCOUNT_DM_ERR_COOLDOWN_MS
+    : COMMENT_ERR_COOLDOWN_MS;
+}
 
 export function computeAdaptivePollIntervalMs(usage?: MetaUsageInfo | null, errorMsg?: string | null): number {
   if (errorMsg && /rate limit|too many calls|\(4\)|\(32\)|\(80002\)/i.test(errorMsg)) {
@@ -104,6 +114,9 @@ export function computeAdaptivePollIntervalMs(usage?: MetaUsageInfo | null, erro
   }
   if (usage && usage.regainMinutes > 0) {
     return Math.max(usage.regainMinutes * 60_000, 60_000);
+  }
+  if (errorMsg && /2534041|disabled access to instagram direct messages/i.test(errorMsg)) {
+    return 15_000;
   }
   const pct = usage?.usagePct ?? 0;
   if (pct >= 88) return 45_000;
@@ -155,7 +168,7 @@ function replacePlaceholders(
 ): string {
   const cleanUser = (comment.username ?? "").trim().replace(/^@+/, "");
   const nameText = displayNameForComment(comment);
-  const brandHandle = (options.brand ?? "").trim().replace(/^@+/, "") || "aurnecom";
+  const brandHandle = (options.brand ?? "").trim().replace(/^@+/, "") || "aureonvendor";
   return template
     .replace(/\{name\}/gi, nameText)
     .replace(/@?\{username\}/gi, cleanUser ? `@${cleanUser}` : "there")
@@ -276,7 +289,7 @@ export async function loadWorkerState(
   }
   return {
     pollingEnabled: raw?.pollingEnabled !== false,
-    brand: (raw?.brand || defaults.brand || "aurnecom").replace(/^@+/, ""),
+    brand: (raw?.brand || defaults.brand || "aureonvendor").replace(/^@+/, ""),
     igUserId: raw?.igUserId || defaults.igUserId || "",
     amazonDomain: normalizeAmazonHost(typeof raw?.amazonDomain === "string" ? raw.amazonDomain : "www.amazon.in"),
     defaultLink: typeof raw?.defaultLink === "string" && raw.defaultLink.trim() ? raw.defaultLink.trim() : null,
@@ -441,6 +454,13 @@ async function processSingleComment(params: {
   if (await isCommentAlreadyReplied(kv, state, comment.id)) {
     return { matched: false, sent: false, commentReplied: false, failed: false, stateDirty: false, entry: null };
   }
+  const cooldownKey = `${igUserId || "default"}:${token.slice(-8)}:${rule.mediaId}:${comment.id}`;
+  if (source === "cron" && !dryRun) {
+    const recentFail = memFailedCommentCooldown.get(cooldownKey);
+    if (recentFail && Date.now() - recentFail.at < failedCooldownMs(recentFail.err)) {
+      return { matched: false, sent: false, commentReplied: false, failed: false, stateDirty: false, entry: null };
+    }
+  }
 
   const varIdx = dryRun ? rule.sentCount + dryOffset : rule.sentCount;
   const resolvedLink = resolveProductLink(rule, state.amazonDomain);
@@ -501,6 +521,7 @@ async function processSingleComment(params: {
       }
     }
 
+    memFailedCommentCooldown.delete(cooldownKey);
     recordRecentId(state, comment.id);
     rule.sentCount += 1;
     rule.lastSentAt = nowIso;
@@ -536,6 +557,7 @@ async function processSingleComment(params: {
       if (cleared) rule.lastError = null;
       return { matched: false, sent: false, commentReplied: false, failed: false, stateDirty: true, entry: null };
     }
+    memFailedCommentCooldown.set(cooldownKey, { at: Date.now(), err: msg });
     const prevErr = rule.lastError;
     entry.ok = false;
     entry.error = msg;
@@ -545,14 +567,16 @@ async function processSingleComment(params: {
 }
 
 function createPageAuthManager(kv: KVNamespace, token: string, igUserId: string, version: string): PageAuthManager {
-  const cacheKey = `${igUserId || "default"}:${token.slice(-10)}`;
+  const tokenSuffix = token.slice(-10);
+  const cacheKey = `${igUserId || "default"}:${tokenSuffix}`;
+  const kvKey = `${PAGE_AUTH_KEY}:${igUserId || "default"}`;
   let promise: Promise<PageAuth | null> | null = null;
   const fetchFresh = async (): Promise<PageAuth | null> => {
     const auth = await resolvePageMessagingAuth(token, igUserId || undefined, version).catch(() => null);
     if (auth) {
-      const cached = { ...auth, cachedAt: Date.now() };
+      const cached = { ...auth, tokenSuffix, cachedAt: Date.now() };
       memPageAuthCache.set(cacheKey, cached);
-      await kv.put(PAGE_AUTH_KEY, JSON.stringify(cached), { expirationTtl: PAGE_AUTH_TTL_SEC }).catch(() => {});
+      await kv.put(kvKey, JSON.stringify(cached), { expirationTtl: PAGE_AUTH_TTL_SEC }).catch(() => {});
     }
     return auth;
   };
@@ -565,8 +589,10 @@ function createPageAuthManager(kv: KVNamespace, token: string, igUserId: string,
       }
       if (!promise) {
         promise = (async () => {
-          const kvCached = await kv.get<{ pageId?: string; pageToken?: string; cachedAt?: number }>(PAGE_AUTH_KEY, "json").catch(() => null);
-          if (kvCached?.pageId && kvCached?.pageToken) {
+          const kvCached = await kv
+            .get<{ pageId?: string; pageToken?: string; tokenSuffix?: string; cachedAt?: number }>(kvKey, "json")
+            .catch(() => null);
+          if (kvCached?.pageId && kvCached?.pageToken && (!kvCached.tokenSuffix || kvCached.tokenSuffix === tokenSuffix)) {
             memPageAuthCache.set(cacheKey, {
               pageId: kvCached.pageId,
               pageToken: kvCached.pageToken,
@@ -697,10 +723,6 @@ export async function runWorkerPollCycle(params: {
 
       handledRuleIds.add(rule.mediaId);
       report.checkedRules += 1;
-      if (rule.lastError !== null) {
-        rule.lastError = null;
-        stateDirty = true;
-      }
 
       const res = await processRuleComments({
         kv,
@@ -843,6 +865,7 @@ export async function handleWebhookComment(params: {
   if (createdRule || out.stateDirty || out.entry) {
     state.lastPollAt = new Date().toISOString();
     if (out.entry && !out.entry.ok) state.lastError = out.entry.error ?? null;
+    else if (out.entry?.ok) state.lastError = null;
     const writes: Promise<unknown>[] = [kv.put(STATE_KEY, JSON.stringify(state))];
     if (out.entry) {
       writes.push(
@@ -861,6 +884,7 @@ export async function clearWorkerHistory(
   kv: KVNamespace,
   defaults: { brand: string; igUserId: string },
 ): Promise<WorkerAutoDmState> {
+  memFailedCommentCooldown.clear();
   const state = await loadWorkerState(kv, defaults);
   for (const rule of Object.values(state.rules)) {
     rule.sentCount = 0;
@@ -891,6 +915,7 @@ export async function syncStateFromLocal(
     repliedCommentIds?: Record<string, string>;
   },
 ): Promise<{ syncedRules: number; seededRepliedIds: number; state: WorkerAutoDmState }> {
+  memFailedCommentCooldown.clear();
   const current = await loadWorkerState(kv, defaults);
   const amazonHost = normalizeAmazonHost(payload.amazonDomain || current.amazonDomain || "www.amazon.in");
   const deletedSet = payload.clearHistory
@@ -943,12 +968,17 @@ export async function syncStateFromLocal(
     };
   }
 
-  // Keep Worker auto-discovered rules that local Content Studio hasn't synced yet (unless deleted).
-  for (const [mediaId, prev] of Object.entries(current.rules)) {
-    if (!nextRules[mediaId] && prev.autoDiscovered && !deletedSet.has(mediaId)) {
-      nextRules[mediaId] = payload.clearHistory
-        ? { ...prev, sentCount: 0, lastSentAt: null, lastError: null }
-        : prev;
+  const nextIgUserId = payload.igUserId || current.igUserId || defaults.igUserId || "";
+  const switchingAccount = Boolean(current.igUserId && nextIgUserId && current.igUserId !== nextIgUserId);
+
+  // Keep Worker auto-discovered rules that local Content Studio hasn't synced yet (unless deleted or switched accounts).
+  if (!switchingAccount) {
+    for (const [mediaId, prev] of Object.entries(current.rules)) {
+      if (!nextRules[mediaId] && prev.autoDiscovered && !deletedSet.has(mediaId)) {
+        nextRules[mediaId] = payload.clearHistory
+          ? { ...prev, sentCount: 0, lastSentAt: null, lastError: null }
+          : prev;
+      }
     }
   }
 
@@ -987,8 +1017,8 @@ export async function syncStateFromLocal(
 
   const merged: WorkerAutoDmState = {
     pollingEnabled: payload.pollingEnabled !== undefined ? Boolean(payload.pollingEnabled) : current.pollingEnabled,
-    brand: (payload.brand || current.brand || defaults.brand || "aurnecom").replace(/^@+/, ""),
-    igUserId: payload.igUserId || current.igUserId || defaults.igUserId || "",
+    brand: (payload.brand || current.brand || defaults.brand || "aureonvendor").replace(/^@+/, ""),
+    igUserId: nextIgUserId,
     amazonDomain: amazonHost,
     defaultLink: payload.defaultLink !== undefined
       ? (typeof payload.defaultLink === "string" && payload.defaultLink.trim() ? payload.defaultLink.trim() : null)

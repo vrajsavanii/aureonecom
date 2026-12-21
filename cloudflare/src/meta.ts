@@ -83,6 +83,16 @@ function parseGraphResponse(endpoint: string, res: Response, text: string): Json
   if (!res.ok || error) {
     const message = error?.error_user_msg || error?.message || text.slice(0, 200);
     const code = error?.code ? ` (${error.code}${error.error_subcode ? `/${error.error_subcode}` : ""})` : "";
+    if (error?.error_subcode === 2534041 || /disabled access to instagram direct messages/i.test(String(message))) {
+      throw new Error(
+        `Instagram: ${message}${code} — Open the Instagram mobile app on this account -> Settings and privacy -> Messages and story replies -> Message controls -> Connected tools -> turn ON "Allow access to messages".`,
+      );
+    }
+    if (/\b230\b/.test(String(error?.code ?? "")) && /pages_messaging/i.test(String(message))) {
+      throw new Error(
+        `Instagram: ${message}${code} — Add pages_messaging permission to your Meta EAA token (or connect via Instagram Login IG... token with instagram_business_manage_messages).`,
+      );
+    }
     throw new Error(`Instagram: ${message}${code}`);
   }
   return json;
@@ -305,7 +315,22 @@ export async function sendCommentPrivateReply(
     res = await graphJson(token, input.version, "me/messages", payload, "https://graph.instagram.com");
   } else {
     const auth = input.pageAuth ?? (await resolvePageMessagingAuth(token, input.igUserId, input.version));
-    res = await graphJson(auth.pageToken, input.version, `${auth.pageId}/messages`, payload, "https://graph.facebook.com");
+    try {
+      res = await graphJson(auth.pageToken, input.version, `${auth.pageId}/messages`, payload, "https://graph.facebook.com");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/\b230\b|pages_messaging/i.test(msg) && input.igUserId?.trim()) {
+        res = await graphJson(
+          auth.pageToken,
+          input.version,
+          `${encodeURIComponent(input.igUserId.trim())}/messages`,
+          payload,
+          "https://graph.facebook.com",
+        );
+      } else {
+        throw err;
+      }
+    }
   }
 
   return {

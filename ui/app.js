@@ -24,10 +24,11 @@ const VIEWS = {
   content: "viewContent",
 };
 
-/** The two things a listing produces — picked before any content is shown. */
+/** The content sections a listing produces — Images, optional Extra Prompt Shots, and Hindi DM-link Reels. */
 const TYPES = [
-  { id: "reels", label: "Reels", kind: "video", icon: "▶" },
   { id: "images", label: "Images", kind: "image", icon: "▣" },
+  { id: "extra", label: "High-Conversion Prompt (+3)", kind: "image", icon: "✦" },
+  { id: "reels", label: "Reels (Hindi DM-Link)", kind: "video", icon: "▶" },
 ];
 
 async function api(path, init) {
@@ -61,8 +62,11 @@ function extractAsin(raw) {
   return exact ? exact[1].toUpperCase() : "";
 }
 
-const DEFAULT_VIDEO_PROMPT =
-  'Create a 10s max Hindi product Reel using the auto-fetched listing details (strictly <=10 seconds, fast pacing, no filler): [0-2s Hook] Instant close-up solving a real daily problem in natural Hindi; [2-7s Demo] Show real usage, hand size context, and top 2 product benefits; [7-10s CTA] Clean hero shot ending clearly in Hindi: "प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें" ("comment anything to get the product link").';
+const DEFAULT_GALLERY_PROMPT = [
+  "High-conversion lifestyle hero: show the product actively solving a real everyday problem in a bright modern Indian home, natural hand interaction, clean composition with clear focal point",
+  "Conversion trust close-up: crisp macro studio angle showing durable build quality, real hand-held size scale context, and top ergonomic benefits with minimal bold callouts",
+  "Ready-to-buy upgrade shot: aesthetic flat-lay with daily essentials under warm natural light showing effortless daily convenience and clear value contrast",
+].join("\n");
 const runAsinKey = (run) =>
   extractAsin(run?.asin) ||
   extractAsin(run?.item) ||
@@ -87,9 +91,10 @@ function reelFilesOf(run = currentRun()) {
   return [...source].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
 }
 
-/** Newest-first order of one separated type (Carousels=images, Reels=videos) for one generation. */
+/** Filtered view of one generation (all images, high-conversion prompt shots, or reels). */
 function filesOf(typeId, run = currentRun()) {
   if (typeId === "reels") return reelFilesOf(run);
+  if (typeId === "extra") return carouselFilesOf(run).filter((f) => f.source === "prompt");
   if (typeId === "images") return carouselFilesOf(run);
   return [];
 }
@@ -156,9 +161,45 @@ function renderState() {
   $("closeBrowser").disabled = !state.browser.open;
 
   if (!settingsDirty) {
-    $("fVideoFormats").value = (state.videoFormats ?? []).join(", ");
-    if ($("fVideoPrompt")) $("fVideoPrompt").value = state.videoPrompt ?? DEFAULT_VIDEO_PROMPT;
+    if ($("fGalleryCount")) $("fGalleryCount").value = String(state.galleryImageCount ?? 0);
+    if ($("fGalleryPrompt")) $("fGalleryPrompt").value = state.galleryPrompt ?? state.defaultGalleryPrompt ?? DEFAULT_GALLERY_PROMPT;
+    if ($("fVideoFormats")) $("fVideoFormats").value = Array.isArray(state.videoFormats) ? state.videoFormats.join(", ") : "";
+    if ($("fVideoPrompt")) $("fVideoPrompt").value = state.videoPrompt ?? state.defaultVideoPrompt ?? "";
+    if ($("fReelOverlayEnabled")) $("fReelOverlayEnabled").checked = state.reelCtaOverlayEnabled !== false;
+    if ($("fReelOverlayText")) $("fReelOverlayText").value = state.reelCtaOverlayText ?? state.defaultReelCtaOverlay ?? 'Comment "DM" for Link';
     renderFields();
+  }
+  const homePromptEl = $("homeGalleryPrompt");
+  if (homePromptEl && document.activeElement !== homePromptEl && !homePromptEl.dataset.dirty) {
+    homePromptEl.value = state.galleryPrompt ?? state.defaultGalleryPrompt ?? DEFAULT_GALLERY_PROMPT;
+  }
+  const homeCountEl = $("galleryCountSel");
+  if (homeCountEl && document.activeElement !== homeCountEl && !homeCountEl.dataset.dirty) {
+    homeCountEl.value = String(state.galleryImageCount ?? 0);
+  }
+  const homeVideoPromptEl = $("homeVideoPrompt");
+  if (homeVideoPromptEl && document.activeElement !== homeVideoPromptEl && !homeVideoPromptEl.dataset.dirty) {
+    homeVideoPromptEl.value = state.videoPrompt ?? state.defaultVideoPrompt ?? "";
+  }
+  const homeReelOverlayEnabledEl = $("homeReelOverlayEnabled");
+  if (homeReelOverlayEnabledEl && !homeReelOverlayEnabledEl.dataset.dirty) {
+    homeReelOverlayEnabledEl.checked = state.reelCtaOverlayEnabled !== false;
+  }
+  const homeReelOverlayTextEl = $("homeReelOverlayText");
+  if (homeReelOverlayTextEl && document.activeElement !== homeReelOverlayTextEl && !homeReelOverlayTextEl.dataset.dirty) {
+    homeReelOverlayTextEl.value = state.reelCtaOverlayText ?? state.defaultReelCtaOverlay ?? 'Comment "DM" for Link';
+  }
+  const homeVideoSel = $("videoPresetSel");
+  if (homeVideoSel && document.activeElement !== homeVideoSel && !homeVideoSel.dataset.dirty) {
+    const fmts = Array.isArray(state.videoFormats) ? state.videoFormats : [];
+    const val = fmts.length > 0 ? fmts.join(", ") : "Talking UGC, Talking UGC, Listing Video";
+    if (![...homeVideoSel.options].some((o) => o.value === val)) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = `${fmts.length} reel${fmts.length === 1 ? "" : "s"} (${val})`;
+      homeVideoSel.appendChild(opt);
+    }
+    homeVideoSel.value = val;
   }
 
   renderStart();
@@ -182,7 +223,13 @@ function verificationChipState(run) {
   const v = run?.verification;
   if (!v) return null;
   if (v.complete) {
-    return { cls: "ok", text: `Verified ✓ (${v.carouselsSaved} imgs · ${v.reelsSaved} reels)` };
+    const split =
+      typeof v.extraCarousels === "number" && v.extraCarousels > 0 && typeof v.defaultCarousels === "number"
+        ? ` (${v.defaultCarousels} default + ${v.extraCarousels} prompt${v.reelsSaved > 0 ? ` · ${v.reelsSaved} reels` : ""})`
+        : v.reelsSaved > 0
+          ? ` (${v.carouselsSaved} imgs · ${v.reelsSaved} reels)`
+          : ` (${v.carouselsSaved} imgs)`;
+    return { cls: "ok", text: `Verified ✓${split}` };
   }
   const summary = Array.isArray(v.reasons) && v.reasons.length ? v.reasons.join(", ") : "incomplete assets";
   return { cls: "warn", text: `Incomplete · ${summary}` };
@@ -282,9 +329,13 @@ async function verifyAndCompleteAll(btn) {
 function renderStart() {
   if (state) {
     const country = state.site?.country || "IN";
-    const reels = (state.videoFormats ?? []).length;
+    const extraCount = Number(state.galleryImageCount ?? 0);
+    const videoCount = Array.isArray(state.videoFormats) ? state.videoFormats.length : 0;
     const conc = state.concurrency || 5;
-    $("studioSummary").textContent = `Amazon ${country} · 1 image set + ${reels} reel${reels === 1 ? "" : "s"} · up to ${conc} parallel`;
+    $("studioSummary").textContent =
+      extraCount > 0
+        ? `Amazon ${country} · Default + ${extraCount} prompt image${extraCount === 1 ? "" : "s"} + ${videoCount} Hindi reel${videoCount === 1 ? "" : "s"} · up to ${conc} parallel`
+        : `Amazon ${country} · Default images + ${videoCount} Hindi reel${videoCount === 1 ? "" : "s"} · up to ${conc} parallel`;
     const concSel = $("concurrencySel");
     if (concSel && document.activeElement !== concSel && String(conc) !== concSel.value) {
       concSel.value = String(conc);
@@ -614,10 +665,15 @@ function renderHistory() {
       genLine.textContent = `Generation #${genNum} · ${formatGenLabel(gen)}`;
       const mediaLine = document.createElement("span");
       mediaLine.className = "ameta";
-      mediaLine.textContent = [
-        images.length ? `${images.length} carousel img${images.length === 1 ? "" : "s"}` : "",
-        reels.length ? `${reels.length} reel${reels.length === 1 ? "" : "s"}` : "",
-      ]
+      const extraCnt = images.filter((f) => f.source === "prompt").length;
+      const defCnt = images.length - extraCnt;
+      const imgLabel =
+        images.length === 0
+          ? ""
+          : extraCnt > 0
+            ? `${images.length} imgs (${defCnt} default + ${extraCnt} prompt)`
+            : `${images.length} carousel img${images.length === 1 ? "" : "s"}`;
+      mediaLine.textContent = [imgLabel, reels.length ? `${reels.length} reel${reels.length === 1 ? "" : "s"}` : ""]
         .filter(Boolean)
         .join(" · ");
       body.append(name, genLine, mediaLine);
@@ -663,10 +719,12 @@ function renderTypes() {
   if (typeDelBtn) {
     typeDelBtn.onclick = () => deleteRunOrAsin({ runId: run.id, btn: typeDelBtn, onDone: openHistory });
   }
-  const images = carouselFilesOf(run).length;
+  const allImages = carouselFilesOf(run);
+  const extraCount = allImages.filter((f) => f.source === "prompt").length;
+  const images = allImages.length;
   const reels = reelFilesOf(run).length;
   $("tMeta").textContent = [
-    images ? `${images} carousel images` : "",
+    images ? (extraCount > 0 ? `${images} images (${images - extraCount} default + ${extraCount} prompt)` : `${images} carousel images`) : "",
     reels ? `${reels} reels` : "",
     run.generationId ? `gen ${run.generationId}` : "",
   ]
@@ -678,6 +736,7 @@ function renderTypes() {
 
   for (const type of TYPES) {
     const items = filesOf(type.id, run);
+    if ((type.id === "extra" || type.id === "reels") && items.length === 0) continue;
 
     const card = document.createElement("button");
     card.type = "button";
@@ -756,10 +815,13 @@ function openContent(typeId) {
 function renderContent() {
   const type = TYPES.find((t) => t.id === currentType);
   const items = filesOf(currentType);
+  const run = currentRun();
   if (!type) return;
 
   $("cTitle").textContent = `${type.label} · ${items.length}`;
-  $("cMeta").textContent = `${selection.order.length} selected · ${fmtTime(currentRun()?.savedAt)}`;
+  const extraCount = items.filter((f) => f.source === "prompt").length;
+  const splitNote = extraCount > 0 && currentType === "images" ? ` (${items.length - extraCount} default + ${extraCount} prompt)` : "";
+  $("cMeta").textContent = `${selection.order.length} selected${splitNote} · ${fmtTime(run?.savedAt)}`;
   $("cHint").textContent =
     currentType === "reels" ? "Drag to set the reel order" : "Drag to set the image order";
   $("sendToPosts").textContent =
@@ -853,6 +915,14 @@ function renderStrip(items) {
   });
 }
 
+function appendTileSourceBadge(tile, file) {
+  if (file.source !== "prompt" && file.source !== "default") return;
+  const badge = document.createElement("span");
+  badge.className = `src-badge${file.source === "prompt" ? " prompt" : ""}`;
+  badge.textContent = file.source === "prompt" ? "★ Prompt" : "Default";
+  tile.appendChild(badge);
+}
+
 function renderGrid(items) {
   const grid = $("grid");
   grid.textContent = "";
@@ -866,6 +936,7 @@ function renderGrid(items) {
     tile.className = `tile${on ? " on" : ""}${file.kind === "video" ? " video" : ""}`;
     tile.title = on ? "Click to remove" : "Click to select";
     tile.append(thumbEl(file));
+    appendTileSourceBadge(tile, file);
 
     const check = document.createElement("span");
     check.className = "check";
@@ -1099,10 +1170,26 @@ $("genForm").addEventListener("submit", async (event) => {
   try {
     dismissed = items.length > 1 || wasRunning;
     const autoVerify = $("autoVerifyCheck") ? $("autoVerifyCheck").checked : true;
+    const galleryPrompt = $("homeGalleryPrompt")?.value?.trim() || "";
+    const rawCount = $("galleryCountSel")?.value;
+    const galleryImageCount = rawCount !== undefined && rawCount !== "" ? Number(rawCount) : undefined;
+    const videoPrompt = $("homeVideoPrompt")?.value?.trim() || "";
+    const videoFormats = $("videoPresetSel")?.value || "";
+    const reelCtaOverlayEnabled = $("homeReelOverlayEnabled") ? $("homeReelOverlayEnabled").checked : undefined;
+    const reelCtaOverlayText = $("homeReelOverlayText")?.value?.trim();
     await api("/api/run", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ items, autoVerify }),
+      body: JSON.stringify({
+        items,
+        autoVerify,
+        ...(galleryPrompt ? { galleryPrompt } : {}),
+        ...(typeof galleryImageCount === "number" && Number.isFinite(galleryImageCount) ? { galleryImageCount } : {}),
+        ...(videoPrompt ? { videoPrompt } : {}),
+        ...(videoFormats ? { videoFormats } : {}),
+        ...(typeof reelCtaOverlayEnabled === "boolean" ? { reelCtaOverlayEnabled } : {}),
+        ...(typeof reelCtaOverlayText === "string" ? { reelCtaOverlayText } : {}),
+      }),
     });
     $("asin").value = "";
   } catch (err) {
@@ -1127,6 +1214,53 @@ $("concurrencySel")?.addEventListener("change", async () => {
 
 $("verifyAllBtn")?.addEventListener("click", () => verifyAndCompleteAll($("verifyAllBtn")));
 
+$("homeGalleryPrompt")?.addEventListener("input", () => {
+  if ($("homeGalleryPrompt")) $("homeGalleryPrompt").dataset.dirty = "1";
+});
+$("galleryCountSel")?.addEventListener("change", () => {
+  if ($("galleryCountSel")) $("galleryCountSel").dataset.dirty = "1";
+});
+$("resetHomeGalleryPrompt")?.addEventListener("click", () => {
+  if ($("homeGalleryPrompt")) {
+    $("homeGalleryPrompt").value = state?.defaultGalleryPrompt ?? DEFAULT_GALLERY_PROMPT;
+    $("homeGalleryPrompt").dataset.dirty = "1";
+  }
+  if ($("galleryCountSel")) {
+    $("galleryCountSel").value = "0";
+    $("galleryCountSel").dataset.dirty = "1";
+  }
+});
+$("homeVideoPrompt")?.addEventListener("input", () => {
+  if ($("homeVideoPrompt")) $("homeVideoPrompt").dataset.dirty = "1";
+});
+$("homeReelOverlayEnabled")?.addEventListener("change", () => {
+  if ($("homeReelOverlayEnabled")) $("homeReelOverlayEnabled").dataset.dirty = "1";
+});
+$("homeReelOverlayText")?.addEventListener("input", () => {
+  if ($("homeReelOverlayText")) $("homeReelOverlayText").dataset.dirty = "1";
+});
+$("videoPresetSel")?.addEventListener("change", () => {
+  if ($("videoPresetSel")) $("videoPresetSel").dataset.dirty = "1";
+});
+$("resetHomeVideoPrompt")?.addEventListener("click", () => {
+  if ($("homeVideoPrompt")) {
+    $("homeVideoPrompt").value = state?.defaultVideoPrompt ?? state?.videoPrompt ?? "";
+    $("homeVideoPrompt").dataset.dirty = "1";
+  }
+  if ($("homeReelOverlayEnabled")) {
+    $("homeReelOverlayEnabled").checked = true;
+    $("homeReelOverlayEnabled").dataset.dirty = "1";
+  }
+  if ($("homeReelOverlayText")) {
+    $("homeReelOverlayText").value = state?.defaultReelCtaOverlay ?? 'Comment "DM" for Link';
+    $("homeReelOverlayText").dataset.dirty = "1";
+  }
+  if ($("videoPresetSel")) {
+    $("videoPresetSel").value = "Talking UGC, Talking UGC, Listing Video";
+    $("videoPresetSel").dataset.dirty = "1";
+  }
+});
+
 $("batchStartBtn")?.addEventListener("click", async () => {
   const raw = $("batchAsins").value.trim();
   if (!raw) {
@@ -1139,10 +1273,27 @@ $("batchStartBtn")?.addEventListener("click", async () => {
     dismissed = true;
     const concurrency = Number($("concurrencySel")?.value || 5);
     const autoVerify = $("autoVerifyCheck") ? $("autoVerifyCheck").checked : true;
+    const galleryPrompt = $("homeGalleryPrompt")?.value?.trim() || "";
+    const rawCount = $("galleryCountSel")?.value;
+    const galleryImageCount = rawCount !== undefined && rawCount !== "" ? Number(rawCount) : undefined;
+    const videoPrompt = $("homeVideoPrompt")?.value?.trim() || "";
+    const videoFormats = $("videoPresetSel")?.value || "";
+    const reelCtaOverlayEnabled = $("homeReelOverlayEnabled") ? $("homeReelOverlayEnabled").checked : undefined;
+    const reelCtaOverlayText = $("homeReelOverlayText")?.value?.trim();
     await api("/api/run", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ items: raw, concurrency, autoVerify }),
+      body: JSON.stringify({
+        items: raw,
+        concurrency,
+        autoVerify,
+        ...(galleryPrompt ? { galleryPrompt } : {}),
+        ...(typeof galleryImageCount === "number" && Number.isFinite(galleryImageCount) ? { galleryImageCount } : {}),
+        ...(videoPrompt ? { videoPrompt } : {}),
+        ...(videoFormats ? { videoFormats } : {}),
+        ...(typeof reelCtaOverlayEnabled === "boolean" ? { reelCtaOverlayEnabled } : {}),
+        ...(typeof reelCtaOverlayText === "string" ? { reelCtaOverlayText } : {}),
+      }),
     });
     $("batchAsins").value = "";
   } catch (err) {
@@ -1198,10 +1349,13 @@ const FIELDS = [
   ["selectors.resultMedia", "Result media", "main img | img"],
   ["selectors.readyMarker", "Ready marker", ""],
   ["selectors.downloadButton", "Download button", ""],
+  ["selectors.galleryTile", "“Gallery Image” tile", "role=button:Gallery Image"],
+  ["selectors.galleryIdeaBox", "Gallery “Describe your idea”", 'textarea[placeholder*="lifestyle" i]'],
+  ["selectors.galleryGenerateButton", "“Generate Visual” button", "role=button:Generate Visual"],
   ["selectors.videoTile", "“Video” tile", "role=button:Video"],
-  ["selectors.videoFormatOption", "Format menu option", "role=menuitem:{name}"],
-  ["selectors.videoIdeaBox", "“Describe your idea” box", 'textarea[aria-label*="idea" i]'],
-  ["selectors.videoGenerateButton", "“Generate Video” button", "role=button:Generate Video"],
+  ["selectors.videoFormatOption", "Video format option", 'text="{format}"'],
+  ["selectors.videoIdeaBox", "Video “Describe your idea”", 'textarea[aria-label*="Describe" i]'],
+  ["selectors.videoGenerateButton", "Video “Generate” button", 'button[aria-label*="Generate" i]'],
 ];
 
 function readPath(path) {
@@ -1242,8 +1396,12 @@ function fillFields() {
 function openDrawer() {
   $("drawer").hidden = false;
   $("scrim").hidden = false;
-  $("fVideoFormats").value = (state?.videoFormats ?? []).join(", ");
-  if ($("fVideoPrompt")) $("fVideoPrompt").value = state?.videoPrompt ?? DEFAULT_VIDEO_PROMPT;
+  if ($("fGalleryCount")) $("fGalleryCount").value = String(state?.galleryImageCount ?? 0);
+  if ($("fGalleryPrompt")) $("fGalleryPrompt").value = state?.galleryPrompt ?? state?.defaultGalleryPrompt ?? DEFAULT_GALLERY_PROMPT;
+  if ($("fVideoFormats")) $("fVideoFormats").value = Array.isArray(state?.videoFormats) ? state.videoFormats.join(", ") : "Talking UGC, Talking UGC, Listing Video";
+  if ($("fVideoPrompt")) $("fVideoPrompt").value = state?.videoPrompt ?? state?.defaultVideoPrompt ?? "";
+  if ($("fReelOverlayEnabled")) $("fReelOverlayEnabled").checked = state?.reelCtaOverlayEnabled !== false;
+  if ($("fReelOverlayText")) $("fReelOverlayText").value = state?.reelCtaOverlayText ?? state?.defaultReelCtaOverlay ?? 'Comment "DM" for Link';
   fillFields();
   void refreshMobileRemoteStatus();
 }
@@ -1293,10 +1451,34 @@ function closeDrawer() {
 $("openSettings").addEventListener("click", openDrawer);
 $("closeSettings").addEventListener("click", closeDrawer);
 $("scrim").addEventListener("click", closeDrawer);
-$("fVideoFormats").addEventListener("input", () => {
+$("fGalleryCount")?.addEventListener("change", () => {
+  settingsDirty = true;
+});
+$("fGalleryPrompt")?.addEventListener("input", () => {
+  settingsDirty = true;
+});
+$("resetCfgGalleryPrompt")?.addEventListener("click", () => {
+  if ($("fGalleryCount")) $("fGalleryCount").value = "0";
+  if ($("fGalleryPrompt")) $("fGalleryPrompt").value = state?.defaultGalleryPrompt ?? DEFAULT_GALLERY_PROMPT;
+  settingsDirty = true;
+});
+$("fVideoFormats")?.addEventListener("input", () => {
   settingsDirty = true;
 });
 $("fVideoPrompt")?.addEventListener("input", () => {
+  settingsDirty = true;
+});
+$("fReelOverlayEnabled")?.addEventListener("change", () => {
+  settingsDirty = true;
+});
+$("fReelOverlayText")?.addEventListener("input", () => {
+  settingsDirty = true;
+});
+$("resetCfgVideoPrompt")?.addEventListener("click", () => {
+  if ($("fVideoFormats")) $("fVideoFormats").value = "Talking UGC, Talking UGC, Listing Video";
+  if ($("fVideoPrompt")) $("fVideoPrompt").value = state?.defaultVideoPrompt ?? state?.videoPrompt ?? "";
+  if ($("fReelOverlayEnabled")) $("fReelOverlayEnabled").checked = true;
+  if ($("fReelOverlayText")) $("fReelOverlayText").value = state?.defaultReelCtaOverlay ?? 'Comment "DM" for Link';
   settingsDirty = true;
 });
 
@@ -1334,12 +1516,22 @@ $("saveCfg").addEventListener("click", async () => {
       body: JSON.stringify({
         url,
         country,
-        videoFormats: $("fVideoFormats").value,
-        videoPrompt: $("fVideoPrompt")?.value ?? DEFAULT_VIDEO_PROMPT,
+        galleryImageCount: Number($("fGalleryCount")?.value ?? 0),
+        galleryPrompt: $("fGalleryPrompt")?.value ?? state?.defaultGalleryPrompt ?? DEFAULT_GALLERY_PROMPT,
+        videoFormats: $("fVideoFormats")?.value ?? "",
+        videoPrompt: $("fVideoPrompt")?.value ?? state?.defaultVideoPrompt ?? "",
+        reelCtaOverlayEnabled: $("fReelOverlayEnabled") ? $("fReelOverlayEnabled").checked : true,
+        reelCtaOverlayText: $("fReelOverlayText")?.value?.trim() ?? state?.defaultReelCtaOverlay ?? 'Comment "DM" for Link',
         selectors,
       }),
     });
     settingsDirty = false;
+    if ($("homeGalleryPrompt")) delete $("homeGalleryPrompt").dataset.dirty;
+    if ($("galleryCountSel")) delete $("galleryCountSel").dataset.dirty;
+    if ($("homeVideoPrompt")) delete $("homeVideoPrompt").dataset.dirty;
+    if ($("homeReelOverlayEnabled")) delete $("homeReelOverlayEnabled").dataset.dirty;
+    if ($("homeReelOverlayText")) delete $("homeReelOverlayText").dataset.dirty;
+    if ($("videoPresetSel")) delete $("videoPresetSel").dataset.dirty;
     firstState = true;
     renderState();
     closeDrawer();
@@ -1350,7 +1542,73 @@ $("saveCfg").addEventListener("click", async () => {
 
 // ------------------------------------------------------------------ instagram + posts
 
-let ig = { connected: false, username: null, igUserId: null, brand: "aurnecom", error: null };
+let ig = { connected: false, username: null, igUserId: null, brand: "aurnecom", error: null, fbPage: null };
+const PUBLISH_TARGETS_KEY = "studio_publish_targets_v1";
+const BATCH_TARGETS_KEY = "studio_batch_targets_v1";
+
+function targetsListFromValue(val) {
+  if (val === "both") return ["instagram", "facebook"];
+  if (val === "facebook") return ["facebook"];
+  return ["instagram"];
+}
+
+function getSelectedTargets(selectEl) {
+  if (!selectEl || selectEl.hidden || !ig.fbPage?.linkedPage) return ["instagram"];
+  return targetsListFromValue(selectEl.value);
+}
+
+function syncTargetSelectors() {
+  const fb = ig.fbPage || null;
+  const linked = fb?.linkedPage || null;
+  const applySelect = (sel, storageKey) => {
+    if (!sel) return;
+    let saved = null;
+    try {
+      saved = localStorage.getItem(storageKey);
+    } catch {}
+    if (!ig.connected || !linked) {
+      sel.value = "instagram";
+      sel.hidden = true;
+      return;
+    }
+    sel.hidden = false;
+    sel.value = saved && ["instagram", "both", "facebook"].includes(saved) ? saved : fb.ready ? "both" : "instagram";
+  };
+  applySelect($("publishTargetsSel"), PUBLISH_TARGETS_KEY);
+  applySelect($("batchTargetsSel"), BATCH_TARGETS_KEY);
+
+  const banner = $("fbCapBanner");
+  if (banner) {
+    if (!ig.connected || !linked) {
+      banner.hidden = true;
+      banner.textContent = "";
+      banner.style.color = "";
+    } else if (fb.ready) {
+      banner.hidden = false;
+      banner.style.color = "";
+      banner.textContent = `Linked Facebook Page: ${linked.pageName} (${linked.pageId}) ✓ Ready for Carousel & Reel`;
+    } else {
+      banner.hidden = false;
+      banner.style.color = "#fbbf24";
+      const missingText = Array.isArray(fb.missing) && fb.missing.length ? fb.missing.join(", ") : "pages_manage_posts";
+      banner.textContent = `Linked Facebook Page: ${linked.pageName} (${linked.pageId}) — token missing ${missingText} (Instagram works; in Meta App Dashboard add "Manage everything on your Page" -> ${missingText}, use Development Mode or App Review, and reconnect token)`;
+    }
+  }
+
+  const batchNote = $("fbPageStatusNote");
+  if (batchNote) {
+    if (!ig.connected || !linked) {
+      batchNote.hidden = true;
+      batchNote.textContent = "";
+    } else if (fb.ready) {
+      batchNote.hidden = false;
+      batchNote.textContent = `FB: ${linked.pageName} ✓`;
+    } else {
+      batchNote.hidden = false;
+      batchNote.textContent = `FB: ${linked.pageName} (needs pages_manage_posts)`;
+    }
+  }
+}
 let postRunId = null;
 let postMode = "carousel"; // "carousel" | "reel"
 let postOrder = [];
@@ -1387,11 +1645,18 @@ async function loadIg(refresh = false) {
 function renderIg() {
   if (!$("igDot")) return;
   $("igDot").className = `igdot${ig.connected ? " ok" : ""}`;
-  $("igWho").textContent = ig.connected ? `@${ig.username}` : "Instagram";
+  $("igWho").textContent =
+    ig.connected && ig.fbPage?.linkedPage
+      ? `@${ig.username} · FB: ${ig.fbPage.linkedPage.pageName}`
+      : ig.connected
+        ? `@${ig.username}`
+        : "Instagram";
   $("igErr").hidden = ig.connected || !ig.error;
   $("igErr").textContent = ig.connected ? "" : ig.error || "";
   $("igToggle").textContent = ig.connected ? "Change account" : "Connect account";
   $("igId").placeholder = ig.igUserId ? `IG id · ${ig.igUserId}` : "IG user id (optional)";
+  syncTargetSelectors();
+  updateBatchControls();
   updatePublishButton();
 }
 
@@ -1401,14 +1666,27 @@ function updatePublishButton() {
   const hasMedia = postMode === "reel" ? Boolean(postReel) : postOrder.length > 0;
   const hasCaption = Boolean($("caption").value.trim());
   const busyHere = isJobPublishing();
+  const targets = getSelectedTargets($("publishTargetsSel"));
+  const hasFb = targets.includes("facebook");
+  const hasIg = targets.includes("instagram");
+  const fbName = ig.fbPage?.linkedPage?.pageName || "FB Page";
+  const destLabel = hasIg && hasFb ? `IG + FB (${fbName})` : hasFb ? `Facebook (${fbName})` : "Instagram";
   if (postMode === "reel") {
-    button.textContent = busyHere ? "Publishing Reel…" : "Publish Reel to Instagram";
+    button.textContent = busyHere ? "Publishing Reel…" : `Publish Reel to ${destLabel}`;
   } else if (activeMusic.source !== "none" && activeMusic.delivery === "slideshow_reel") {
-    button.textContent = busyHere ? "Publishing Slideshow Reel…" : "Publish Musical Slideshow Reel";
+    button.textContent = busyHere
+      ? "Publishing Slideshow Reel…"
+      : hasFb
+        ? `Publish Musical Slideshow Reel (${destLabel})`
+        : "Publish Musical Slideshow Reel";
   } else if (activeMusic.source !== "none") {
-    button.textContent = busyHere ? "Publishing Musical Carousel…" : "Publish Carousel + Song";
+    button.textContent = busyHere
+      ? "Publishing Musical Carousel…"
+      : hasFb
+        ? `Publish Carousel + Song (${destLabel})`
+        : "Publish Carousel + Song";
   } else {
-    button.textContent = busyHere ? "Publishing Carousel…" : "Publish Carousel to Instagram";
+    button.textContent = busyHere ? "Publishing Carousel…" : `Publish Carousel to ${destLabel}`;
   }
   button.disabled = !ig.connected || busyHere || !hasMedia || !hasCaption;
 
@@ -1770,14 +2048,17 @@ function renderComposer() {
   if (compDel) {
     compDel.onclick = () => deleteRunOrAsin({ runId: run.id, btn: compDel });
   }
+  const extraPostCount = images.filter((f) => f.source === "prompt").length;
   $("composerMeta").textContent =
     postMode === "reel"
-      ? `${videos.length} reel${videos.length === 1 ? "" : "s"} mapped from generated videos`
-      : `${images.length} carousel image${images.length === 1 ? "" : "s"} · ${postOrder.length}/10 selected`;
+      ? `${videos.length} reel${videos.length === 1 ? "" : "s"} mapped from videos`
+      : extraPostCount > 0
+        ? `${images.length} images (${images.length - extraPostCount} default + ${extraPostCount} ★ prompt) · ${postOrder.length}/10 selected`
+        : `${images.length} carousel image${images.length === 1 ? "" : "s"} · ${postOrder.length}/10 selected`;
   $("carouselCount").textContent = `${postOrder.length} / 10 carousel images · drag cards to reorder or drop image tiles here`;
 
   if (postMode === "reel") {
-    renderReelStage(videos);
+    renderReelStage(videos, run);
   } else {
     renderPostStrip(images);
     renderPostGrid(images);
@@ -1791,15 +2072,23 @@ function renderComposer() {
   renderIg();
 }
 
-function renderReelStage(videos) {
+function renderReelStage(videos, run = runs.find((item) => item.id === postRunId)) {
   const playerWrap = $("reelPlayerWrap");
   playerWrap.textContent = "";
   const active = videos.find((v) => v.name === postReel) ?? videos[0] ?? null;
   postReel = active?.name ?? null;
+  const withCacheBust = (url) => {
+    if (!url || !run?.reelCtaOverlayUpdatedAt) return url;
+    const sep = url.includes("?") ? "&" : "?";
+    return `${url}${sep}v=${encodeURIComponent(String(run.reelCtaOverlayUpdatedAt))}`;
+  };
+  const overlayMap = run?.reelCtaOverlayFiles && typeof run.reelCtaOverlayFiles === "object" ? run.reelCtaOverlayFiles : {};
+  const activeOverlayText =
+    (active && overlayMap[active.name]) || (run?.reelCtaOverlayApplied && Object.keys(overlayMap).length === 0 ? run.reelCtaOverlayText : "") || "";
 
   if (active) {
     const video = document.createElement("video");
-    video.src = active.url;
+    video.src = withCacheBust(active.url);
     video.controls = true;
     video.playsInline = true;
     video.preload = "metadata";
@@ -1811,6 +2100,19 @@ function renderReelStage(videos) {
     playerWrap.appendChild(empty);
   }
 
+  const overlayInput = $("postReelOverlayText");
+  if (overlayInput && document.activeElement !== overlayInput && !overlayInput.dataset.dirty) {
+    overlayInput.value = activeOverlayText || run?.reelCtaOverlayText || state?.reelCtaOverlayText || state?.defaultReelCtaOverlay || 'Comment "DM" for Link';
+  }
+  const overlayStatus = $("reelOverlayStatus");
+  if (overlayStatus) {
+    overlayStatus.textContent = activeOverlayText ? `Applied: ${activeOverlayText}` : "Not applied to this Reel yet";
+    overlayStatus.style.color = activeOverlayText ? "var(--ok, #22c55e)" : "";
+  }
+  if ($("applyReelOverlayOneBtn")) $("applyReelOverlayOneBtn").disabled = !active;
+  if ($("applyReelOverlayAllBtn")) $("applyReelOverlayAllBtn").disabled = videos.length === 0;
+  if ($("removeReelOverlayBtn")) $("removeReelOverlayBtn").disabled = !active || !activeOverlayText;
+
   const picker = $("reelPicker");
   picker.textContent = "";
   videos.forEach((file, idx) => {
@@ -1820,7 +2122,7 @@ function renderReelStage(videos) {
 
     const thumb = document.createElement("div");
     thumb.className = "rthumb";
-    thumb.appendChild(thumbEl(file));
+    thumb.appendChild(thumbEl({ ...file, url: withCacheBust(file.url) }));
 
     const meta = document.createElement("div");
     meta.className = "pmeta";
@@ -1829,18 +2131,64 @@ function renderReelStage(videos) {
     title.textContent = `Reel ${idx + 1} · ${file.name}`;
     const sub = document.createElement("span");
     sub.className = "pcount";
-    sub.textContent = `${(file.size / (1024 * 1024)).toFixed(1)} MB · Ready for Instagram Reels`;
+    const badgeText = overlayMap[file.name] || (run?.reelCtaOverlayApplied && Object.keys(overlayMap).length === 0 ? run.reelCtaOverlayText : "");
+    sub.textContent = `${(file.size / (1024 * 1024)).toFixed(1)} MB · ${badgeText ? `CTA: ${badgeText}` : "No overlay"}`;
     meta.append(title, sub);
 
     btn.append(thumb, meta);
     btn.addEventListener("click", () => {
       postReel = file.name;
+      if ($("postReelOverlayText")) delete $("postReelOverlayText").dataset.dirty;
       savePostDraft();
       renderComposer();
     });
     picker.appendChild(btn);
   });
 }
+
+async function applyPostReelOverlay({ scope = "one", remove = false } = {}) {
+  const run = runs.find((item) => item.id === postRunId);
+  if (!run) return;
+  const text = $("postReelOverlayText")?.value?.trim() || "";
+  if (!remove && !text) {
+    alert("Enter overlay text first.");
+    return;
+  }
+  const files = scope === "one" && postReel ? [postReel] : [];
+  const note = $("reelOverlayNote");
+  const btns = [$("applyReelOverlayOneBtn"), $("applyReelOverlayAllBtn"), $("removeReelOverlayBtn")].filter(Boolean);
+  for (const b of btns) b.disabled = true;
+  if (note) note.textContent = remove ? "Removing overlay…" : scope === "all" ? "Stamping overlay onto all Reels…" : "Stamping overlay onto Reel…";
+  try {
+    const res = await api("/api/runs/reel-overlay", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ runId: run.id, ...(files.length ? { files } : {}), text, remove }),
+    });
+    if ($("postReelOverlayText")) delete $("postReelOverlayText").dataset.dirty;
+    await loadResults();
+    renderComposer();
+    if (note) {
+      note.textContent = res.failed?.length
+        ? `Updated ${res.stamped?.length ?? 0} reel(s), failed: ${res.failed.join(", ")}`
+        : remove
+          ? `Removed overlay from ${res.stamped?.length ?? 0} reel(s).`
+          : `Overlay "${text}" applied to ${res.stamped?.length ?? 0} reel(s).`;
+    }
+  } catch (err) {
+    if (note) note.textContent = `Overlay error: ${err.message}`;
+    alert(`Could not update Reel overlay:\n\n${err.message}`);
+  } finally {
+    renderComposer();
+  }
+}
+
+$("postReelOverlayText")?.addEventListener("input", () => {
+  if ($("postReelOverlayText")) $("postReelOverlayText").dataset.dirty = "1";
+});
+$("applyReelOverlayOneBtn")?.addEventListener("click", () => void applyPostReelOverlay({ scope: "one" }));
+$("applyReelOverlayAllBtn")?.addEventListener("click", () => void applyPostReelOverlay({ scope: "all" }));
+$("removeReelOverlayBtn")?.addEventListener("click", () => void applyPostReelOverlay({ scope: "one", remove: true }));
 
 function renderPublishedHistory(run) {
   const box = $("pubHistory");
@@ -1850,7 +2198,7 @@ function renderPublishedHistory(run) {
   if (list.length === 0) return;
 
   const heading = document.createElement("h4");
-  heading.textContent = "Published to Instagram";
+  heading.textContent = list.some((e) => e.fbPostId || (e.platforms ?? []).includes("facebook")) ? "Published" : "Published to Instagram";
   box.appendChild(heading);
 
   for (const entry of list.slice(0, 5)) {
@@ -1861,21 +2209,36 @@ function renderPublishedHistory(run) {
     badge.className = "chip ok";
     badge.textContent = entry.mode === "reel" ? "Reel" : `Carousel (${entry.files?.length ?? 0})`;
 
+    const platforms = Array.isArray(entry.platforms) && entry.platforms.length > 0 ? entry.platforms : ["instagram"];
     const info = document.createElement("span");
     info.className = "muted";
     const musicNote = entry.musicTitle ? ` · 🎵 ${entry.musicTitle}` : "";
-    info.textContent = `@${entry.username} · ${fmtTime(entry.publishedAt)}${musicNote}`;
+    const targetParts = [];
+    if (platforms.includes("instagram")) targetParts.push(`@${entry.username}`);
+    if (platforms.includes("facebook")) targetParts.push(`FB:${entry.fbPageName || "Page"}`);
+    if (entry.fbError && !entry.fbPostId) targetParts.push(`FB skipped: ${entry.fbError}`);
+    info.textContent = `${targetParts.join(" + ") || `@${entry.username}`} · ${fmtTime(entry.publishedAt)}${musicNote}`;
 
     row.append(badge, info);
-    if (entry.permalink) {
+    const hasDistinctFb = Boolean(entry.fbPermalink && entry.fbPermalink !== entry.permalink);
+    const igHref = platforms.includes("instagram") ? entry.permalink : null;
+    if (igHref) {
       const link = document.createElement("a");
-      link.href = entry.permalink;
+      link.href = igHref;
       link.target = "_blank";
       link.rel = "noreferrer";
-      link.textContent = "Open on Instagram ↗";
+      link.textContent = hasDistinctFb ? "Open IG ↗" : "Open on Instagram ↗";
       row.appendChild(link);
     }
-    if (entry.mode === "reel" && entry.mediaId) {
+    if (entry.fbPermalink && (hasDistinctFb || !platforms.includes("instagram"))) {
+      const fbLink = document.createElement("a");
+      fbLink.href = entry.fbPermalink;
+      fbLink.target = "_blank";
+      fbLink.rel = "noreferrer";
+      fbLink.textContent = "Open FB ↗";
+      row.appendChild(fbLink);
+    }
+    if (entry.mode === "reel" && entry.mediaId && platforms.includes("instagram")) {
       const dmShortcut = document.createElement("button");
       dmShortcut.type = "button";
       dmShortcut.className = "btn link small";
@@ -2071,6 +2434,7 @@ function renderPostGrid(items) {
     tile.className = `tile${on ? " on" : ""}${file.kind === "video" ? " video" : ""}`;
     tile.title = on ? "Click to remove, or drag into carousel strip" : "Click or drag into carousel strip";
     tile.append(thumbEl(file));
+    appendTileSourceBadge(tile, file);
 
     const check = document.createElement("span");
     check.className = "check";
@@ -2354,9 +2718,13 @@ function renderPublishQueue() {
 
     const stage = document.createElement("span");
     stage.className = "muted";
-    stage.textContent = job.stage || job.error || "";
+    stage.textContent = [job.stage || job.error || "", job.fbError && job.phase === "done" ? `FB: ${job.fbError}` : ""]
+      .filter(Boolean)
+      .join(" · ");
 
     row.append(chip, title, stage);
+    const hasFbLink = Boolean(job.fbPermalink && job.fbPermalink !== job.permalink);
+    const hasIg = !Array.isArray(job.platforms) || job.platforms.includes("instagram");
     if (job.permalink) {
       const a = document.createElement("a");
       a.href = job.permalink;
@@ -2364,8 +2732,18 @@ function renderPublishQueue() {
       a.rel = "noreferrer";
       a.className = "btn link small";
       a.style.marginLeft = "auto";
-      a.textContent = "Open post ↗";
+      a.textContent = hasFbLink ? "Open IG ↗" : hasIg ? "Open post ↗" : "Open FB ↗";
       row.appendChild(a);
+    }
+    if (hasFbLink) {
+      const fbA = document.createElement("a");
+      fbA.href = job.fbPermalink;
+      fbA.target = "_blank";
+      fbA.rel = "noreferrer";
+      fbA.className = "btn link small";
+      if (!job.permalink) fbA.style.marginLeft = "auto";
+      fbA.textContent = "Open FB ↗";
+      row.appendChild(fbA);
     }
     list.appendChild(row);
   }
@@ -2688,13 +3066,21 @@ $("pubConcurrencySel")?.addEventListener("change", async () => {
 async function triggerBatchPublish(asinsTarget) {
   const modeVal = $("batchModeSel")?.value || "both";
   const modes = modeVal === "both" ? ["carousel", "reel"] : [modeVal];
+  const batchTargets = getSelectedTargets($("batchTargetsSel"));
   const groups = historyGroups();
   const chosenGroups =
     asinsTarget && asinsTarget.length > 0
       ? groups.filter((g) => asinsTarget.includes(g.item))
       : groups.filter((g) => {
           const pub = g.latest.published ?? [];
-          return modes.some((m) => !pub.some((p) => p.mode === m));
+          return modes.some(
+            (m) =>
+              !pub.some((p) => {
+                if (p.mode !== m) return false;
+                const pTargets = Array.isArray(p.platforms) && p.platforms.length > 0 ? p.platforms : ["instagram"];
+                return batchTargets.every((t) => pTargets.includes(t));
+              }),
+          );
         });
   const items = [];
   for (const g of chosenGroups) {
@@ -2730,6 +3116,7 @@ async function triggerBatchPublish(asinsTarget) {
       body: JSON.stringify({
         items,
         concurrency: Number($("pubConcurrencySel")?.value) || 3,
+        defaultPlatforms: batchTargets,
       }),
     });
     publishQueueState.jobs = res.allJobs ?? publishQueueState.jobs;
@@ -2746,6 +3133,18 @@ $("batchPublishSelBtn")?.addEventListener("click", () => {
 $("batchPublishReadyBtn")?.addEventListener("click", () => {
   void triggerBatchPublish(null);
 });
+$("publishTargetsSel")?.addEventListener("change", () => {
+  try {
+    localStorage.setItem(PUBLISH_TARGETS_KEY, $("publishTargetsSel").value);
+  } catch {}
+  updatePublishButton();
+});
+$("batchTargetsSel")?.addEventListener("change", () => {
+  try {
+    localStorage.setItem(BATCH_TARGETS_KEY, $("batchTargetsSel").value);
+  } catch {}
+  updateBatchControls();
+});
 
 $("publish").addEventListener("click", async () => {
   const run = runs.find((item) => item.id === postRunId);
@@ -2757,6 +3156,7 @@ $("publish").addEventListener("click", async () => {
   updatePublishButton();
   $("pubNote").textContent = "Queued in parallel pool…";
   const musicPayload = postMode === "carousel" && activeMusic.source !== "none" ? activeMusic : null;
+  const publishTargets = getSelectedTargets($("publishTargetsSel"));
   try {
     const result = await api("/api/instagram/publish", {
       method: "POST",
@@ -2767,19 +3167,38 @@ $("publish").addEventListener("click", async () => {
         files,
         caption: $("caption").value,
         asin: run.item,
+        platforms: publishTargets,
         ...(musicPayload ? { music: musicPayload } : {}),
       }),
     });
     if (postRunId === run.id) {
       const note = $("pubNote");
-      note.textContent = `Posted ${result.mode === "reel" ? "Reel" : "Carousel"} to @${result.username} ✓ `;
+      const modeLabel = result.mode === "reel" ? "Reel" : "Carousel";
+      const targets = Array.isArray(result.platforms) && result.platforms.length ? result.platforms : ["instagram"];
+      const parts = [];
+      if (targets.includes("instagram")) parts.push(`@${result.username}`);
+      if (result.fbPostId) parts.push(`FB:${result.fbPageName || "Page"}`);
+      note.textContent = `Posted ${modeLabel} to ${parts.join(" + ") || `@${result.username}`} ✓ `;
+      const hasDistinctFb = Boolean(result.fbPermalink && result.fbPermalink !== result.permalink);
       if (result.permalink) {
         const link = document.createElement("a");
         link.href = result.permalink;
         link.target = "_blank";
         link.rel = "noreferrer";
-        link.textContent = "Open the post";
+        link.textContent = hasDistinctFb ? "Open IG" : "Open the post";
         note.appendChild(link);
+      }
+      if (hasDistinctFb) {
+        if (result.permalink) note.append(" · ");
+        const fbLink = document.createElement("a");
+        fbLink.href = result.fbPermalink;
+        fbLink.target = "_blank";
+        fbLink.rel = "noreferrer";
+        fbLink.textContent = "Open FB";
+        note.appendChild(fbLink);
+      }
+      if (result.fbError && !result.fbPostId) {
+        note.append(` (FB skipped: ${result.fbError})`);
       }
     }
     await loadResults();
@@ -3019,6 +3438,7 @@ function renderAccounts() {
           body: JSON.stringify({ id: acc.id, autoLogin: acc.hasPassword }),
         });
         renderState();
+        if (state?.loginError) setAccError(state.loginError);
       } catch (err) {
         setAccError(err.message);
       } finally {
@@ -3903,16 +4323,24 @@ function renderAutoDm() {
   $("dmMeta").textContent = `${reels.length} published Reel${reels.length === 1 ? "" : "s"} · ${activeCount} Auto-DM rule${activeCount === 1 ? "" : "s"} active${archivedReels.length ? ` (${archivedReels.length} archived)` : ""}`;
   $("dmPollToggle").checked = Boolean(stateObj.pollingEnabled);
 
+  const recentAllLogs = [...(stateObj.logs ?? []), ...(cloud?.logs ?? [])].sort((a, b) =>
+    String(b.at || "").localeCompare(String(a.at || "")),
+  );
+  const latestLog = recentAllLogs[0] || null;
+  const activeDmErr = cloud?.lastError || (latestLog && !latestLog.ok ? latestLog.error : "") || "";
+
   const cloudEl = $("dmCloudStatus");
   if (cloudEl) {
     if (cloud?.configured) {
       cloudEl.hidden = false;
-      cloudEl.className = `chip ${cloud.ok && cloud.pollingEnabled ? "ok" : "warn"}`;
+      cloudEl.className = `chip ${cloud.ok && cloud.pollingEnabled && !activeDmErr ? "ok" : "warn"}`;
       const intervalMs = cloud.fastPoller?.intervalMs;
       const speedNote = cloud.fastPoller?.armed && intervalMs ? ` (~${Math.max(1, Math.round(intervalMs / 1000))}s)` : "";
       cloudEl.textContent = cloud.ok
         ? cloud.pollingEnabled
-          ? `☁️ 24/7 Cloudflare ON${speedNote} · ${cloud.activeRules}/${cloud.totalRules} rules`
+          ? activeDmErr
+            ? `☁️ 24/7 Cloudflare ON${speedNote} · Action needed · ${cloud.activeRules}/${cloud.totalRules} rules`
+            : `☁️ 24/7 Cloudflare ON${speedNote} · ${cloud.activeRules}/${cloud.totalRules} rules`
           : `☁️ Cloudflare Paused · ${cloud.activeRules}/${cloud.totalRules} rules`
         : `☁️ Cloudflare offline: ${cloud.lastError || "check worker"}`;
     } else {
@@ -3932,7 +4360,11 @@ function renderAutoDm() {
 
   const banner = $("dmCapBanner");
   const caps = autoDmData.capabilities;
-  if (caps) {
+  if (activeDmErr) {
+    banner.hidden = false;
+    banner.className = "dm-banner";
+    banner.textContent = `Auto-DM paused by Meta/Instagram error: ${activeDmErr}`;
+  } else if (caps) {
     banner.hidden = false;
     banner.className = `dm-banner${caps.ready ? " ok" : ""}`;
     banner.textContent = caps.note;

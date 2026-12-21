@@ -142,14 +142,23 @@ function summarize(item: Record<string, any>, asin: string, url: string, scraped
   };
 }
 
-/** Runs the actor for one ASIN and waits until the dataset is ready. */
+/** Runs the actor for one ASIN and waits until the dataset is ready (cache-first unless `forceRefresh: true`). */
 export async function scrapeAsin(
   asin: string,
   onStage: (text: string) => void = () => {},
   marketplace = DEFAULT_MARKET,
+  options: { forceRefresh?: boolean } = {},
 ): Promise<ScrapeRecord> {
   const id = extractAsin(asin) ?? asin.trim().toUpperCase();
   if (!/^[A-Z0-9]{10}$/.test(id)) throw new Error("Enter a 10-character Amazon ASIN");
+
+  if (!options.forceRefresh) {
+    const cached = await loadScrape(id);
+    if (cached) {
+      onStage("Loaded saved ASIN data from cache");
+      return cached;
+    }
+  }
 
   const market = (marketplace || DEFAULT_MARKET).trim().toUpperCase() || "IN";
   const countryCode = market === "UK" ? "GB" : market;

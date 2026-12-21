@@ -333,6 +333,31 @@
         background: rgba(0, 0, 0, 0.6); border: 1px solid rgba(255, 255, 255, 0.12); color: #e6e6ee;
         font-size: 10px; display: grid; place-items: center; cursor: pointer; opacity: 0; transition: 0.15s;
       }
+      .tile .src-badge {
+        position: absolute; left: 50%; transform: translateX(-50%); bottom: 8px;
+        padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 600;
+        background: rgba(14, 14, 18, 0.82); border: 1px solid rgba(255, 255, 255, 0.14);
+        color: #cbd5e1; white-space: nowrap; pointer-events: none;
+      }
+      .tile .src-badge.prompt {
+        background: rgba(124, 92, 255, 0.9); border-color: rgba(196, 181, 253, 0.55); color: #fff;
+      }
+      .gallery-prompt-card {
+        margin-top: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px;
+        background: var(--surface); display: grid; gap: 8px;
+      }
+      .gallery-prompt-head {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+        font-size: 13px;
+      }
+      .gallery-prompt-head select {
+        padding: 5px 9px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line);
+        color: var(--text); font: inherit; font-size: 12.5px;
+      }
+      .gallery-prompt-card textarea, .dbody textarea {
+        width: 100%; min-height: 76px; resize: vertical; font: inherit; font-size: 12.5px; line-height: 1.45;
+        padding: 9px 11px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--line); color: var(--text);
+      }
       .tile .del-tile {
         position: absolute; right: 7px; bottom: 7px; width: 24px; height: 24px; border-radius: 7px;
         background: rgba(120, 20, 32, 0.85); border: 1px solid rgba(255, 95, 109, 0.45); color: #ffd4d8;
@@ -767,6 +792,38 @@
           />
           <button class="btn primary" id="generate" type="submit">Generate</button>
         </form>
+        <div class="gallery-prompt-card" id="homeVideoCard">
+          <div class="gallery-prompt-head">
+            <strong>▶ Hindi DM-Link Reels (3 reels · 10s max)</strong>
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <select id="videoPresetSel" aria-label="Hindi DM-link Reel formats">
+                <option value="Talking UGC, Talking UGC, Listing Video" selected>3 reels: 2 Hindi UGC + 1 Listing (Default)</option>
+                <option value="Talking UGC, Talking UGC">2 Talking UGC reels</option>
+                <option value="Talking UGC, Listing Video">2 reels (UGC + Listing)</option>
+                <option value="Listing Video">1 Listing Video</option>
+              </select>
+              <button class="btn ghost small" id="resetHomeVideoPrompt" type="button" title="Restore built-in Hindi DM-link 10s reel prompt">Reset</button>
+            </div>
+          </div>
+          <textarea
+            id="homeVideoPrompt"
+            style="min-height: 58px;"
+            placeholder="10s max Hindi hook + demo + CTA ending with: प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें, लिंक DM में पाएं"
+          ></textarea>
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px;">
+            <label class="inline-check" style="display: flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; white-space: nowrap;">
+              <input type="checkbox" id="homeReelOverlayEnabled" checked />
+              Reel overlay text
+            </label>
+            <input
+              type="text"
+              id="homeReelOverlayText"
+              placeholder='Comment "DM" for Link'
+              style="flex: 1; min-width: 180px; padding: 6px 10px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); color: var(--text); font: inherit; font-size: 12.5px;"
+            />
+          </div>
+          <span class="muted small">Generates Pixii default images first, then creates 3 Hindi DM-link Reels (2 Talking UGC + 1 Listing Video) with the DM-link ending ("प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें").</span>
+        </div>
         <details class="batch-box" id="batchBox">
           <summary>⚡ Parallel batch — process up to 5 ASINs at the same time</summary>
           <textarea class="batch-area" id="batchAsins" placeholder="Paste multiple ASINs (one per line or space/comma-separated):&#10;B0HS9XKTQT&#10;B0HN1X7HLV&#10;B0HS84CF1R&#10;B0HM9MTP19&#10;B0HMDCLDBB"></textarea>
@@ -784,7 +841,7 @@
           </div>
           <label class="toggle-row small" style="margin-top: 8px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer;">
             <input type="checkbox" id="autoVerifyCheck" checked />
-            <span>Verify images &amp; reels after completion and auto-rerun if anything is missing</span>
+            <span>Verify default + extra prompt images &amp; Hindi reels after completion and auto-rerun if missing</span>
           </label>
         </details>
         <div class="err-line" id="startError" hidden></div>
@@ -801,7 +858,7 @@
           </div>
         </div>
         <div class="foot">
-          <span id="studioSummary">Amazon IN · 1 image set + 3 reels · up to 5 parallel</span>
+          <span id="studioSummary">Amazon IN · Default + 3 prompt images + 3 Hindi reels · up to 5 parallel</span>
           <button class="btn link" id="studioAccountLink" type="button" hidden></button>
           <button class="btn link" id="verifyIncompleteBtn" type="button" hidden></button>
           <button class="btn link" id="homeChatLink" type="button">Ask Assistant →</button>
@@ -924,8 +981,14 @@
             <option value="reel">Reels only</option>
             <option value="both" selected>Carousel + Reel</option>
           </select>
+          <select id="batchTargetsSel" title="Destinations for batch publishing">
+            <option value="instagram">Instagram only</option>
+            <option value="both">IG + FB Page</option>
+            <option value="facebook">Facebook Page only</option>
+          </select>
           <button class="btn small primary" id="batchPublishSelBtn" type="button">Publish Selected (0)</button>
           <button class="btn small" id="batchPublishReadyBtn" type="button">Publish All Unposted</button>
+          <span class="muted small" id="fbPageStatusNote" hidden></span>
           <span class="muted small" id="batchStatusNote" style="margin-left: auto"></span>
         </div>
         <div class="pub-queue" id="pubQueuePanel" hidden>
@@ -1041,6 +1104,24 @@
                 </div>
                 <div class="reel-picker" id="reelPicker"></div>
               </div>
+              <div class="music-box" id="reelOverlayBox" style="margin-top: 12px;">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+                  <strong style="font-size: 13px;">Reel CTA Overlay Text</strong>
+                  <span class="muted small" id="reelOverlayStatus">Not applied</span>
+                </div>
+                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px;">
+                  <input
+                    type="text"
+                    id="postReelOverlayText"
+                    placeholder='Comment "DM" for Link'
+                    style="flex: 1; min-width: 190px; padding: 7px 10px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--line); color: var(--text); font: inherit; font-size: 13px;"
+                  />
+                  <button class="btn small primary" id="applyReelOverlayOneBtn" type="button">Apply to this Reel</button>
+                  <button class="btn small" id="applyReelOverlayAllBtn" type="button">Apply to all Reels</button>
+                  <button class="btn ghost small" id="removeReelOverlayBtn" type="button">Remove</button>
+                </div>
+                <span class="muted small" id="reelOverlayNote" style="display: block; margin-top: 6px;">Burns a centered pill above Instagram's caption bar. Originals are backed up so you can edit or remove the text anytime.</span>
+              </div>
             </div>
 
             <div class="caption-box">
@@ -1054,8 +1135,14 @@
             </div>
             <div class="pubbar">
               <button class="btn primary" id="publish" type="button">Publish Carousel to Instagram</button>
+              <select id="publishTargetsSel" title="Publishing destinations">
+                <option value="instagram">Instagram only</option>
+                <option value="both">IG + FB Page</option>
+                <option value="facebook">Facebook Page only</option>
+              </select>
               <span class="pubnote" id="pubNote"></span>
             </div>
+            <div class="muted small" id="fbCapBanner" hidden style="margin-top:6px;"></div>
             <div class="pub-blocker" id="pubBlocker" hidden></div>
             <div class="pub-history" id="pubHistory" hidden></div>
           </div>
@@ -1214,15 +1301,20 @@
         </section>
 
         <section>
-          <h4>Reels per listing</h4>
-          <input type="text" id="fVideoFormats" placeholder="Talking UGC, Talking UGC, Listing Video" />
-          <p class="muted small">One video per entry, generated in this order.</p>
-        </section>
-
-        <section>
-          <h4>Video generation prompt</h4>
-          <input type="text" id="fVideoPrompt" placeholder='10s max Hindi product Reel ([0-2s Hook], [2-7s Demo], [7-10s CTA])' />
-          <p class="muted small">Universal 10s max structure entered automatically in Pixii's video prompt box (auto-uses fetched listing details).</p>
+          <h4>Hindi DM-link Reels per listing</h4>
+          <div class="row">
+            <input type="text" id="fVideoFormats" placeholder="Talking UGC, Talking UGC, Listing Video" style="flex: 1; min-width: 180px; padding: 8px 10px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--line); color: var(--text); font: inherit; font-size: 13.5px;" />
+            <button class="btn ghost small" id="resetCfgVideoPrompt" type="button">Reset Hindi prompt</button>
+          </div>
+          <textarea id="fVideoPrompt" rows="3" style="margin-top: 8px;" placeholder="Hindi 10s DM-link Reel prompt"></textarea>
+          <div class="row" style="margin-top: 8px; align-items: center; gap: 8px; flex-wrap: wrap;">
+            <label style="display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; white-space: nowrap;">
+              <input type="checkbox" id="fReelOverlayEnabled" checked />
+              Stamp Reel CTA overlay
+            </label>
+            <input type="text" id="fReelOverlayText" placeholder='Comment "DM" for Link' style="flex: 1; min-width: 180px; padding: 7px 10px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--line); color: var(--text); font: inherit; font-size: 13px;" />
+          </div>
+          <p class="muted small">Comma-separated Reel formats (defaults to 2 Talking UGC + 1 Listing Video).</p>
         </section>
 
         <section>
@@ -1234,9 +1326,22 @@
           </div>
         </section>
 
-        <details>
+        <details id="advancedSettingsDetails">
           <summary>Advanced</summary>
           <div class="fields" id="fields"></div>
+          <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); display: grid; gap: 8px;">
+            <h4 style="margin: 0;">Optional extra Gallery Images (disabled by default)</h4>
+            <div class="row">
+              <select id="fGalleryCount" style="padding: 8px 10px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--line); color: var(--text); font: inherit; font-size: 13.5px;">
+                <option value="0" selected>0 (Default images + 3 Reels only)</option>
+                <option value="1">1 extra image</option>
+                <option value="2">2 extra images</option>
+                <option value="3">3 extra images</option>
+              </select>
+              <button class="btn ghost small" id="resetCfgGalleryPrompt" type="button">Reset default prompt</button>
+            </div>
+            <textarea id="fGalleryPrompt" rows="3" placeholder="Optional prompt for extra Gallery Images"></textarea>
+          </div>
         </details>
 
         <div>

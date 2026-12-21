@@ -49,7 +49,8 @@ Content automation — walks the listing flow for each ASIN and downloads the vi
 
 Options
   --country IN      Marketplace for the ASIN box (default: from config)
-  --headless        Run without a visible window (default is visible)
+  --headless        Run without a visible window (default is visible; or set PIXII_HEADLESS=1)
+  --visible         Show the browser window while generating (default)
   --out <dir>       Where to save (default: ./out)
   --timeout <sec>   Per-generation timeout (default: from config)
   --keep-open       Leave the browser open when the run finishes
@@ -132,7 +133,7 @@ async function cmdRun() {
   }
 
   const outRoot = path.resolve(flag("out") || "out");
-  const visible = !has("headless");
+  const visible = !has("headless") && (has("visible") || process.env.PIXII_HEADLESS !== "1");
 
   console.log(`Generating ${items.length} listing(s) into ${outRoot} · marketplace ${siteConfig.country}`);
   let context: Awaited<ReturnType<typeof launch>> | null = null;

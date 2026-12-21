@@ -306,7 +306,7 @@ export async function buildCloudRunRecord(
   await mapWithConcurrency(imgList, 2, async (rel) => {
     const full = path.join(candidate.dir, rel);
     const jpeg = await toJpeg(full).catch(() => full);
-    const asset = await publicMediaAsset(jpeg, candidate.id, OUT_ROOT, { permanent: true, gdrive });
+    const asset = await publicMediaAsset(jpeg, candidate.id, OUT_ROOT, { permanent: true, gdrive, verify: true });
     const size = (await stat(full).catch(() => ({ size: 0 }))).size;
     carousels.push({
       name: rel,
@@ -321,7 +321,7 @@ export async function buildCloudRunRecord(
   const vidList = candidate.reelFiles.slice(0, maxReels);
   await mapWithConcurrency(vidList, 2, async (rel) => {
     const full = path.join(candidate.dir, rel);
-    const asset = await publicMediaAsset(full, candidate.id, OUT_ROOT, { permanent: true, gdrive });
+    const asset = await publicMediaAsset(full, candidate.id, OUT_ROOT, { permanent: true, gdrive, verify: true });
     const size = (await stat(full).catch(() => ({ size: 0 }))).size;
     reels.push({
       name: rel,

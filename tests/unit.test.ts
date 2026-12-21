@@ -38,14 +38,21 @@ describe("src/config.ts", () => {
     a.selectors.listingsTile = "";
     a.videoFormats.push("Extra");
     expect(b.selectors.listingsTile).not.toBe("");
+    expect(b.selectors.galleryTile).toContain("Gallery Image");
+    expect(b.selectors.galleryGenerateButton).toContain("Generate Visual");
     expect(b.videoFormats).toEqual(["Talking UGC", "Talking UGC", "Listing Video"]);
+    expect(b.galleryImageCount).toBe(0);
+    expect(b.galleryPrompt).toBe(mod.DEFAULT_GALLERY_PROMPT);
+    expect(mod.resolveGalleryPrompts("", 3)).toHaveLength(3);
+    expect(mod.resolveGalleryPrompts("Clean marble countertop", 3).every((p) => p.includes("Clean marble countertop"))).toBe(true);
+    expect(mod.resolveGalleryPrompts("Shot 1\nShot 2\nShot 3", 3)).toEqual(["Shot 1", "Shot 2", "Shot 3"]);
     expect(b.videoPrompt).toBe(mod.DEFAULT_VIDEO_PROMPT);
-    expect(b.videoPrompt).toContain("10s max");
-    expect(b.videoPrompt).toContain("0-2s Hook");
-    expect(b.videoPrompt).toContain("2-7s Demo");
-    expect(b.videoPrompt).toContain("7-10s CTA");
-    expect(b.videoPrompt).toContain("प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें");
-    expect(b.videoPrompt).toContain("comment anything to get the product link");
+    expect(mod.DEFAULT_VIDEO_PROMPT).toContain("10s max");
+    expect(mod.DEFAULT_VIDEO_PROMPT).toContain("0-2s Hook");
+    expect(mod.DEFAULT_VIDEO_PROMPT).toContain("2-7s Demo");
+    expect(mod.DEFAULT_VIDEO_PROMPT).toContain("7-10s CTA");
+    expect(mod.DEFAULT_VIDEO_PROMPT).toContain("प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें");
+    expect(mod.DEFAULT_VIDEO_PROMPT).toContain("comment anything to get the product link");
     expect(mod.configProblems(b)).toEqual([]);
   });
 
@@ -71,6 +78,8 @@ describe("src/config.ts", () => {
     const cfg = mod.defaultConfig();
     cfg.country = "US";
     cfg.selectors.readyMarker = ".done";
+    cfg.galleryImageCount = 2;
+    cfg.galleryPrompt = "Hero lifestyle shot\nMacro closeup shot";
     cfg.videoFormats = ["Listing Video"];
     cfg.videoPrompt = "Custom prompt";
     mod.saveConfig(cfg);
@@ -78,13 +87,17 @@ describe("src/config.ts", () => {
     const loaded = mod.loadConfig();
     expect(loaded.country).toBe("US");
     expect(loaded.selectors.readyMarker).toBe(".done");
+    expect(loaded.galleryImageCount).toBe(2);
+    expect(loaded.galleryPrompt).toBe("Hero lifestyle shot\nMacro closeup shot");
     expect(loaded.videoFormats).toEqual(["Listing Video"]);
     expect(loaded.videoPrompt).toBe("Custom prompt");
     expect(loaded.timing.resultTimeoutMs).toBe(900_000);
     expect(loaded.output.minBytes).toBe(8_000);
 
     await writeFile(path.join(sandbox, "config.local.json"), JSON.stringify({ country: "IN" }), "utf8");
-    expect(mod.loadConfig().videoPrompt).toBe(mod.DEFAULT_VIDEO_PROMPT);
+    expect(mod.loadConfig().galleryImageCount).toBe(0);
+    expect(mod.loadConfig().galleryPrompt).toBe(mod.DEFAULT_GALLERY_PROMPT);
+    expect(mod.loadConfig().videoFormats).toEqual(["Talking UGC", "Talking UGC", "Listing Video"]);
 
     await writeFile(path.join(sandbox, "config.local.json"), "{not json", "utf8");
     expect(mod.loadConfig().country).toBe("IN");
@@ -180,6 +193,170 @@ describe("src/accounts.ts", () => {
     expect(json).not.toContain("super-secret-password");
     expect(snap.accounts.find((a) => a.email === "secret@example.com")?.hasPassword).toBe(true);
     expect(snap.accounts.find((a) => a.id === "default")?.sessionExists).toBe(true);
+  });
+
+  test("rejects tracking-only session.json, parses space/bullet bulk lines, and skips passwordless needs_login cursor", async () => {
+    // 1. Add two bare emails with NO passwords (cannot auto-run without login/password)
+    const bare = accMod.addAccountsBulk("1. empty1@example.com\n- empty2@example.com");
+    expect(bare.added).toHaveLength(2);
+    expect(bare.needsPasswordEmails).toEqual(["empty1@example.com", "empty2@example.com"]);
+
+    // 2. Write tracking-only cookies + Default/Cookies to empty2 and set false "ready" on disk -> loadPool heals to needs_login
+    const empty2Dir = path.join(sandbox, ".browser-profiles", "empty2");
+    await mkdir(path.join(empty2Dir, "Default", "Network"), { recursive: true });
+    await writeFile(path.join(empty2Dir, "Default", "Network", "Cookies"), "sqlite", "utf8");
+    await writeFile(
+      path.join(empty2Dir, "session.json"),
+      JSON.stringify({
+        cookies: [
+          { name: "_gcl_au", value: "1.1.1" },
+          { name: "ph_test", value: "abc" },
+          { name: "_vid_t", value: "xyz" },
+        ],
+        origins: [{ origin: "https://platform.pixii.ai", localStorage: [{ name: "persist:root", value: "{}" }] }],
+      }),
+    );
+    accMod.updateAccount("empty2", { status: "ready" });
+    expect(accMod.hasSavedSession(accMod.getAccount("empty2")!)).toBe(false);
+    expect(accMod.getAccount("empty2")?.status).toBe("needs_login");
+
+    // 3. Adding a new space-separated usable account advances cursor to it automatically
+    const addUsable = accMod.addAccountsBulk("usable@example.com MyPass99");
+    expect(addUsable.added.map((a) => a.email)).toEqual(["usable@example.com"]);
+    expect(accMod.pickAccount()?.email).toBe("usable@example.com");
+
+    // 4. Supplying missing password updates empty1 without duplicating it, and Cognito localStorage marks session valid
+    const upd = accMod.addAccountsBulk("empty1@example.com:LaterPass1");
+    expect(upd.added).toHaveLength(0);
+    expect(upd.updated).toBe(1);
+    expect(accMod.getAccount("empty1")?.password).toBe("LaterPass1");
+    await writeFile(
+      path.join(empty2Dir, "session.json"),
+      JSON.stringify({
+        cookies: [{ name: "_gcl_au", value: "1.1.1" }],
+        origins: [
+          {
+            origin: "https://platform.pixii.ai",
+            localStorage: [{ name: "CognitoIdentityServiceProvider.abc.idToken", value: "jwt.token.payload.signature" }],
+          },
+        ],
+      }),
+    );
+    expect(accMod.hasSavedSession(accMod.getAccount("empty2")!)).toBe(true);
+  });
+
+  test("parses inline and next-line shared-password bulk directives without corrupting passwords", () => {
+    // 1. Trailing shared-password clause on the last email line applies to all bare lines while keeping per-line passwords
+    const inlineRes = accMod.addAccountsBulk(
+      [
+        "first@goodto.be-confident.store",
+        "second@goodto.be-confident.store:PerLinePw1",
+        "third@goodto.be-confident.store all these accounts with same pass : Shared@#2007",
+      ].join("\n"),
+    );
+    expect(inlineRes.added.map((a) => a.email)).toEqual([
+      "first@goodto.be-confident.store",
+      "second@goodto.be-confident.store",
+      "third@goodto.be-confident.store",
+    ]);
+    expect(inlineRes.needsPasswordEmails).toEqual([]);
+    expect(accMod.getAccount("first")?.password).toBe("Shared@#2007");
+    expect(accMod.getAccount("second")?.password).toBe("PerLinePw1");
+    expect(accMod.getAccount("third")?.password).toBe("Shared@#2007");
+
+    // 2. Next-line & leading standalone shared-password directives ("same password: <pw>", "password for all: <pw>")
+    const nextLineRes = accMod.addAccountsBulk(
+      [
+        "fourth@example.com",
+        "fifth@example.com",
+        "same password: NextLinePw99",
+      ].join("\n"),
+    );
+    expect(nextLineRes.added).toHaveLength(2);
+    expect(nextLineRes.needsPasswordEmails).toEqual([]);
+    expect(accMod.getAccount("fourth")?.password).toBe("NextLinePw99");
+    expect(accMod.getAccount("fifth")?.password).toBe("NextLinePw99");
+
+    const leadingRes = accMod.addAccountsBulk(
+      [
+        "password for all: LeadPw@1.2",
+        "sixth@example.com, same pass: LeadPw@1.2",
+        "Custom Label | seventh@example.com | same pass: LeadPw@1.2",
+      ].join("\n"),
+    );
+    expect(leadingRes.added).toHaveLength(2);
+    expect(leadingRes.needsPasswordEmails).toEqual([]);
+    expect(accMod.getAccount("sixth")?.password).toBe("LeadPw@1.2");
+    expect(accMod.getAccount("seventh")?.password).toBe("LeadPw@1.2");
+    expect(accMod.getAccount("seventh")?.label).toBe("Custom Label");
+  });
+
+  test("flags login-failure accounts in hasFailedAuthWithoutFix, skips them in pickAccount, and clears on password update", async () => {
+    expect(accMod.classifyAccountError("Pixii login failed for a@b.com: Incorrect username or password.")).toBe("needs_login");
+    expect(accMod.classifyAccountError("Pixii login failed for a@b.com: Attempt limit exceeded")).toBe("needs_login");
+    expect(accMod.classifyAccountError("NotAuthorizedException")).toBe("needs_login");
+    expect(accMod.classifyAccountError("User does not exist.")).toBe("needs_login");
+    expect(accMod.classifyAccountError("User is not confirmed.")).toBe("needs_login");
+
+    accMod.addAccountsBulk("bad1@example.com:WrongPw1\nbad2@example.com:WrongPw2\ngood@example.com:GoodPw1");
+    accMod.setActiveAccount("bad1");
+
+    // Even though bad1 still has a password string, login failure must keep it flagged & skipped in pickAccount
+    for (const msg of [
+      "Pixii login failed for bad1@example.com: Incorrect username or password. (still on https://platform.pixii.ai/login)",
+      "NotAuthorizedException",
+      "User does not exist.",
+      "User is not confirmed.",
+    ]) {
+      accMod.updateAccount("bad1", { status: "needs_login", lastError: msg });
+      const bad1 = accMod.getAccount("bad1")!;
+      expect(accMod.hasFailedAuthWithoutFix(bad1)).toBe(true);
+      expect(accMod.pickAccount()?.id).toBe("bad2");
+    }
+
+    // recordAccountUsage with login failure rotates past failed accounts and keeps failed account skipped
+    const failUsage = accMod.recordAccountUsage(
+      "bad2",
+      false,
+      "Pixii login failed for bad2@example.com: Attempt limit exceeded (still on https://platform.pixii.ai/login)",
+    );
+    expect(accMod.getAccount("bad2")?.status).toBe("needs_login");
+    expect(accMod.hasFailedAuthWithoutFix(accMod.getAccount("bad2")!)).toBe(true);
+    expect(failUsage.rotatedTo?.id).toBe("good");
+    expect(accMod.pickAccount()?.id).toBe("good");
+
+    // Updating password via updateAccount clears prior login/sign-in lastError automatically and restores runnability
+    accMod.setActiveAccount("bad1");
+    const fixed = accMod.updateAccount("bad1", { password: "FixedPassword123" }).account!;
+    expect(fixed.password).toBe("FixedPassword123");
+    expect(fixed.lastError).toBeNull();
+    expect(accMod.hasFailedAuthWithoutFix(fixed)).toBe(false);
+    expect(accMod.pickAccount()?.id).toBe("bad1");
+
+    // Resetting lastError or status also clears hasFailedAuthWithoutFix
+    accMod.updateAccount("bad2", { lastError: null });
+    expect(accMod.hasFailedAuthWithoutFix(accMod.getAccount("bad2")!)).toBe(false);
+    accMod.updateAccount("bad2", { status: "needs_login", lastError: "Pixii login failed: NotAuthorizedException" });
+    expect(accMod.hasFailedAuthWithoutFix(accMod.getAccount("bad2")!)).toBe(true);
+    accMod.updateAccount("bad2", { status: "ready" });
+    expect(accMod.hasFailedAuthWithoutFix(accMod.getAccount("bad2")!)).toBe(false);
+
+    // Expanded TRACKING_COOKIE_RE rejects Cloudflare/Hotjar/Clarity/Mixpanel/Google tracking cookies
+    const bad1Dir = path.join(sandbox, ".browser-profiles", "bad1");
+    await writeFile(
+      path.join(bad1Dir, "session.json"),
+      JSON.stringify({
+        cookies: [
+          { name: "cf_clearance", value: "tok" },
+          { name: "_hjSessionUser_123", value: "hj" },
+          { name: "_clck", value: "clck" },
+          { name: "mp_abc_mixpanel", value: "mp" },
+          { name: "NID", value: "nid" },
+        ],
+        origins: [],
+      }),
+    );
+    expect(accMod.hasSavedSession(accMod.getAccount("bad1")!)).toBe(false);
   });
 });
 
@@ -436,6 +613,16 @@ describe("src/amazon.ts", () => {
     expect(rec.summary.price).toBe(265);
     expect((await amazon.loadScrape("B0HS9XKTQT"))?.summary.title).toBe("Test Product");
 
+    // Repeated scrapeAsin calls reuse saved out/scrape/<ASIN>.json without hitting Apify again
+    let hitNetwork = false;
+    globalThis.fetch = (async () => {
+      hitNetwork = true;
+      throw new Error("Should not call Apify when cached!");
+    }) as typeof fetch;
+    const cachedAgain = await amazon.scrapeAsin("B0HS9XKTQT");
+    expect(hitNetwork).toBe(false);
+    expect(cachedAgain.summary.title).toBe("Test Product");
+
     await writeFile(path.join(sandbox, "out", "scrape", "BROKEN.json"), "{bad", "utf8");
     const list = await amazon.listScrapes();
     expect(list.length).toBe(1);
@@ -691,6 +878,28 @@ describe("src/instagram.ts", () => {
       }
       return origFetch(input);
     }) as typeof fetch;
+    const partialCaps = await ig.checkDmCapabilities("EAA_test");
+    expect(partialCaps.ready).toBe(false);
+    expect(partialCaps.missing).toEqual(["pages_messaging"]);
+
+    const origFetch2 = globalThis.fetch;
+    globalThis.fetch = (async (input) => {
+      const url = String(input);
+      if (url.includes("me/permissions")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { permission: "instagram_basic", status: "granted" },
+              { permission: "instagram_manage_comments", status: "granted" },
+              { permission: "instagram_manage_messages", status: "granted" },
+              { permission: "pages_messaging", status: "granted" },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return origFetch2(input);
+    }) as typeof fetch;
     const readyCaps = await ig.checkDmCapabilities("EAA_test");
     expect(readyCaps.ready).toBe(true);
     expect(readyCaps.missing).toEqual([]);
@@ -711,6 +920,355 @@ describe("src/instagram.ts", () => {
     expect(pubReply.id).toBe("cr_1");
     expect(sentCalls[2].url).toContain("/cm_1/replies");
     expect(sentCalls[2].body).toContain("check+your+DM");
+
+    globalThis.fetch = (async (input) => {
+      const url = String(input);
+      if (url.includes("me/accounts")) {
+        return new Response(
+          JSON.stringify({ data: [{ id: "pg_123", access_token: "PAGE_TOK", instagram_business_account: { id: "1" } }] }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 200,
+            error_subcode: 2534041,
+            message: "(#200) The account owner has disabled access to instagram direct messages.",
+          },
+        }),
+        { status: 400 },
+      );
+    }) as typeof fetch;
+    let dmDisabledMsg = "";
+    try {
+      await ig.sendCommentPrivateReply("EAA_test", { commentId: "cm_disabled", text: "Hello", igUserId: "1" });
+    } catch (e) {
+      dmDisabledMsg = (e as Error).message;
+    }
+    expect(dmDisabledMsg).toContain("2534041");
+    expect(dmDisabledMsg).toContain("Allow access to messages");
+  });
+
+  test("publishToInstagram uploads local Reels via direct resumable upload and falls back when uri unavailable", async () => {
+    const ig = await import(`../src/instagram.ts?t=${Date.now()}`);
+    const box = await makeSandbox();
+    const tmpReel = path.join(box, "clip.mp4");
+    await writeFile(tmpReel, Buffer.from("00000018ftypmp42", "utf8"));
+
+    const seen: Array<{ url: string; body: string }> = [];
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      const body = init?.body instanceof URLSearchParams ? init.body.toString() : "";
+      seen.push({ url, body });
+
+      if (url.endsWith("/ig_1/media") && body.includes("upload_type=resumable")) {
+        return new Response(JSON.stringify({ id: "cont_res_1", uri: "https://rupload.invalid.test/ig-api-upload/v23.0/cont_res_1" }), { status: 200 });
+      }
+      if (url.startsWith("https://rupload.invalid.test/")) {
+        return new Response(JSON.stringify({ success: true, message: "Upload Successful." }), { status: 200 });
+      }
+      if (url.includes("/cont_res_1") && url.includes("status_code")) {
+        return new Response(JSON.stringify({ status_code: "FINISHED" }), { status: 200 });
+      }
+      if (url.endsWith("/ig_1/media_publish")) {
+        return new Response(JSON.stringify({ id: "pub_res_1" }), { status: 200 });
+      }
+      if (url.includes("/pub_res_1") && url.includes("permalink")) {
+        return new Response(JSON.stringify({ permalink: "https://www.instagram.com/reel/RES1/" }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+
+    const prevGraphOrigin = process.env.META_GRAPH_ORIGIN;
+    const prevPubBase = process.env.PUBLIC_MEDIA_BASE;
+    delete process.env.META_GRAPH_ORIGIN;
+    delete process.env.PUBLIC_MEDIA_BASE;
+    let fallbackCalled = false;
+    try {
+      const out = await ig.publishToInstagram({
+        token: "EAA_test",
+        igUserId: "ig_1",
+        caption: "Fast direct Reel",
+        media: [
+          {
+            url: "",
+            kind: "video",
+            localFile: tmpReel,
+            fallbackUrl: async () => {
+              fallbackCalled = true;
+              return "https://fallback.example/clip.mp4";
+            },
+          },
+        ],
+      });
+      expect(fallbackCalled).toBe(false);
+      expect(out.mediaId).toBe("pub_res_1");
+      expect(seen.some((c) => c.url.startsWith("https://rupload.invalid.test/"))).toBe(true);
+
+      // Fallback path triggers cleanly when resumable init returns no uri
+      seen.length = 0;
+      globalThis.fetch = (async (input, init) => {
+        const url = String(input);
+        const body = init?.body instanceof URLSearchParams ? init.body.toString() : "";
+        seen.push({ url, body });
+        if (url.endsWith("/ig_1/media") && body.includes("upload_type=resumable")) {
+          return new Response(JSON.stringify({ id: "only_id_no_uri" }), { status: 200 });
+        }
+        if (url.endsWith("/ig_1/media") && body.includes("fallback.example")) {
+          return new Response(JSON.stringify({ id: "cont_fb_1" }), { status: 200 });
+        }
+        if (url.includes("status_code")) return new Response(JSON.stringify({ status_code: "FINISHED" }), { status: 200 });
+        if (url.endsWith("/ig_1/media_publish")) return new Response(JSON.stringify({ id: "pub_fb_1" }), { status: 200 });
+        if (url.includes("/pub_fb_1")) return new Response(JSON.stringify({ permalink: null }), { status: 200 });
+        return new Response("{}", { status: 404 });
+      }) as typeof fetch;
+
+      const out2 = await ig.publishToInstagram({
+        token: "EAA_test",
+        igUserId: "ig_1",
+        caption: "Fallback Reel",
+        media: [
+          {
+            url: "",
+            kind: "video",
+            localFile: tmpReel,
+            fallbackUrl: async () => {
+              fallbackCalled = true;
+              return "https://fallback.example/clip.mp4";
+            },
+          },
+        ],
+      });
+      expect(fallbackCalled).toBe(true);
+      expect(out2.mediaId).toBe("pub_fb_1");
+      expect(seen.some((c) => c.body.includes("fallback.example"))).toBe(true);
+    } finally {
+      if (prevGraphOrigin === undefined) delete process.env.META_GRAPH_ORIGIN;
+      else process.env.META_GRAPH_ORIGIN = prevGraphOrigin;
+      if (prevPubBase === undefined) delete process.env.PUBLIC_MEDIA_BASE;
+      else process.env.PUBLIC_MEDIA_BASE = prevPubBase;
+      await rm(box, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  test("resolveLinkedFacebookPage and checkFacebookPageCapabilities inspect linked Page and missing permissions", async () => {
+    const prevGraphOrigin = process.env.META_GRAPH_ORIGIN;
+    delete process.env.META_GRAPH_ORIGIN;
+    try {
+      const ig = await import(`../src/instagram.ts?fbcap=${Date.now()}`);
+      globalThis.fetch = (async (input) => {
+        const url = String(input);
+        if (url.includes("/me/permissions")) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                { permission: "pages_show_list", status: "granted" },
+                { permission: "pages_read_engagement", status: "granted" },
+                { permission: "instagram_content_publish", status: "granted" },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes("/me/accounts")) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: "999999",
+                  name: "Other Page",
+                  access_token: "EAAPAGE_OTHER",
+                  tasks: ["CREATE_CONTENT"],
+                  instagram_business_account: { id: "ig_other", username: "other" },
+                },
+                {
+                  id: "1151147124746073",
+                  name: "Aureon",
+                  access_token: "EAAPAGE_AUREON",
+                  tasks: ["MANAGE", "CREATE_CONTENT"],
+                  instagram_business_account: { id: "17841471235123751", username: "aureonvendor" },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      }) as typeof fetch;
+
+      const missingCaps = await ig.checkFacebookPageCapabilities("EAA_user", "17841471235123751");
+      expect(missingCaps.ready).toBe(false);
+      expect(missingCaps.missing).toEqual(["pages_manage_posts"]);
+      expect(missingCaps.linkedPage).toEqual({
+        pageId: "1151147124746073",
+        pageName: "Aureon",
+        canCreateContent: true,
+      });
+      expect(missingCaps.note).toContain("pages_manage_posts");
+
+      const page = await ig.resolveLinkedFacebookPage("EAA_user", "17841471235123751");
+      expect(page.pageId).toBe("1151147124746073");
+      expect(page.pageName).toBe("Aureon");
+      expect(page.pageToken).toBe("EAAPAGE_AUREON");
+
+      globalThis.fetch = (async (input) => {
+        const url = String(input);
+        if (url.includes("/me/permissions")) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                { permission: "pages_show_list", status: "granted" },
+                { permission: "pages_read_engagement", status: "granted" },
+                { permission: "pages_manage_posts", status: "granted" },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes("/me/accounts")) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: "1151147124746073",
+                  name: "Aureon",
+                  access_token: "EAAPAGE_AUREON",
+                  tasks: ["CREATE_CONTENT"],
+                  instagram_business_account: { id: "17841471235123751", username: "aureonvendor" },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      }) as typeof fetch;
+
+      const readyCaps = await ig.checkFacebookPageCapabilities("EAA_user", "17841471235123751");
+      expect(readyCaps.ready).toBe(true);
+      expect(readyCaps.missing).toEqual([]);
+    } finally {
+      if (prevGraphOrigin === undefined) delete process.env.META_GRAPH_ORIGIN;
+      else process.env.META_GRAPH_ORIGIN = prevGraphOrigin;
+    }
+  });
+
+  test("publishToFacebookPage publishes single photo, multi-photo album via /feed, and Video Reel via video_reels", async () => {
+    const box = await makeSandbox();
+    const img1 = path.join(box, "01.jpg");
+    const img2 = path.join(box, "02.jpg");
+    const vid1 = path.join(box, "01-reel.mp4");
+    await writeFile(img1, Buffer.from("FFD8FFE000104A464946", "hex"));
+    await writeFile(img2, Buffer.from("FFD8FFE000104A464946", "hex"));
+    await writeFile(vid1, Buffer.from("00000018ftypmp42", "utf8"));
+
+    const prevGraphOrigin = process.env.META_GRAPH_ORIGIN;
+    delete process.env.META_GRAPH_ORIGIN;
+    try {
+      const ig = await import(`../src/instagram.ts?fbpub=${Date.now()}`);
+      const page = {
+        pageId: "1151147124746073",
+        pageName: "Aureon",
+        pageToken: "EAAPAGE_AUREON",
+        tasks: ["MANAGE", "CREATE_CONTENT"],
+        igUserId: "17841471235123751",
+        igUsername: "aureonvendor",
+      };
+      const calls: Array<{ url: string; body: string }> = [];
+      let photoSeq = 0;
+
+      globalThis.fetch = (async (input, init) => {
+        const url = String(input);
+        let body = "";
+        if (init?.body instanceof URLSearchParams) body = init.body.toString();
+        else if (init?.body instanceof FormData) body = `FormData:${[...init.body.keys()].join(",")}`;
+        calls.push({ url, body });
+
+        if (url.endsWith("/1151147124746073/photos")) {
+          photoSeq += 1;
+          return new Response(JSON.stringify({ id: `fb_ph_${photoSeq}`, post_id: `1151147124746073_p_${photoSeq}` }), { status: 200 });
+        }
+        if (url.endsWith("/1151147124746073/feed")) {
+          return new Response(JSON.stringify({ id: "1151147124746073_album_1" }), { status: 200 });
+        }
+        if (url.endsWith("/1151147124746073/video_reels") && body.includes("upload_phase=start")) {
+          return new Response(JSON.stringify({ video_id: "fb_vid_1", upload_url: "https://rupload.invalid.test/fb/fb_vid_1" }), { status: 200 });
+        }
+        if (url.startsWith("https://rupload.invalid.test/fb/fb_vid_1")) {
+          return new Response(JSON.stringify({ success: true }), { status: 200 });
+        }
+        if (url.endsWith("/1151147124746073/video_reels") && body.includes("upload_phase=finish")) {
+          return new Response(JSON.stringify({ success: true }), { status: 200 });
+        }
+        if (url.includes("permalink_url")) {
+          return new Response(JSON.stringify({ permalink_url: "https://www.facebook.com/Aureon/posts/test_permalink" }), { status: 200 });
+        }
+        return new Response("{}", { status: 404 });
+      }) as typeof fetch;
+
+      // 1. Single local photo
+      const single = await ig.publishToFacebookPage({
+        token: "EAA_user",
+        page,
+        caption: "Single Aureon Photo",
+        media: [{ url: "", kind: "image", localFile: img1 }],
+      });
+      expect(single.postId).toBe("1151147124746073_p_1");
+      expect(single.pageName).toBe("Aureon");
+      expect(single.permalink).toBe("https://www.facebook.com/Aureon/posts/test_permalink");
+
+      // 2. Multi-photo album via /feed attached_media (even when KV url is also set, prefers direct localFile FormData)
+      const album = await ig.publishToFacebookPage({
+        token: "EAA_user",
+        page,
+        caption: "Aureon Carousel Album",
+        media: [
+          { url: "https://kv.example/01.jpg", kind: "image", localFile: img1 },
+          { url: "https://kv.example/02.jpg", kind: "image", localFile: img2 },
+        ],
+      });
+      expect(album.postId).toBe("1151147124746073_album_1");
+      const albumPhotoCalls = calls.filter((c) => c.url.endsWith("/1151147124746073/photos"));
+      expect(albumPhotoCalls.every((c) => c.body.startsWith("FormData:"))).toBe(true);
+      const feedCall = calls.find((c) => c.url.endsWith("/1151147124746073/feed"));
+      expect(feedCall?.body).toContain("attached_media");
+      expect(feedCall?.body).toContain("fb_ph_2");
+
+      // 3. Facebook Page Reel (start -> rupload binary -> finish)
+      const reel = await ig.publishToFacebookPage({
+        token: "EAA_user",
+        page,
+        caption: "Aureon Reel Video",
+        media: [{ url: "", kind: "video", localFile: vid1 }],
+      });
+      expect(reel.postId).toBe("fb_vid_1");
+      expect(calls.some((c) => c.url.startsWith("https://rupload.invalid.test/fb/fb_vid_1"))).toBe(true);
+      expect(calls.some((c) => c.body.includes("upload_phase=finish") && c.body.includes("video_state=PUBLISHED"))).toBe(true);
+
+      // 4. Facebook error prefix always identifies Facebook Page cleanly (not Instagram)
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ error: { code: 200, message: "(#200) The permission(s) pages_manage_posts are not available." } }), {
+          status: 400,
+        })) as typeof fetch;
+      let errMsg = "";
+      try {
+        await ig.publishToFacebookPage({
+          token: "EAA_user",
+          page,
+          caption: "Permission Test",
+          media: [{ url: "", kind: "image", localFile: img1 }],
+        });
+      } catch (e) {
+        errMsg = (e as Error).message;
+      }
+      expect(errMsg).toStartWith("Facebook Page:");
+      expect(errMsg).toContain("pages_manage_posts");
+    } finally {
+      if (prevGraphOrigin === undefined) delete process.env.META_GRAPH_ORIGIN;
+      else process.env.META_GRAPH_ORIGIN = prevGraphOrigin;
+      await rm(box, { recursive: true, force: true }).catch(() => {});
+    }
   });
 });
 
@@ -774,6 +1332,46 @@ describe("src/mediahost.ts", () => {
       return new Response("bad", { status: 500 });
     }) as typeof fetch;
     expect(await mh.publicUrl(file2, "run-1", outRoot)).toBe("https://tmpfiles.org/dl/12345/02-fallback.jpg");
+
+    // With verify+preferWorker, invalid cached tmpfiles HTML pages are bypassed and Cloudflare Worker upload is verified with real magic bytes
+    const file3 = path.join(outRoot, "run-1", "03-verified.jpg");
+    await writeFile(file3, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]));
+    const prevWorkerUrl = process.env.CLOUDFLARE_WORKER_URL;
+    const prevWorkerKey = process.env.CLOUDFLARE_WORKER_ADMIN_KEY;
+    process.env.CLOUDFLARE_WORKER_URL = "https://worker.example.workers.dev";
+    process.env.CLOUDFLARE_WORKER_ADMIN_KEY = "adm_test";
+    const hostedCacheFile = path.join(outRoot, ".hosted.json");
+    const cachedObj = JSON.parse(await readFile(hostedCacheFile, "utf8"));
+    cachedObj["run-1/03-verified.jpg"] = { url: "https://tmpfiles.org/dl/stale/03-verified.jpg", size: 8 };
+    await writeFile(hostedCacheFile, JSON.stringify(cachedObj));
+
+    globalThis.fetch = (async (input) => {
+      const u = String(input);
+      if (u.startsWith("https://tmpfiles.org/")) {
+        return new Response("<!doctype html><html>error</html>", { status: 200, headers: { "content-type": "text/html" } });
+      }
+      if (u.includes("/api/media/upload")) {
+        return new Response(JSON.stringify({ ok: true, url: "https://worker.example.workers.dev/media/temp/abcdef1234567890/03-verified.jpg" }), { status: 200 });
+      }
+      if (u.includes("/media/temp/abcdef1234567890/")) {
+        return new Response(Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]), {
+          status: 206,
+          headers: { "content-type": "image/jpeg", "content-range": "bytes 0-7/8" },
+        });
+      }
+      return new Response("err", { status: 500 });
+    }) as typeof fetch;
+
+    try {
+      expect(await mh.publicUrl(file3, "run-1", outRoot, { preferWorker: true, verify: true })).toBe(
+        "https://worker.example.workers.dev/media/temp/abcdef1234567890/03-verified.jpg",
+      );
+    } finally {
+      if (prevWorkerUrl === undefined) delete process.env.CLOUDFLARE_WORKER_URL;
+      else process.env.CLOUDFLARE_WORKER_URL = prevWorkerUrl;
+      if (prevWorkerKey === undefined) delete process.env.CLOUDFLARE_WORKER_ADMIN_KEY;
+      else process.env.CLOUDFLARE_WORKER_ADMIN_KEY = prevWorkerKey;
+    }
   });
 
   test("toJpeg pads (never crops) tall and wide images into 0.8..1.91 ratio", async () => {
@@ -1104,6 +1702,248 @@ describe("src/agent.ts", () => {
     expect(res.actions[0].tool).toBe("get_studio_status");
     expect(res.text).toContain("1 unused Pixii account ready");
   });
+
+  test("deterministic command router forwards platforms=['instagram','facebook'] when user requests Facebook + Instagram", async () => {
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GROQ_API_KEY;
+    const { runChatTurn } = await import(`../src/agent.ts?fbchat=${Date.now()}`);
+    let capturedPlatforms: unknown = null;
+    let capturedModes: unknown = null;
+
+    const deps: import("../src/agent").AgentDeps = {
+      getSnapshot: async () => ({
+        country: "IN",
+        running: false,
+        progress: { phase: "idle", item: null, note: "", runId: null },
+        accounts: { rotateAfterNewGeneration: true, cursor: 0, total: 1, enabledCount: 1, readyCount: 1, usedCount: 0, activeAccountId: "a1", accounts: [] },
+        instagram: { connected: true, username: "aureonvendor", igUserId: "17841471235123751", brand: "aureon", error: null },
+        library: [],
+        scrapes: [],
+      }),
+      addAccounts: async () => ({ added: 0, skipped: 0, accounts: [], nextAccountLabel: null }),
+      manageAccount: async () => ({
+        message: "ok",
+        pool: { rotateAfterNewGeneration: true, cursor: 0, total: 0, enabledCount: 0, readyCount: 0, usedCount: 0, activeAccountId: null, accounts: [] },
+      }),
+      scrapeAsin: async (asin) => ({ asin, url: "", scrapedAt: "", summary: { asin, title: "", url: "", scrapedAt: "", brand: null, price: null, currency: null, listPrice: null, inStock: null, stockText: null, stars: null, reviews: null, category: null, thumbnail: null, imageCount: 0, seller: null }, item: {} }),
+      startGeneration: async (input) => ({ queued: true, asin: input.asin, accountLabel: null, accountEmail: null }),
+      publishAsin: async (input) => ({ runId: "", asin: input.asin, published: [], captions: [] }),
+      runPipeline: async (input) => {
+        capturedPlatforms = input.platforms ?? null;
+        capturedModes = input.publishModes;
+        return {
+          stage: "published_existing",
+          runId: "B0DUALTEST/20261212-000000",
+          asin: input.asin,
+          published: [
+            {
+              mediaId: "ig_1",
+              permalink: "https://instagram.com/p/ig_1/",
+              mode: "reel",
+              username: "aureonvendor",
+              platforms: ["instagram", "facebook"],
+              fbPageName: "Aureon",
+              fbPostId: "fb_1",
+              fbPermalink: "https://www.facebook.com/reel/fb_1",
+            },
+          ],
+        };
+      },
+    };
+
+    const res = await runChatTurn(
+      [{ id: "1", role: "user", text: "post B0DUALTEST reel on facebook and instagram", createdAt: "" }],
+      deps,
+    );
+    expect(capturedModes).toEqual(["reel"]);
+    expect(capturedPlatforms).toEqual(["instagram", "facebook"]);
+    expect(res.text).toContain("aureonvendor");
+    expect(res.text).toContain("Aureon");
+  });
+
+  test("routes account pastes/password updates directly without calling LLMs or duplicating failed-step tool calls", async () => {
+    process.env.GROQ_API_KEY = "test-groq-key";
+    process.env.GEMINI_API_KEY = "test-gemini-key";
+    const { runChatTurn } = await import(`../src/agent.ts?cred=${Date.now()}`);
+
+    let llmFetchCount = 0;
+    let addCalls = 0;
+    let genCalls = 0;
+    const baseDeps: import("../src/agent").AgentDeps = {
+      getSnapshot: async () => ({
+        country: "IN",
+        running: false,
+        progress: { phase: "idle", item: null, note: "", runId: null },
+        accounts: { rotateAfterNewGeneration: true, cursor: 0, total: 1, enabledCount: 1, readyCount: 1, usedCount: 0, activeAccountId: "a1", accounts: [] },
+        instagram: { connected: true, username: "aureonvendor", igUserId: "1", brand: "aureon", error: null },
+        library: [],
+        scrapes: [],
+      }),
+      addAccounts: async (input) => {
+        addCalls++;
+        return {
+          added: input.bulk?.includes("nopass") ? 1 : 0,
+          skipped: input.password ? 1 : 0,
+          updated: input.password ? 1 : 0,
+          needsPasswordEmails: input.bulk?.includes("nopass") ? ["nopass@example.com"] : [],
+          accounts: [],
+          nextAccountLabel: "nopass@example.com",
+          nextAccountCanRun: !input.bulk?.includes("nopass"),
+        };
+      },
+      manageAccount: async () => ({ message: "ok", pool: {} as any }),
+      scrapeAsin: async (asin) => ({ asin, url: "", scrapedAt: "", summary: { asin, title: "", url: "", scrapedAt: "", brand: null, price: null, currency: null, listPrice: null, inStock: null, stockText: null, stars: null, reviews: null, category: null, thumbnail: null, imageCount: 0, seller: null }, item: {} }),
+      startGeneration: async (input) => {
+        genCalls++;
+        return { queued: true, asin: input.asin, accountLabel: "a1", accountEmail: "a@b.com" };
+      },
+      publishAsin: async () => ({ runId: "", asin: "B0", published: [], captions: [] }),
+      runPipeline: async () => ({ stage: "published_existing", runId: "r", asin: "B0", published: [] }),
+    };
+
+    // 1. Pasting bare email with stale generate ASIN in earlier history bypasses Groq/Gemini completely and warns about missing password
+    globalThis.fetch = (async () => {
+      llmFetchCount++;
+      return new Response("{}", { status: 500 });
+    }) as typeof fetch;
+
+    const bareTurn = await runChatTurn(
+      [
+        { id: "old1", role: "user", text: "generate B0HM9MTP19", createdAt: "" },
+        { id: "old2", role: "assistant", text: "Queued B0HM9MTP19", createdAt: "" },
+        { id: "now1", role: "user", text: "nopass@example.com", createdAt: "" },
+      ],
+      baseDeps,
+    );
+    expect(llmFetchCount).toBe(0);
+    expect(genCalls).toBe(0);
+    expect(addCalls).toBe(1);
+    expect(bareTurn.provider).toBe("router");
+    expect(bareTurn.text).toContain("needs_login");
+    expect(bareTurn.text).toContain("email:password");
+
+    // 2. If Groq executes a tool on step 1 then throws on step 2, return executed actions ONCE without re-running via Gemini/router
+    let groqStep = 0;
+    globalThis.fetch = (async (input) => {
+      const u = String(input);
+      if (u.includes("groq.com")) {
+        groqStep++;
+        if (groqStep === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: "assistant",
+                    content: null,
+                    tool_calls: [{ id: "tc_gen", type: "function", function: { name: "start_generation", arguments: '{"asin":"B0SAFE1234"}' } }],
+                  },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ error: { message: "transient 500" } }), { status: 500 });
+      }
+      throw new Error("Should not fall through to Gemini after Groq already mutated state");
+    }) as typeof fetch;
+
+    const partialGroq = await runChatTurn(
+      [{ id: "g1", role: "user", text: "generate B0SAFE1234", createdAt: "" }],
+      baseDeps,
+    );
+    expect(partialGroq.provider).toBe("groq");
+    expect(genCalls).toBe(1);
+    expect(partialGroq.actions).toHaveLength(1);
+    expect(partialGroq.actions[0].tool).toBe("start_generation");
+  });
+
+  test("routes shared-password email pastes directly without dropping non-@ password directive lines", async () => {
+    process.env.GROQ_API_KEY = "test-groq-key";
+    process.env.GEMINI_API_KEY = "test-gemini-key";
+    const { runChatTurn } = await import(`../src/agent.ts?sharedpw=${Date.now()}`);
+    const sandbox = await makeSandbox();
+    try {
+      const accMod = await import(`${pathToFileURL(path.join(sandbox, "src", "accounts.ts")).href}?t=${Date.now()}`);
+      let llmCalls = 0;
+      const seenBulkPayloads: string[] = [];
+      globalThis.fetch = (async () => {
+        llmCalls++;
+        return new Response("{}", { status: 500 });
+      }) as typeof fetch;
+
+      const deps: import("../src/agent").AgentDeps = {
+        getSnapshot: async () => ({
+          country: "IN",
+          running: false,
+          progress: { phase: "idle", item: null, note: "", runId: null },
+          accounts: accMod.poolSnapshot(),
+          instagram: { connected: false, username: null, igUserId: null, brand: "aurnecom", error: null },
+          library: [],
+          scrapes: [],
+        }),
+        addAccounts: async (input) => {
+          if (input.bulk) seenBulkPayloads.push(input.bulk);
+          const res = accMod.addAccountsBulk(input.bulk ?? "");
+          const snap = accMod.poolSnapshot(res.pool);
+          const nextAcc = snap.accounts.find((a) => a.isNext);
+          return {
+            added: res.added.length,
+            skipped: res.skipped,
+            updated: res.updated,
+            needsPasswordEmails: res.needsPasswordEmails,
+            nextAccountCanRun: Boolean(nextAcc?.canRun),
+            accounts: snap.accounts,
+            nextAccountLabel: nextAcc?.email || null,
+          };
+        },
+        manageAccount: async () => ({ message: "ok", pool: accMod.poolSnapshot() }),
+        scrapeAsin: async () => ({} as any),
+        startGeneration: async (input) => ({ queued: true, asin: input.asin, accountLabel: null, accountEmail: null }),
+        publishAsin: async () => ({ runId: "r", asin: "B0", published: [], captions: [] }),
+        runPipeline: async () => ({ stage: "published_existing", runId: "r", asin: "B0", published: [] }),
+      };
+
+      const nextLineTurn = await runChatTurn(
+        [
+          {
+            id: "s1",
+            role: "user",
+            text: "Please add these accounts:\nalpha@example.com\nbeta@example.com\nsame password: Shared@1.2",
+            createdAt: "",
+          },
+        ],
+        deps,
+      );
+      expect(llmCalls).toBe(0);
+      expect(nextLineTurn.provider).toBe("router");
+      expect(seenBulkPayloads[0]).toContain("same password: Shared@1.2");
+      expect(nextLineTurn.text).toContain("added 2 mail(s)");
+      expect(nextLineTurn.text).not.toContain("needs_login");
+      expect(accMod.getAccount("alpha")?.password).toBe("Shared@1.2");
+      expect(accMod.getAccount("beta")?.password).toBe("Shared@1.2");
+
+      const inlineTurn = await runChatTurn(
+        [
+          {
+            id: "s2",
+            role: "user",
+            text: "gamma@example.com\ndelta@example.com all these accounts with same pass : BatchPass99",
+            createdAt: "",
+          },
+        ],
+        deps,
+      );
+      expect(llmCalls).toBe(0);
+      expect(inlineTurn.provider).toBe("router");
+      expect(accMod.getAccount("gamma")?.password).toBe("BatchPass99");
+      expect(accMod.getAccount("delta")?.password).toBe("BatchPass99");
+      expect(inlineTurn.text).not.toContain("BatchPass99");
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("src/autodm.ts", () => {
@@ -1410,6 +2250,75 @@ describe("verifyRunCompleteness + repairRunFromMetaUrls + dedupe preservation", 
     expect(reports[0].removed).toEqual(["B0VERIFY11/20261129-110000"]);
     expect(existsSync(incompleteDir)).toBe(true);
     expect(existsSync(worseNewerDir)).toBe(false);
+  });
+
+  test("verifyRunCompleteness handles reused runs with priorExtraImagesCount without double-counting", async () => {
+    const run = await import(`../src/run.ts?t=${Date.now()}`);
+    const outRoot = path.join(sandbox, "out");
+    const img = Buffer.alloc(10_000, 0x11);
+    const vid = Buffer.alloc(12_000, 0x22);
+
+    const completeReused = path.join(outRoot, "B0REUSE001", "20261220-120000");
+    await mkdir(path.join(completeReused, "carousels"), { recursive: true });
+    await mkdir(path.join(completeReused, "reels"), { recursive: true });
+    for (let i = 1; i <= 9; i++) {
+      await writeFile(path.join(completeReused, "carousels", `0${i}-carousel.png`), img);
+    }
+    await writeFile(path.join(completeReused, "reels", "01-reel.mp4"), vid);
+    await writeFile(path.join(completeReused, "reels", "02-reel.mp4"), vid);
+    await writeFile(
+      path.join(completeReused, "meta.json"),
+      JSON.stringify({
+        asin: "B0REUSE001",
+        site: "Pixii — Listing Builder",
+        reused: true,
+        priorExtraImagesCount: 2,
+        galleryImageCount: 3,
+        videoFormats: ["Talking UGC", "Listing Video"],
+        defaultImages: Array.from({ length: 8 }, (_, i) => `carousels/0${i + 1}-carousel.png`),
+        extraImages: ["carousels/09-carousel.png"],
+        carousels: Array.from({ length: 9 }, (_, i) => `carousels/0${i + 1}-carousel.png`),
+        reels: ["reels/01-reel.mp4", "reels/02-reel.mp4"],
+      }),
+    );
+
+    const cfgPixii = {
+      url: "https://platform.pixii.ai/listing-builder",
+      videoFormats: ["Talking UGC", "Listing Video"],
+      galleryImageCount: 3,
+      output: { minBytes: 8_000 },
+    };
+    const vOk = await run.verifyRunCompleteness(completeReused, cfgPixii);
+    expect(vOk.complete).toBe(true);
+    expect(vOk.expectedCarousels).toBe(9);
+    expect(vOk.missingCarousels).toBe(0);
+    expect(vOk.missingReels).toBe(0);
+
+    // Still detects missing extras when priorExtraImagesCount is 0 and only 6 defaults were saved
+    const incompleteReused = path.join(outRoot, "B0REUSE002", "20261220-120001");
+    await mkdir(path.join(incompleteReused, "carousels"), { recursive: true });
+    for (let i = 1; i <= 6; i++) {
+      await writeFile(path.join(incompleteReused, "carousels", `0${i}-carousel.png`), img);
+    }
+    await writeFile(
+      path.join(incompleteReused, "meta.json"),
+      JSON.stringify({
+        asin: "B0REUSE002",
+        site: "Pixii — Listing Builder",
+        reused: true,
+        priorExtraImagesCount: 0,
+        galleryImageCount: 3,
+        videoFormats: [],
+        defaultImages: Array.from({ length: 6 }, (_, i) => `carousels/0${i + 1}-carousel.png`),
+        extraImages: [],
+        carousels: Array.from({ length: 6 }, (_, i) => `carousels/0${i + 1}-carousel.png`),
+        reels: [],
+      }),
+    );
+    const vMiss = await run.verifyRunCompleteness(incompleteReused, { ...cfgPixii, videoFormats: [] });
+    expect(vMiss.complete).toBe(false);
+    expect(vMiss.expectedCarousels).toBe(9);
+    expect(vMiss.missingCarousels).toBe(3);
   });
 });
 
@@ -1924,11 +2833,42 @@ describe("src/branding.ts", () => {
 
       if (reels.length === 1) {
         expect(res.stampedVideos).toBe(1);
-        const vidStat = await stat(path.join(runDir, "reels", "01-reel.mp4"));
-        expect(vidStat.size).toBeGreaterThan(2000);
+        const vidPath = path.join(runDir, "reels", "01-reel.mp4");
+        const beforeCtaSize = (await stat(vidPath)).size;
+        expect(beforeCtaSize).toBeGreaterThan(2000);
+
+        const ctaOk = await branding.applyReelCtaOverlay(vidPath, {
+          text: 'Comment "DM" for Link',
+          sharedBrowser: browser,
+        });
+        expect(ctaOk).toBe(true);
+        const afterCtaSize = (await stat(vidPath)).size;
+        expect(afterCtaSize).toBeGreaterThan(2000);
+        expect(afterCtaSize).not.toBe(beforeCtaSize);
       }
     } finally {
       await browser.close();
     }
   }, 45_000);
+
+  test("buildBrandedVideoPrompt keeps [7-10s CTA] Hindi line at end and fitVideoPromptToMaxLength preserves CTA", async () => {
+    const { DEFAULT_VIDEO_PROMPT } = await import(`${pathToFileURL(path.join(sandbox, "src", "config.ts")).href}?t=${Date.now()}`);
+    const branding = await import(`${pathToFileURL(path.join(sandbox, "src", "branding.ts")).href}?t=${Date.now()}`);
+    const run = await import(`${pathToFileURL(path.join(sandbox, "src", "run.ts")).href}?t=${Date.now()}`);
+
+    const prompt = branding.buildBrandedVideoPrompt({
+      baseVideoPrompt: DEFAULT_VIDEO_PROMPT,
+      profile: { brandName: "Aureon Finds", niche: "Home Essentials", videoBrandNote: "Bold crisp Hindi" },
+      username: "aureonvendor",
+      userPrompt: "Show easy kitchen installation",
+    });
+    expect(prompt).toContain("Aureon Finds (@aureonvendor)");
+    expect(prompt.endsWith('"प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें, लिंक DM में पाएं"')).toBe(true);
+    expect(prompt.indexOf("Show easy kitchen installation")).toBeLessThan(prompt.indexOf("[7-10s CTA]"));
+
+    const compact = run.fitVideoPromptToMaxLength(prompt, 240);
+    expect(compact.length).toBeLessThanOrEqual(240);
+    expect(compact).toContain("[7-10s CTA]");
+    expect(compact).toContain("प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें");
+  });
 });

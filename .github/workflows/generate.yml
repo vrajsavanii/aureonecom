@@ -15,6 +15,18 @@ on:
         description: "Optional custom prompt override"
         required: false
         default: ""
+      galleryPrompt:
+        description: "Optional prompt for the 3 high-conversion Gallery Image shots"
+        required: false
+        default: ""
+      videoFormats:
+        description: "Optional comma-separated Reel formats (defaults to Talking UGC, Talking UGC, Listing Video; set none to skip)"
+        required: false
+        default: ""
+      videoPrompt:
+        description: "Optional prompt override for Hindi DM-link Reels"
+        required: false
+        default: ""
       jobIds:
         description: "Comma-separated Cloud Worker job IDs"
         required: false
@@ -92,6 +104,9 @@ jobs:
           ASINS: ${{ github.event.inputs.asins }}
           COUNTRY: ${{ github.event.inputs.country }}
           PROMPT: ${{ github.event.inputs.prompt }}
+          GALLERY_PROMPT: ${{ github.event.inputs.galleryPrompt }}
+          VIDEO_FORMATS: ${{ github.event.inputs.videoFormats }}
+          VIDEO_PROMPT: ${{ github.event.inputs.videoPrompt }}
           GITHUB_JOB_IDS: ${{ github.event.inputs.jobIds }}
           TARGET_IG_USER_ID: ${{ github.event.inputs.targetIgUserId }}
           TARGET_USERNAME: ${{ github.event.inputs.targetUsername }}

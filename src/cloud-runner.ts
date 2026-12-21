@@ -67,9 +67,10 @@ function makeInitialSteps(): CloudJobStep[] {
     { id: "boot", label: "Launch Cloud Runner & Chromium", state: "active" },
     { id: "login", label: "Sign in to Pixii", state: "pending" },
     { id: "setup", label: "Configure Amazon India ASIN", state: "pending" },
-    { id: "images", label: "Generate Carousel Images", state: "pending" },
-    { id: "videos", label: "Render Hindi Product Reels", state: "pending" },
-    { id: "upload", label: "Upload Media to Cloud Gallery", state: "pending" },
+    { id: "images", label: "Generate Default Listing Images", state: "pending" },
+    { id: "gallery", label: "Generate 3 High-Conversion Prompt Images", state: "pending" },
+    { id: "videos", label: "Render 3 Hindi DM-Link Reels", state: "pending" },
+    { id: "upload", label: "Upload Images & Reels to Cloud Gallery", state: "pending" },
   ];
 }
 
@@ -228,7 +229,7 @@ async function uploadGeneratedRun(
   await mapWithConcurrency(carousels, 2, async (rel) => {
     const full = path.join(dir, rel);
     const jpeg = await toJpeg(full).catch(() => full);
-    const asset = await publicMediaAsset(jpeg, runId, OUT_ROOT, { permanent: true, gdrive });
+    const asset = await publicMediaAsset(jpeg, runId, OUT_ROOT, { permanent: true, gdrive, verify: true });
     const size = (await stat(full).catch(() => ({ size: 0 }))).size;
     outCarousels.push({
       name: rel,
@@ -242,7 +243,7 @@ async function uploadGeneratedRun(
 
   await mapWithConcurrency(reels, 2, async (rel) => {
     const full = path.join(dir, rel);
-    const asset = await publicMediaAsset(full, runId, OUT_ROOT, { permanent: true, gdrive });
+    const asset = await publicMediaAsset(full, runId, OUT_ROOT, { permanent: true, gdrive, verify: true });
     const size = (await stat(full).catch(() => ({ size: 0 }))).size;
     outReels.push({
       name: rel,
@@ -348,8 +349,8 @@ async function main() {
       steps,
     });
 
-    // Optional Apify title lookup so Gallery card shows friendly product title
-    const scraped = await scrapeAsin(asin, (m) => console.log(`  · ${m}`), amazonDomain(siteCfg.country)).catch(() => null);
+    // Reuse cached out/scrape/<ASIN>.json first; only scrape Apify once when missing.
+    const scraped = await scrapeAsin(asin, (m) => console.log(`  · ${m}`), siteCfg.country).catch(() => null);
     const productTitle = scraped?.summary?.title?.trim() || asin;
 
     setStep(steps, "boot", "done");
@@ -395,11 +396,17 @@ async function main() {
             setStep(steps, "setup", "done");
             setStep(steps, "images", "active");
             changed = true;
+          } else if (ev.step.startsWith("gallery")) {
+            setStep(steps, "images", "done");
+            setStep(steps, "gallery", "active");
+            changed = true;
           } else if (ev.step === "videos" || ev.step.startsWith("video")) {
             setStep(steps, "images", "done");
+            setStep(steps, "gallery", "done");
             setStep(steps, "videos", "active");
             changed = true;
           } else if (ev.step === "save") {
+            setStep(steps, "gallery", "done");
             setStep(steps, "videos", "done");
             setStep(steps, "upload", "active");
             changed = true;
@@ -411,9 +418,14 @@ async function main() {
             changed = true;
           } else if (ev.step === "images") {
             setStep(steps, "images", "done");
-            setStep(steps, "videos", "active");
+            setStep(steps, "gallery", "active");
             changed = true;
           } else if (ev.step === "videos" || ev.step.startsWith("video")) {
+            setStep(steps, "gallery", "done");
+            setStep(steps, "videos", "done");
+            changed = true;
+          } else if (ev.step === "save") {
+            setStep(steps, "gallery", "done");
             setStep(steps, "videos", "done");
             changed = true;
           }
@@ -434,7 +446,21 @@ async function main() {
       let context: Awaited<ReturnType<typeof launch>> | null = null;
       try {
         context = await launch(false, 1440, 900, profileDir);
+        const galleryPrompt = (process.env.GALLERY_PROMPT || "").trim();
+        const galleryCountRaw = process.env.GALLERY_COUNT ? Number(process.env.GALLERY_COUNT) : undefined;
+        const videoFormatsRaw = (process.env.VIDEO_FORMATS || "").trim();
+        const videoFormats =
+          /^(?:none|skip|off|0)$/i.test(videoFormatsRaw)
+            ? []
+            : videoFormatsRaw
+              ? videoFormatsRaw.split(",").map((s) => s.trim()).filter(Boolean)
+              : undefined;
+        const videoPrompt = (process.env.VIDEO_PROMPT || "").trim();
         const result = await generateOne(context, siteCfg, asin, OUT_ROOT, false, prompt, onProgress, account, {
+          ...(galleryPrompt ? { galleryPrompt } : {}),
+          ...(typeof galleryCountRaw === "number" && Number.isFinite(galleryCountRaw) ? { galleryImageCount: galleryCountRaw } : {}),
+          ...(videoFormats !== undefined ? { videoFormats } : {}),
+          ...(videoPrompt ? { videoPrompt } : {}),
           targetIgUserId,
           targetUsername,
           brandProfile: targetBrandProfile,
@@ -443,6 +469,7 @@ async function main() {
         await context.close();
         context = null;
 
+        setStep(steps, "gallery", "done");
         setStep(steps, "videos", "done");
         setStep(steps, "upload", "active");
         await postJobUpdate(wCfg, jobId, {
