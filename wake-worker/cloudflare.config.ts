@@ -20,7 +20,7 @@ const workerConfig = defineWorker({
       worker: "aureon-studio-wake",
       exportName: "LightningAuthVault",
     }),
-    APP_URL: bindings.text("https://4173-REPLACE_STUDIO_ID-app.studios.litng.ai"),
+    APP_URL: bindings.text("https://4173-01maea8asvm3g5y6zcqfj5zngh-app.studios.litng.ai"),
     LIGHTNING_API_BASE: bindings.text("https://platform.lightning.ai"),
     LIGHTNING_PROJECT_ID: bindings.secret(),
     LIGHTNING_STUDIO_ID: bindings.secret(),
