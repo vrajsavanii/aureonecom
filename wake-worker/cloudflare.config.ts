@@ -12,6 +12,8 @@ const workerConfig = defineWorker({
     logs: { enabled: true, headSamplingRate: 1 },
     traces: { enabled: true, headSamplingRate: 0.05 },
   },
+  // Peak IST scheduling runs via self-scheduling SQLite Durable Object alarm()
+  // so this Worker uses 0 Cloudflare Cron Trigger slots (free plan limit is 5/account).
   exports: {
     LightningAuthVault: exports.durableObject({ storage: "sqlite" }),
   },
@@ -22,9 +24,12 @@ const workerConfig = defineWorker({
     }),
     APP_URL: bindings.text("https://4173-01maj11m85hmjpnrj1pmqf1h5m-app.studios.litng.ai"),
     LIGHTNING_API_BASE: bindings.text("https://platform.lightning.ai"),
+    TARGET_IG_USERNAME: bindings.text("aureonvendor"),
     LIGHTNING_PROJECT_ID: bindings.secret(),
     LIGHTNING_STUDIO_ID: bindings.secret(),
     WAKE_PIN: bindings.secret(),
+    APP_ACCESS_PIN: bindings.secret(),
+    NTFY_TOPIC: bindings.secret(),
   },
 });
 

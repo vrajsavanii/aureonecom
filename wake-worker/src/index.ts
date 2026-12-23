@@ -4,7 +4,30 @@ import type { Env } from "../cloudflare.config";
 const WAKE_COOKIE_NAME = "wake_pin";
 const COOKIE_MAX_AGE_SEC = 30 * 24 * 3600;
 const TOKEN_SAFETY_BUFFER_MS = 90_000;
+const ALERT_COOLDOWN_MS = 20 * 60_000;
+const WAKE_TIMEOUT_MS = 10 * 60_000;
+const GENERATE_TIMEOUT_MS = 32 * 60_000;
+const SLOT_CAROUSELS_TARGET = 1;
+const SLOT_REELS_TARGET = 3;
+// Pacing offsets (ms) inside each slot so Instagram never triggers 4/2207051 spam-guard cooldown.
+const PACING_OFFSETS_MS = [0, 6 * 60_000, 14 * 60_000, 22 * 60_000];
 const textEncoder = new TextEncoder();
+
+export type PeakSlotDef = {
+  id: string;
+  label: string;
+  cron: string;
+  wakeIst: string;
+  postIst: string;
+  utcHour: number;
+  utcMinute: number;
+};
+
+const PEAK_SLOTS: PeakSlotDef[] = [
+  { id: "morning", label: "Morning Commute", cron: "55 4 * * *", wakeIst: "10:25 AM IST", postIst: "10:30 AM IST", utcHour: 4, utcMinute: 55 },
+  { id: "lunch", label: "Lunch Scroll Peak", cron: "55 7 * * *", wakeIst: "1:25 PM IST", postIst: "1:30 PM IST", utcHour: 7, utcMinute: 55 },
+  { id: "evening", label: "Prime Evening Checkout", cron: "55 14 * * *", wakeIst: "8:25 PM IST", postIst: "8:30 PM IST", utcHour: 14, utcMinute: 55 },
+];
 
 type OAuthSessionRow = {
   id: number;
@@ -23,6 +46,78 @@ type ParsedStudioStatus = {
   computeConfig: unknown;
   rawStatusCode: number;
   error?: string;
+};
+
+type SlotQueueItem = {
+  id: string;
+  runId: string;
+  asin: string;
+  mode: "carousel" | "reel";
+  files: string[];
+  dueAt: number;
+  status: "pending" | "publishing" | "done" | "error" | "skipped";
+  permalink?: string | null;
+  error?: string | null;
+};
+
+type SlotPhase =
+  | "idle"
+  | "waking"
+  | "checking_stock"
+  | "waiting_accounts"
+  | "generating"
+  | "publishing"
+  | "done"
+  | "error";
+
+type ActiveSlotState = {
+  slotId: string;
+  label: string;
+  trigger: "cron" | "manual" | "restock";
+  phase: SlotPhase;
+  startedAt: number;
+  updatedAt: number;
+  wakeDeadlineAt: number | null;
+  genStartedAt: number | null;
+  genAsin: string | null;
+  queue: SlotQueueItem[];
+  lastMessage: string;
+  stockSummary?: {
+    unpublishedCarousels: number;
+    unpublishedReels: number;
+    unusedAccounts: number;
+  };
+  cooldownHit?: boolean;
+};
+
+type SlotHistoryEntry = {
+  at: string;
+  slotId: string;
+  label: string;
+  trigger: string;
+  status: "done" | "partial" | "waiting_accounts" | "error";
+  published: number;
+  failed: number;
+  summary: string;
+  links: string[];
+};
+
+type StudioRunRecord = {
+  id: string;
+  asin: string;
+  savedAt?: string | null;
+  carousels?: Array<{ name: string }>;
+  reels?: Array<{ name: string }>;
+  published?: Array<{ mode?: string; files?: string[] }>;
+  verification?: { complete?: boolean };
+};
+
+type StockInventory = {
+  unpublishedCarousels: Array<{ runId: string; asin: string; files: string[] }>;
+  unpublishedReels: Array<{ runId: string; asin: string; file: string }>;
+  unusedAccounts: number;
+  cachedAsins: string[];
+  allRunAsins: Set<string>;
 };
 
 async function sha256Bytes(value: string): Promise<Uint8Array> {
@@ -156,14 +251,27 @@ function parseCodeStatus(data: unknown, statusCode: number): ParsedStudioStatus 
   const startupPercentage = typeof pctRaw === "number" && Number.isFinite(pctRaw) ? pctRaw : null;
   const computeConfig = nested.computeConfig ?? obj.computeConfig ?? null;
 
-  return {
-    ok: true,
-    phase,
-    startupStages,
-    startupPercentage,
-    computeConfig,
-    rawStatusCode: statusCode,
-  };
+  return { ok: true, phase, startupStages, startupPercentage, computeConfig, rawStatusCode: statusCode };
+}
+
+function nextSlotRunUtc(nowMs = Date.now()): { slot: PeakSlotDef; nextWakeAt: string } {
+  const now = new Date(nowMs);
+  let best: { slot: PeakSlotDef; ts: number } | null = null;
+  for (const slot of PEAK_SLOTS) {
+    const candidate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), slot.utcHour, slot.utcMinute, 0, 0));
+    if (candidate.getTime() <= nowMs + 1_000) candidate.setUTCDate(candidate.getUTCDate() + 1);
+    if (!best || candidate.getTime() < best.ts) best = { slot, ts: candidate.getTime() };
+  }
+  return { slot: best!.slot, nextWakeAt: new Date(best!.ts).toISOString() };
+}
+
+function extractAsinsFromText(raw: string): string[] {
+  const matches = raw.toUpperCase().match(/\bB0[A-Z0-9]{8}\b/g) ?? [];
+  return [...new Set(matches)];
+}
+
+function isMetaCooldownError(msg: string): boolean {
+  return /2207051|restrict certain activity|spam|rate limit|action.*block|too many requests|code["']?\s*:\s*4\b/i.test(msg);
 }
 
 async function checkAppHealth(appUrl: string, timeoutMs = 3_000): Promise<{ ok: boolean; status: number }> {
@@ -184,6 +292,79 @@ async function checkAppHealth(appUrl: string, timeoutMs = 3_000): Promise<{ ok: 
   }
 }
 
+function buildStockInventory(
+  runs: StudioRunRecord[],
+  stateJson: { accounts?: { accounts?: Array<{ enabled?: boolean; status?: string; canRun?: boolean }> } },
+  scrapes: Array<{ asin?: string }>,
+): StockInventory {
+  const sorted = [...runs].sort((a, b) => {
+    const ca = a.verification?.complete ? 1 : 0;
+    const cb = b.verification?.complete ? 1 : 0;
+    if (cb !== ca) return cb - ca;
+    return String(b.savedAt ?? b.id).localeCompare(String(a.savedAt ?? a.id));
+  });
+
+  const unpublishedCarousels: StockInventory["unpublishedCarousels"] = [];
+  const unpublishedReels: StockInventory["unpublishedReels"] = [];
+  const allRunAsins = new Set<string>();
+
+  for (const run of sorted) {
+    if (run.asin) allRunAsins.add(run.asin.toUpperCase());
+    const pub = Array.isArray(run.published) ? run.published : [];
+    const hasCarouselPub = pub.some((p) => p.mode === "carousel");
+    const publishedReelFiles = new Set<string>();
+    for (const p of pub) {
+      if (p.mode === "reel" && Array.isArray(p.files)) {
+        for (const f of p.files) publishedReelFiles.add(f);
+      }
+    }
+
+    const carFiles = (run.carousels ?? []).map((c) => c.name).filter(Boolean);
+    if (!hasCarouselPub && carFiles.length > 0) {
+      unpublishedCarousels.push({ runId: run.id, asin: run.asin, files: carFiles.slice(0, 10) });
+    }
+    for (const r of run.reels ?? []) {
+      if (r.name && !publishedReelFiles.has(r.name)) {
+        unpublishedReels.push({ runId: run.id, asin: run.asin, file: r.name });
+      }
+    }
+  }
+
+  const accList = stateJson?.accounts?.accounts ?? [];
+  const unusedAccounts = accList.filter(
+    (a) => a.enabled !== false && a.canRun === true && a.status !== "used" && a.status !== "exhausted",
+  ).length;
+
+  const cachedAsins = (Array.isArray(scrapes) ? scrapes : [])
+    .map((s) => String(s?.asin ?? "").trim().toUpperCase())
+    .filter((a) => /^[A-Z0-9]{10}$/.test(a));
+
+  return { unpublishedCarousels, unpublishedReels, unusedAccounts, cachedAsins: [...new Set(cachedAsins)], allRunAsins };
+}
+
+function buildPacedQueue(inv: StockInventory, nowMs: number, allowPartial = false): SlotQueueItem[] {
+  const carPick = inv.unpublishedCarousels.slice(0, SLOT_CAROUSELS_TARGET);
+  const reelPick = inv.unpublishedReels.slice(0, SLOT_REELS_TARGET);
+  const items: Array<{ runId: string; asin: string; mode: "carousel" | "reel"; files: string[] }> = [];
+
+  for (const c of carPick) items.push({ runId: c.runId, asin: c.asin, mode: "carousel", files: c.files });
+  for (const r of reelPick) items.push({ runId: r.runId, asin: r.asin, mode: "reel", files: [r.file] });
+
+  if (!allowPartial && (carPick.length < SLOT_CAROUSELS_TARGET || reelPick.length < SLOT_REELS_TARGET)) {
+    return [];
+  }
+
+  return items.map((it, idx) => ({
+    id: `${it.mode}-${idx + 1}-${Date.now().toString(36)}`,
+    runId: it.runId,
+    asin: it.asin,
+    mode: it.mode,
+    files: it.files,
+    dueAt: nowMs + (PACING_OFFSETS_MS[idx] ?? idx * 7 * 60_000),
+    status: "pending",
+  }));
+}
+
 export class LightningAuthVault extends DurableObject<Env> {
   private refreshInFlight: Promise<OAuthSessionRow> | null = null;
 
@@ -198,13 +379,45 @@ export class LightningAuthVault extends DurableObject<Env> {
           access_expires_at INTEGER NOT NULL,
           refresh_expires_at INTEGER,
           updated_at INTEGER NOT NULL
-        )
+        );
+        CREATE TABLE IF NOT EXISTS scheduler_meta (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          enabled INTEGER NOT NULL DEFAULT 1,
+          active_slot_json TEXT,
+          pending_accounts_text TEXT,
+          pending_asins_json TEXT NOT NULL DEFAULT '[]',
+          history_json TEXT NOT NULL DEFAULT '[]',
+          last_alert_at INTEGER NOT NULL DEFAULT 0,
+          next_slot_alarm_at INTEGER NOT NULL DEFAULT 0,
+          next_slot_id TEXT,
+          updated_at INTEGER NOT NULL DEFAULT 0
+        );
       `);
+      this.ctx.storage.sql.exec(
+        "INSERT OR IGNORE INTO scheduler_meta (id, enabled, pending_asins_json, history_json, last_alert_at, updated_at) VALUES (1, 1, '[]', '[]', 0, ?)",
+        Date.now(),
+      );
+      // Migrate existing DO instances created before self-scheduling alarm columns existed.
+      const cols = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(scheduler_meta)").toArray().map((c) => c.name);
+      if (!cols.includes("next_slot_alarm_at")) {
+        this.ctx.storage.sql.exec("ALTER TABLE scheduler_meta ADD COLUMN next_slot_alarm_at INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!cols.includes("next_slot_id")) {
+        this.ctx.storage.sql.exec("ALTER TABLE scheduler_meta ADD COLUMN next_slot_id TEXT");
+      }
     });
   }
 
   private apiBase(): string {
     return (this.env.LIGHTNING_API_BASE || "https://platform.lightning.ai").trim().replace(/\/+$/, "");
+  }
+
+  private appUrl(): string {
+    return (this.env.APP_URL || "").trim().replace(/\/+$/, "");
+  }
+
+  private targetIgUsername(): string {
+    return (this.env.TARGET_IG_USERNAME || "aureonvendor").trim().replace(/^@+/, "");
   }
 
   private readSession(): OAuthSessionRow | null {
@@ -233,11 +446,117 @@ export class LightningAuthVault extends DurableObject<Env> {
     return { id: 1, ...row };
   }
 
+  private readMeta(): {
+    enabled: boolean;
+    activeSlot: ActiveSlotState | null;
+    pendingAccountsText: string;
+    pendingAsins: string[];
+    history: SlotHistoryEntry[];
+    lastAlertAt: number;
+    nextSlotAlarmAt: number;
+    nextSlotId: string | null;
+    updatedAt: number;
+  } {
+    const row = this.ctx.storage.sql
+      .exec<{
+        enabled: number;
+        active_slot_json: string | null;
+        pending_accounts_text: string | null;
+        pending_asins_json: string;
+        history_json: string;
+        last_alert_at: number;
+        next_slot_alarm_at: number;
+        next_slot_id: string | null;
+        updated_at: number;
+      }>("SELECT * FROM scheduler_meta WHERE id = 1")
+      .one();
+
+    const safeJson = <T>(raw: string | null, fallback: T): T => {
+      if (!raw) return fallback;
+      try {
+        return JSON.parse(raw) as T;
+      } catch {
+        return fallback;
+      }
+    };
+
+    return {
+      enabled: row.enabled !== 0,
+      activeSlot: safeJson<ActiveSlotState | null>(row.active_slot_json, null),
+      pendingAccountsText: row.pending_accounts_text ?? "",
+      pendingAsins: safeJson<string[]>(row.pending_asins_json, []),
+      history: safeJson<SlotHistoryEntry[]>(row.history_json, []),
+      lastAlertAt: row.last_alert_at ?? 0,
+      nextSlotAlarmAt: row.next_slot_alarm_at ?? 0,
+      nextSlotId: row.next_slot_id ?? null,
+      updatedAt: row.updated_at ?? 0,
+    };
+  }
+
+  private writeMeta(patch: {
+    enabled?: boolean;
+    activeSlot?: ActiveSlotState | null;
+    pendingAccountsText?: string | null;
+    pendingAsins?: string[];
+    history?: SlotHistoryEntry[];
+    lastAlertAt?: number;
+    nextSlotAlarmAt?: number;
+    nextSlotId?: string | null;
+  }): void {
+    const cur = this.readMeta();
+    const enabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : cur.enabled ? 1 : 0;
+    const activeSlotJson = patch.activeSlot !== undefined ? (patch.activeSlot ? JSON.stringify(patch.activeSlot) : null) : cur.activeSlot ? JSON.stringify(cur.activeSlot) : null;
+    const pendingAccountsText = patch.pendingAccountsText !== undefined ? (patch.pendingAccountsText || null) : cur.pendingAccountsText || null;
+    const pendingAsinsJson = JSON.stringify(patch.pendingAsins ?? cur.pendingAsins);
+    const historyJson = JSON.stringify((patch.history ?? cur.history).slice(0, 20));
+    const lastAlertAt = patch.lastAlertAt !== undefined ? patch.lastAlertAt : cur.lastAlertAt;
+    const nextSlotAlarmAt = patch.nextSlotAlarmAt !== undefined ? patch.nextSlotAlarmAt : cur.nextSlotAlarmAt;
+    const nextSlotId = patch.nextSlotId !== undefined ? patch.nextSlotId : cur.nextSlotId;
+    this.ctx.storage.sql.exec(
+      `UPDATE scheduler_meta
+       SET enabled = ?, active_slot_json = ?, pending_accounts_text = ?, pending_asins_json = ?, history_json = ?, last_alert_at = ?, next_slot_alarm_at = ?, next_slot_id = ?, updated_at = ?
+       WHERE id = 1`,
+      enabled,
+      activeSlotJson,
+      pendingAccountsText,
+      pendingAsinsJson,
+      historyJson,
+      lastAlertAt,
+      nextSlotAlarmAt,
+      nextSlotId,
+      Date.now(),
+    );
+  }
+
+  private isSlotInFlight(slot: ActiveSlotState | null): boolean {
+    return Boolean(slot && (slot.phase === "waking" || slot.phase === "checking_stock" || slot.phase === "generating" || slot.phase === "publishing"));
+  }
+
+  /** Arms the single Durable Object alarm for the next peak IST slot (uses 0 Cron Triggers). */
+  private async scheduleNextPeakAlarm(): Promise<void> {
+    const meta = this.readMeta();
+    if (!meta.enabled) {
+      this.writeMeta({ nextSlotAlarmAt: 0, nextSlotId: null });
+      if (!this.isSlotInFlight(meta.activeSlot)) {
+        await this.ctx.storage.deleteAlarm().catch(() => {});
+      }
+      return;
+    }
+    if (this.isSlotInFlight(meta.activeSlot)) return;
+    const { slot, nextWakeAt } = nextSlotRunUtc();
+    const wakeTs = Date.parse(nextWakeAt);
+    this.writeMeta({ nextSlotAlarmAt: wakeTs, nextSlotId: slot.id });
+    await this.ctx.storage.setAlarm(wakeTs);
+  }
+
+  private pushHistory(entry: SlotHistoryEntry): void {
+    const cur = this.readMeta();
+    this.writeMeta({ history: [entry, ...cur.history].slice(0, 20) });
+  }
+
   private async getValidAccessToken(forceRefresh = false): Promise<string> {
     const session = this.readSession();
-    if (!session) {
-      throw new Error("Lightning OAuth session not seeded yet — run link-lightning.ps1");
-    }
+    if (!session) throw new Error("Lightning OAuth session not seeded yet — run link-lightning.ps1");
     const stillValid = !forceRefresh && session.access_expires_at - TOKEN_SAFETY_BUFFER_MS > Date.now();
     if (stillValid) return session.access_token;
 
@@ -277,22 +596,19 @@ export class LightningAuthVault extends DurableObject<Env> {
     const now = Date.now();
     const expiresInSec = Number(json.expires_in ?? 3600);
     const refreshExpiresInSec = Number(json.refresh_expires_in ?? 0);
-    const saved = this.writeSession({
+    return this.writeSession({
       access_token: accessToken,
       refresh_token: refreshToken,
       access_expires_at: now + Math.max(60, expiresInSec) * 1000,
       refresh_expires_at: refreshExpiresInSec > 0 ? now + refreshExpiresInSec * 1000 : current.refresh_expires_at,
       updated_at: now,
     });
-    return saved;
   }
 
   private studioPath(): string {
     const projectId = (this.env.LIGHTNING_PROJECT_ID ?? "").trim();
     const studioId = (this.env.LIGHTNING_STUDIO_ID ?? "").trim();
-    if (!projectId || !studioId) {
-      throw new Error("LIGHTNING_PROJECT_ID or LIGHTNING_STUDIO_ID secret is missing");
-    }
+    if (!projectId || !studioId) throw new Error("LIGHTNING_PROJECT_ID or LIGHTNING_STUDIO_ID secret is missing");
     return `/v1/projects/${encodeURIComponent(projectId)}/cloudspaces/${encodeURIComponent(studioId)}`;
   }
 
@@ -301,10 +617,7 @@ export class LightningAuthVault extends DurableObject<Env> {
     const run = (tok: string) =>
       fetch(`${this.apiBase()}${this.studioPath()}${pathSuffix}`, {
         ...init,
-        headers: {
-          ...(init.headers ?? {}),
-          authorization: `Bearer ${tok}`,
-        },
+        headers: { ...(init.headers ?? {}), authorization: `Bearer ${tok}` },
         signal: AbortSignal.timeout(15_000),
       });
 
@@ -314,6 +627,83 @@ export class LightningAuthVault extends DurableObject<Env> {
       res = await run(refreshed);
     }
     return res;
+  }
+
+  /** Calls the protected Aureon Studio API on Lightning with X-App-Pin + Origin (required by lightning-router). */
+  private async studioApi<T = unknown>(
+    path: string,
+    options: { method?: string; body?: unknown; timeoutMs?: number } = {},
+  ): Promise<{ ok: boolean; status: number; data: T | null; error?: string }> {
+    const base = this.appUrl();
+    const appPin = (this.env.APP_ACCESS_PIN ?? "").trim();
+    if (!base || !appPin) {
+      return { ok: false, status: 0, data: null, error: "APP_URL or APP_ACCESS_PIN missing on Worker" };
+    }
+    const method = options.method ?? (options.body !== undefined ? "POST" : "GET");
+    const headers: Record<string, string> = {
+      "x-app-pin": appPin,
+      origin: base,
+      referer: `${base}/`,
+      "user-agent": "aureon-studio-wake/1.0",
+    };
+    if (options.body !== undefined) headers["content-type"] = "application/json";
+    try {
+      const res = await fetch(`${base}${path}`, {
+        method,
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        signal: AbortSignal.timeout(options.timeoutMs ?? 25_000),
+      });
+      const text = await res.text().catch(() => "");
+      let parsed: unknown = null;
+      try {
+        parsed = text ? JSON.parse(text) : null;
+      } catch {
+        parsed = null;
+      }
+      if (!res.ok) {
+        const errMsg =
+          (parsed && typeof parsed === "object" && typeof (parsed as { error?: unknown }).error === "string"
+            ? (parsed as { error: string }).error
+            : text.slice(0, 220)) || `HTTP ${res.status}`;
+        return { ok: false, status: res.status, data: parsed as T | null, error: errMsg };
+      }
+      return { ok: true, status: res.status, data: parsed as T };
+    } catch (err) {
+      return { ok: false, status: 0, data: null, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private async sendPhoneAlert(title: string, message: string, options: { force?: boolean; workerBase?: string; priority?: string } = {}): Promise<{ sent: boolean; reason?: string }> {
+    const topic = (this.env.NTFY_TOPIC ?? "").trim();
+    if (!topic) return { sent: false, reason: "NTFY_TOPIC not configured" };
+
+    const meta = this.readMeta();
+    if (!options.force && Date.now() - meta.lastAlertAt < ALERT_COOLDOWN_MS) {
+      return { sent: false, reason: "cooldown" };
+    }
+
+    const clickUrl = `${(options.workerBase || "https://aureon-studio-wake.aureonecom.workers.dev").replace(/\/+$/, "")}/restock`;
+    try {
+      const res = await fetch(`https://ntfy.sh/${encodeURIComponent(topic)}`, {
+        method: "POST",
+        headers: {
+          Title: title,
+          Priority: options.priority || "high",
+          Tags: "warning,robot",
+          Click: clickUrl,
+        },
+        body: message,
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) {
+        return { sent: false, reason: `ntfy HTTP ${res.status}` };
+      }
+      if (!options.force) this.writeMeta({ lastAlertAt: Date.now() });
+      return { sent: true };
+    } catch (err) {
+      return { sent: false, reason: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   async seedLogin(raw: unknown): Promise<{
@@ -349,28 +739,12 @@ export class LightningAuthVault extends DurableObject<Env> {
       const res = await this.lightningFetch("/codestatus", { method: "GET" });
       if (!res.ok) {
         const text = (await res.text().catch(() => "")).slice(0, 240);
-        return {
-          ok: false,
-          phase: "ERROR",
-          startupStages: null,
-          startupPercentage: null,
-          computeConfig: null,
-          rawStatusCode: res.status,
-          error: text || `HTTP ${res.status}`,
-        };
+        return { ok: false, phase: "ERROR", startupStages: null, startupPercentage: null, computeConfig: null, rawStatusCode: res.status, error: text || `HTTP ${res.status}` };
       }
       const data = await res.json().catch(() => ({}));
       return parseCodeStatus(data, res.status);
     } catch (err) {
-      return {
-        ok: false,
-        phase: "ERROR",
-        startupStages: null,
-        startupPercentage: null,
-        computeConfig: null,
-        rawStatusCode: 0,
-        error: err instanceof Error ? err.message : String(err),
-      };
+      return { ok: false, phase: "ERROR", startupStages: null, startupPercentage: null, computeConfig: null, rawStatusCode: 0, error: err instanceof Error ? err.message : String(err) };
     }
   }
 
@@ -380,19 +754,478 @@ export class LightningAuthVault extends DurableObject<Env> {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ computeConfig: { name: "cpu-4", spot: false } }),
     });
-    if (res.ok) {
-      return { ok: true, statusCode: res.status };
-    }
+    if (res.ok) return { ok: true, statusCode: res.status };
     const text = (await res.text().catch(() => "")).slice(0, 240);
     if (res.status === 409 || /already (running|started|starting)/i.test(text)) {
       return { ok: true, alreadyRunning: true, statusCode: res.status, detail: text || "already running" };
     }
     return { ok: false, statusCode: res.status, detail: text || `HTTP ${res.status}` };
   }
+
+  async getScheduleSnapshot(): Promise<{
+    enabled: boolean;
+    alarmArmedAt: string | null;
+    slots: PeakSlotDef[];
+    nextSlot: { slot: PeakSlotDef; nextWakeAt: string };
+    activeSlot: ActiveSlotState | null;
+    pendingAccountsQueued: boolean;
+    pendingAsins: string[];
+    ntfyConfigured: boolean;
+    ntfySubscribeUrl: string | null;
+    history: SlotHistoryEntry[];
+  }> {
+    const cur = this.readMeta();
+    if (cur.enabled && !this.isSlotInFlight(cur.activeSlot) && cur.nextSlotAlarmAt <= Date.now()) {
+      await this.scheduleNextPeakAlarm();
+    }
+    const meta = this.readMeta();
+    const topic = (this.env.NTFY_TOPIC ?? "").trim();
+    return {
+      enabled: meta.enabled,
+      alarmArmedAt: meta.nextSlotAlarmAt > 0 ? new Date(meta.nextSlotAlarmAt).toISOString() : null,
+      slots: PEAK_SLOTS,
+      nextSlot: nextSlotRunUtc(),
+      activeSlot: meta.activeSlot,
+      pendingAccountsQueued: Boolean(meta.pendingAccountsText.trim()),
+      pendingAsins: meta.pendingAsins,
+      ntfyConfigured: Boolean(topic),
+      ntfySubscribeUrl: topic ? `https://ntfy.sh/${topic}` : null,
+      history: meta.history,
+    };
+  }
+
+  async setScheduleEnabled(enabled: boolean): Promise<{ ok: boolean; enabled: boolean; alarmArmedAt: string | null }> {
+    this.writeMeta({ enabled });
+    await this.scheduleNextPeakAlarm();
+    const m = this.readMeta();
+    return { ok: true, enabled, alarmArmedAt: m.nextSlotAlarmAt > 0 ? new Date(m.nextSlotAlarmAt).toISOString() : null };
+  }
+
+  async sendTestAlert(workerBase?: string): Promise<{ sent: boolean; reason?: string }> {
+    return this.sendPhoneAlert(
+      "Aureon Studio Alerts Connected",
+      "You'll receive a push alert here whenever Pixii accounts run out before a scheduled Instagram slot. Tap to open /restock.",
+      { force: true, workerBase, priority: "default" },
+    );
+  }
+
+  async startScheduledSlot(
+    slotId: string,
+    trigger: "cron" | "manual" | "restock",
+    options: { allowPartial?: boolean } = {},
+  ): Promise<{ ok: boolean; activeSlot: ActiveSlotState | null; skipped?: string }> {
+    const meta = this.readMeta();
+    if (trigger === "cron" && !meta.enabled) {
+      return { ok: true, activeSlot: meta.activeSlot, skipped: "scheduler_disabled" };
+    }
+    const def = PEAK_SLOTS.find((s) => s.id === slotId) ?? PEAK_SLOTS[0];
+    const now = Date.now();
+    const slot: ActiveSlotState = {
+      slotId: def.id,
+      label: trigger === "manual" ? `${def.label} (Manual)` : trigger === "restock" ? `${def.label} (Restocked)` : def.label,
+      trigger,
+      phase: "waking",
+      startedAt: now,
+      updatedAt: now,
+      wakeDeadlineAt: now + WAKE_TIMEOUT_MS,
+      genStartedAt: null,
+      genAsin: null,
+      queue: [],
+      lastMessage: "Waking Lightning Studio (cpu-4)…",
+    };
+
+    const health = await checkAppHealth(this.appUrl(), 2_500);
+    if (health.ok) {
+      slot.phase = "checking_stock";
+      slot.wakeDeadlineAt = null;
+      slot.lastMessage = "Studio awake — checking unpublished stock & Pixii accounts…";
+      this.writeMeta({ activeSlot: slot });
+      await this.advanceSlot(options.allowPartial === true);
+      return { ok: true, activeSlot: this.readMeta().activeSlot };
+    }
+
+    this.writeMeta({ activeSlot: slot });
+    const started = await this.startStudio().catch((err) => ({ ok: false, statusCode: 0, detail: String(err) }));
+    if (!started.ok) {
+      slot.phase = "error";
+      slot.lastMessage = `Could not wake Studio: ${started.detail || started.statusCode}`;
+      this.writeMeta({ activeSlot: slot });
+        await this.finishSlot(slot, "error");
+      await this.sendPhoneAlert("Aureon: Studio wake failed", slot.lastMessage, { priority: "high" });
+      return { ok: false, activeSlot: slot };
+    }
+
+    await this.ctx.storage.setAlarm(Date.now() + 20_000);
+    return { ok: true, activeSlot: slot };
+  }
+
+  async submitRestock(input: {
+    accountsText?: string;
+    asinsText?: string;
+    postPartialNow?: boolean;
+  }): Promise<{ ok: boolean; queuedLocally: boolean; addedSummary: string; activeSlot: ActiveSlotState | null }> {
+    const meta = this.readMeta();
+    const rawAccounts = (input.accountsText ?? "").trim();
+    const newAsins = extractAsinsFromText(input.asinsText ?? "");
+    const mergedAsins = [...new Set([...meta.pendingAsins, ...newAsins])];
+    const combinedAccounts = rawAccounts
+      ? [meta.pendingAccountsText.trim(), rawAccounts].filter(Boolean).join("\n")
+      : meta.pendingAccountsText;
+
+    this.writeMeta({ pendingAccountsText: combinedAccounts || null, pendingAsins: mergedAsins });
+
+    let addedSummary = "";
+    let queuedLocally = Boolean(rawAccounts);
+    const health = await checkAppHealth(this.appUrl(), 2_500);
+    if (health.ok && combinedAccounts.trim()) {
+      const res = await this.studioApi<{ added?: unknown[]; updated?: unknown[]; skipped?: unknown[]; error?: string }>("/api/accounts", {
+        body: { bulk: combinedAccounts },
+      });
+      if (res.ok) {
+        this.writeMeta({ pendingAccountsText: null });
+        queuedLocally = false;
+        const addedCount = Array.isArray(res.data?.added) ? res.data!.added.length : 0;
+        const updatedCount = Array.isArray(res.data?.updated) ? res.data!.updated.length : 0;
+        addedSummary = `Synced to Studio: ${addedCount} added${updatedCount > 0 ? `, ${updatedCount} password updated` : ""}.`;
+      } else {
+        addedSummary = `Saved in Worker queue (Studio sync pending: ${res.error || res.status}).`;
+      }
+    } else if (rawAccounts) {
+      addedSummary = "Saved in Worker queue — waking Studio to upload accounts & resume posting…";
+    } else if (newAsins.length > 0) {
+      addedSummary = `Queued ${newAsins.length} ASIN(s) for generation.`;
+    }
+
+    const active = this.readMeta().activeSlot;
+    const slotId = active?.slotId || nextSlotRunUtc().slot.id;
+    if (input.postPartialNow || rawAccounts || newAsins.length > 0 || active?.phase === "waiting_accounts") {
+      await this.startScheduledSlot(slotId, "restock", { allowPartial: input.postPartialNow === true });
+    }
+
+    return {
+      ok: true,
+      queuedLocally,
+      addedSummary: addedSummary || "Resumed slot check.",
+      activeSlot: this.readMeta().activeSlot,
+    };
+  }
+
+  async alarm(): Promise<void> {
+    const meta = this.readMeta();
+    if (this.isSlotInFlight(meta.activeSlot)) {
+      await this.advanceSlot(false);
+      // If advanceSlot just completed/paused/errored, arm the next peak IST slot alarm.
+      await this.scheduleNextPeakAlarm();
+      return;
+    }
+    if (meta.enabled && meta.nextSlotAlarmAt > 0 && Date.now() >= meta.nextSlotAlarmAt - 30_000) {
+      const slotId = meta.nextSlotId || nextSlotRunUtc().slot.id;
+      this.writeMeta({ nextSlotAlarmAt: 0, nextSlotId: null });
+      await this.startScheduledSlot(slotId, "cron");
+    }
+    await this.scheduleNextPeakAlarm();
+  }
+
+  private async flushPendingAccounts(): Promise<boolean> {
+    const meta = this.readMeta();
+    const pending = meta.pendingAccountsText.trim();
+    if (!pending) return true;
+    const res = await this.studioApi("/api/accounts", { body: { bulk: pending } });
+    if (res.ok) {
+      this.writeMeta({ pendingAccountsText: null });
+      return true;
+    }
+    return false;
+  }
+
+  private async fetchInventory(): Promise<StockInventory | null> {
+    const [runsRes, stateRes, scrapesRes] = await Promise.all([
+      this.studioApi<StudioRunRecord[]>("/api/results"),
+      this.studioApi<{ accounts?: { accounts?: Array<{ enabled?: boolean; status?: string; canRun?: boolean }> } }>("/api/state"),
+      this.studioApi<Array<{ asin?: string }>>("/api/scrapes"),
+    ]);
+    if (!runsRes.ok || !stateRes.ok) return null;
+    return buildStockInventory(
+      Array.isArray(runsRes.data) ? runsRes.data : [],
+      stateRes.data ?? {},
+      scrapesRes.ok && Array.isArray(scrapesRes.data) ? scrapesRes.data : [],
+    );
+  }
+
+  private async publishOneQueueItem(item: SlotQueueItem): Promise<{ ok: boolean; permalink?: string | null; error?: string }> {
+    const capRes = await this.studioApi<{ text?: string }>("/api/caption", {
+      body: {
+        asin: item.asin,
+        runId: item.runId,
+        mode: item.mode,
+        count: item.mode === "reel" ? 1 : Math.max(1, item.files.length),
+        useApify: false,
+        targetUsername: this.targetIgUsername(),
+      },
+      timeoutMs: 45_000,
+    });
+    const fallbackCap =
+      item.mode === "reel"
+        ? `Check out this find on @${this.targetIgUsername()}! DM "link" or comment "link" to get the product link!\n\n#${this.targetIgUsername()} #amazonfinds #indiafinds`
+        : `Swipe through this find on @${this.targetIgUsername()}! DM "link" or comment "link" to get the product link!\n\n#${this.targetIgUsername()} #amazonfinds #indiafinds`;
+    const caption = capRes.ok && capRes.data?.text?.trim() ? capRes.data.text.trim() : fallbackCap;
+
+    const pubRes = await this.studioApi<{ permalink?: string | null; error?: string }>("/api/instagram/publish", {
+      body: {
+        runId: item.runId,
+        mode: item.mode,
+        files: item.files,
+        caption,
+        platforms: ["instagram"],
+        targetUsername: this.targetIgUsername(),
+      },
+      timeoutMs: 180_000,
+    });
+
+    if (!pubRes.ok) {
+      return { ok: false, error: pubRes.error || `HTTP ${pubRes.status}` };
+    }
+    return { ok: true, permalink: pubRes.data?.permalink ?? null };
+  }
+
+  private async finishSlot(slot: ActiveSlotState, statusOverride?: SlotHistoryEntry["status"]): Promise<void> {
+    const doneItems = slot.queue.filter((q) => q.status === "done");
+    const failedItems = slot.queue.filter((q) => q.status === "error");
+    const links = doneItems.map((q) => q.permalink).filter((x): x is string => Boolean(x));
+    const finalStatus: SlotHistoryEntry["status"] =
+      statusOverride ??
+      (slot.phase === "waiting_accounts"
+        ? "waiting_accounts"
+        : doneItems.length > 0 && failedItems.length === 0
+          ? "done"
+          : doneItems.length > 0
+            ? "partial"
+            : "error");
+
+    slot.updatedAt = Date.now();
+    this.writeMeta({ activeSlot: slot });
+    this.pushHistory({
+      at: new Date().toISOString(),
+      slotId: slot.slotId,
+      label: slot.label,
+      trigger: slot.trigger,
+      status: finalStatus,
+      published: doneItems.length,
+      failed: failedItems.length,
+      summary: slot.lastMessage,
+      links,
+    });
+    await this.scheduleNextPeakAlarm();
+  }
+
+  private async advanceSlot(allowPartial = false): Promise<void> {
+    const meta = this.readMeta();
+    const slot = meta.activeSlot;
+    if (!slot || slot.phase === "idle" || slot.phase === "done" || slot.phase === "error" || slot.phase === "waiting_accounts") {
+      return;
+    }
+
+    const now = Date.now();
+
+    if (slot.phase === "waking") {
+      const health = await checkAppHealth(this.appUrl(), 3_000);
+      if (health.ok) {
+        slot.phase = "checking_stock";
+        slot.wakeDeadlineAt = null;
+        slot.lastMessage = "Studio awake — syncing accounts & checking stock…";
+        slot.updatedAt = now;
+        this.writeMeta({ activeSlot: slot });
+      } else if (slot.wakeDeadlineAt && now >= slot.wakeDeadlineAt) {
+        slot.phase = "error";
+        slot.lastMessage = "Studio did not respond healthy within 10 minutes.";
+        await this.finishSlot(slot, "error");
+        await this.sendPhoneAlert("Aureon: Wake timeout", slot.lastMessage, { priority: "high" });
+        return;
+      } else {
+        const st = await this.getStatus();
+        slot.lastMessage = `Waking Studio (${st.phase}${typeof st.startupPercentage === "number" ? ` ${Math.round(st.startupPercentage)}%` : ""})…`;
+        slot.updatedAt = now;
+        this.writeMeta({ activeSlot: slot });
+        await this.ctx.storage.setAlarm(now + 20_000);
+        return;
+      }
+    }
+
+    // Ensure pending accounts pasted from mobile are flushed into Lightning before checking stock.
+    await this.flushPendingAccounts();
+
+    if (slot.phase === "checking_stock") {
+      const inv = await this.fetchInventory();
+      if (!inv) {
+        slot.phase = "error";
+        slot.lastMessage = "Could not reach Studio APIs (check APP_ACCESS_PIN secret on wake-worker).";
+        await this.finishSlot(slot, "error");
+        return;
+      }
+      slot.stockSummary = {
+        unpublishedCarousels: inv.unpublishedCarousels.length,
+        unpublishedReels: inv.unpublishedReels.length,
+        unusedAccounts: inv.unusedAccounts,
+      };
+
+      const hasFullStock = inv.unpublishedCarousels.length >= SLOT_CAROUSELS_TARGET && inv.unpublishedReels.length >= SLOT_REELS_TARGET;
+      const hasAnyStock = inv.unpublishedCarousels.length > 0 || inv.unpublishedReels.length > 0;
+
+      if (hasFullStock || (allowPartial && hasAnyStock)) {
+        slot.queue = buildPacedQueue(inv, now, allowPartial);
+        slot.phase = "publishing";
+        slot.lastMessage = `Scheduled ${slot.queue.length} spaced IG post(s) (6–8 min apart) to avoid Meta cooldown.`;
+        slot.updatedAt = now;
+        this.writeMeta({ activeSlot: slot });
+      } else {
+        // Pick an ASIN to generate if unused Pixii accounts are available.
+        const queuedAsin = meta.pendingAsins[0] ?? null;
+        const freshCachedAsin = inv.cachedAsins.find((a) => !inv.allRunAsins.has(a)) ?? inv.cachedAsins[0] ?? null;
+        const nextAsin = queuedAsin || freshCachedAsin;
+
+        if (inv.unusedAccounts > 0 && nextAsin) {
+          const genRes = await this.studioApi("/api/run", {
+            body: {
+              items: [nextAsin],
+              concurrency: 1,
+              autoVerify: true,
+              galleryImageCount: 0,
+              videoFormats: ["Talking UGC", "Talking UGC", "Listing Video"],
+              reelCtaOverlayEnabled: true,
+              reelCtaOverlayText: 'Comment "DM" for Link',
+              targetUsername: this.targetIgUsername(),
+            },
+          });
+          if (genRes.ok) {
+            if (queuedAsin) {
+              this.writeMeta({ pendingAsins: meta.pendingAsins.slice(1) });
+            }
+            slot.phase = "generating";
+            slot.genStartedAt = now;
+            slot.genAsin = nextAsin;
+            slot.lastMessage = `Low stock (${inv.unpublishedCarousels.length} carousel, ${inv.unpublishedReels.length} reel) — generating ${nextAsin} (default images + 3 Hindi Reels)…`;
+            slot.updatedAt = now;
+            this.writeMeta({ activeSlot: slot });
+            await this.ctx.storage.setAlarm(now + 30_000);
+            return;
+          }
+          slot.lastMessage = `Could not start generation for ${nextAsin}: ${genRes.error || genRes.status}`;
+        }
+
+        // No unused Pixii accounts (or no ASIN queued) -> pause & notify user's phone!
+        slot.phase = "waiting_accounts";
+        slot.lastMessage = `Need Pixii accounts for ${slot.label}: have ${inv.unpublishedCarousels.length}/${SLOT_CAROUSELS_TARGET} carousel, ${inv.unpublishedReels.length}/${SLOT_REELS_TARGET} reels, ${inv.unusedAccounts} unused account(s).`;
+        await this.finishSlot(slot, "waiting_accounts");
+        await this.sendPhoneAlert(
+          "Aureon: Give Pixii accounts",
+          `${slot.label} is short on stock (${inv.unpublishedCarousels.length} carousel / ${inv.unpublishedReels.length} reel ready, ${inv.unusedAccounts} unused Pixii account). Tap to paste accounts from your phone and resume posting!`,
+          { priority: "high" },
+        );
+        return;
+      }
+    }
+
+    if (slot.phase === "generating") {
+      const stateRes = await this.studioApi<{ running?: boolean; jobs?: Array<{ asin?: string; phase?: string; error?: string; note?: string }> }>("/api/state");
+      if (!stateRes.ok) {
+        slot.phase = "error";
+        slot.lastMessage = `Lost connection while generating ${slot.genAsin}: ${stateRes.error || stateRes.status}`;
+        await this.finishSlot(slot, "error");
+        return;
+      }
+      if (stateRes.data?.running) {
+        if (slot.genStartedAt && now - slot.genStartedAt > GENERATE_TIMEOUT_MS) {
+          slot.phase = "checking_stock";
+          slot.lastMessage = `Generation timed out for ${slot.genAsin} — checking whatever assets were saved…`;
+          slot.updatedAt = now;
+          this.writeMeta({ activeSlot: slot });
+        } else {
+          const activeJob = (stateRes.data.jobs ?? []).find((j) => j.phase === "running");
+          slot.lastMessage = `Generating ${slot.genAsin || "listing"}: ${activeJob?.note || "working…"}`;
+          slot.updatedAt = now;
+          this.writeMeta({ activeSlot: slot });
+          await this.ctx.storage.setAlarm(now + 30_000);
+          return;
+        }
+      } else {
+        // Generation finished -> re-evaluate stock & continue publishing!
+        slot.phase = "checking_stock";
+        slot.genStartedAt = null;
+        slot.lastMessage = `Finished generating ${slot.genAsin || "listing"} — checking ready stock…`;
+        slot.updatedAt = now;
+        this.writeMeta({ activeSlot: slot });
+        // Recurse once via allowPartial=true if we ran out of credits on a 3rd reel so ready media still posts.
+        await this.advanceSlot(true);
+        return;
+      }
+    }
+
+    if (slot.phase === "publishing") {
+      const nextDue = slot.queue.find((q) => q.status === "pending");
+      if (!nextDue) {
+        const doneCount = slot.queue.filter((q) => q.status === "done").length;
+        const failCount = slot.queue.filter((q) => q.status === "error").length;
+        slot.phase = "done";
+        slot.lastMessage = `Slot complete: ${doneCount} published${failCount > 0 ? `, ${failCount} failed` : ""}. Studio will auto-sleep after idle.`;
+        await this.finishSlot(slot);
+        return;
+      }
+
+      if (nextDue.dueAt > now + 2_000) {
+        slot.lastMessage = `Next post (${nextDue.mode} · ${nextDue.asin}) scheduled at ${new Date(nextDue.dueAt).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" })} IST.`;
+        slot.updatedAt = now;
+        this.writeMeta({ activeSlot: slot });
+        await this.ctx.storage.setAlarm(nextDue.dueAt);
+        return;
+      }
+
+      nextDue.status = "publishing";
+      slot.lastMessage = `Publishing ${nextDue.mode} (${nextDue.asin}) to @${this.targetIgUsername()}…`;
+      slot.updatedAt = now;
+      this.writeMeta({ activeSlot: slot });
+
+      const pub = await this.publishOneQueueItem(nextDue);
+      if (pub.ok) {
+        nextDue.status = "done";
+        nextDue.permalink = pub.permalink ?? null;
+        slot.lastMessage = `Published ${nextDue.mode} (${nextDue.asin})${pub.permalink ? ` → ${pub.permalink}` : ""}`;
+      } else {
+        nextDue.status = "error";
+        nextDue.error = pub.error || "Publish failed";
+        slot.lastMessage = `Failed ${nextDue.mode} (${nextDue.asin}): ${nextDue.error}`;
+        if (isMetaCooldownError(nextDue.error)) {
+          slot.cooldownHit = true;
+          for (const rem of slot.queue) {
+            if (rem.status === "pending") rem.status = "skipped";
+          }
+          slot.phase = "error";
+          slot.lastMessage = `Paused slot due to Meta cooldown (2207051): ${nextDue.error}`;
+          await this.finishSlot(slot, "partial");
+          await this.sendPhoneAlert("Aureon: Instagram cooldown", slot.lastMessage, { priority: "high" });
+          return;
+        }
+      }
+
+      slot.updatedAt = Date.now();
+      this.writeMeta({ activeSlot: slot });
+
+      const remaining = slot.queue.find((q) => q.status === "pending");
+      if (!remaining) {
+        const doneCount = slot.queue.filter((q) => q.status === "done").length;
+        const failCount = slot.queue.filter((q) => q.status === "error").length;
+        slot.phase = "done";
+        slot.lastMessage = `Slot complete: ${doneCount} published${failCount > 0 ? `, ${failCount} failed` : ""}. Studio will auto-sleep after idle.`;
+        await this.finishSlot(slot);
+        return;
+      }
+
+      await this.ctx.storage.setAlarm(Math.max(Date.now() + 5_000, remaining.dueAt));
+    }
+  }
 }
 
-function renderPinPage(error = ""): string {
-  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+function renderPinPage(nextPath = "/", error = ""): string {
+  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -411,11 +1244,12 @@ function renderPinPage(error = ""): string {
 </head>
 <body>
   <form class="card" method="POST" action="/api/wake-login">
-    <h1>Aureon Studio is sleeping</h1>
-    <p>Enter your Wake PIN to power on the free Lightning CPU Studio (~2–3 min cold start).</p>
+    <h1>Aureon Studio</h1>
+    <p>Enter your Wake PIN to wake the Studio or manage the 3×/day Instagram schedule &amp; Pixii restock queue.</p>
     ${error ? `<div class="err">${esc(error)}</div>` : ""}
+    <input type="hidden" name="next" value="${esc(nextPath)}" />
     <input type="password" name="pin" placeholder="Wake PIN" autofocus required />
-    <button type="submit">Wake Studio</button>
+    <button type="submit">Unlock</button>
   </form>
 </body>
 </html>`;
@@ -438,6 +1272,7 @@ function renderWakeProgressPage(appUrl: string): string {
     .fill { height:100%; width:12%; background:linear-gradient(90deg,#3b82f6,#38bdf8); transition:width .4s ease; }
     .meta { font-size:12.5px; color:#cbd5e1; display:flex; justify-content:space-between; }
     .err { margin-top:12px; color:#fca5a5; font-size:13px; }
+    .link { display:inline-block; margin-top:16px; color:#60a5fa; font-size:13px; text-decoration:none; }
   </style>
 </head>
 <body>
@@ -447,6 +1282,7 @@ function renderWakeProgressPage(appUrl: string): string {
     <div class="bar"><div class="fill" id="fill"></div></div>
     <div class="meta"><span id="phase">STARTING</span><span id="pct">12%</span></div>
     <div class="err" id="err" hidden></div>
+    <a class="link" href="/restock">Schedule &amp; Pixii Restock →</a>
   </div>
   <script>
     const APP_URL = ${safeUrl};
@@ -501,13 +1337,251 @@ function renderWakeProgressPage(appUrl: string): string {
 </html>`;
 }
 
+function renderRestockPage(appUrl: string): string {
+  const safeAppUrl = JSON.stringify(appUrl);
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Aureon Schedule &amp; Restock</title>
+  <style>
+    :root { --bg:#0b1220; --card:#111c31; --line:#243350; --text:#f8fafc; --muted:#94a3b8; --accent:#3b82f6; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; padding:16px; }
+    .wrap { max-width:560px; margin:0 auto; display:grid; gap:14px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:18px; }
+    h1 { margin:0 0 4px; font-size:20px; }
+    h2 { margin:0 0 10px; font-size:15px; }
+    p, .muted { color:var(--muted); font-size:13px; margin:4px 0; line-height:1.45; }
+    .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; justify-content:space-between; }
+    .pill { display:inline-block; padding:3px 9px; border-radius:999px; font-size:12px; font-weight:600; background:#1e293b; color:#cbd5e1; }
+    .pill.ok { background:rgba(34,197,94,.16); color:#4ade80; }
+    .pill.warn { background:rgba(245,158,11,.16); color:#fbbf24; }
+    .pill.err { background:rgba(239,68,68,.16); color:#f87171; }
+    textarea, input { width:100%; border-radius:10px; border:1px solid #334155; background:#0b1220; color:#fff; padding:10px 12px; font:inherit; font-size:13.5px; }
+    textarea { min-height:110px; resize:vertical; margin-top:6px; }
+    .btn { border:0; border-radius:10px; padding:10px 14px; font-weight:600; font-size:13.5px; cursor:pointer; background:#1e293b; color:#fff; text-decoration:none; display:inline-block; }
+    .btn.primary { background:var(--accent); }
+    .btn.small { padding:7px 11px; font-size:12.5px; }
+    .slots { display:grid; gap:6px; margin-top:8px; }
+    .slot { display:flex; justify-content:space-between; padding:8px 10px; border-radius:10px; background:#0b1220; border:1px solid var(--line); font-size:13px; }
+    .msg { font-size:13px; margin-top:8px; color:#cbd5e1; }
+    .qitem { padding:6px 10px; border-radius:8px; background:#0b1220; border:1px solid var(--line); font-size:12.5px; display:flex; justify-content:space-between; gap:8px; }
+    a { color:#60a5fa; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="row">
+        <div>
+          <h1>Aureon Auto-Post &amp; Restock</h1>
+          <p class="muted">Instagram only · 3 Reels + 1 Carousel per slot (spaced 6–8m apart)</p>
+        </div>
+        <a class="btn small" id="openStudio" href="#">Open Studio</a>
+      </div>
+      <div class="row" style="margin-top:10px;">
+        <span class="pill" id="schedBadge">Loading…</span>
+        <div class="row">
+          <button class="btn small" id="toggleBtn" type="button">Toggle</button>
+          <button class="btn small primary" id="runNowBtn" type="button">Run slot now</button>
+        </div>
+      </div>
+      <p id="nextInfo" style="margin-top:8px;"></p>
+    </div>
+
+    <div class="card">
+      <h2>Add Pixii Accounts (Phone Restock)</h2>
+      <p>Paste <code>email:password</code> lines (or emails + <code>all these accounts with same pass : ...</code>). If Studio is sleeping, this wakes it, uploads accounts, generates missing content, and resumes posting automatically.</p>
+      <textarea id="accBox" placeholder="user1@domain.com:Pass123&#10;user2@domain.com:Pass123&#10;all these accounts with same pass : MyPass123"></textarea>
+      <input id="asinBox" type="text" placeholder="Optional ASINs to queue (e.g. B0HM9MTP19 B0HQ1BM77L)" style="margin-top:8px;" />
+      <div class="row" style="margin-top:10px; justify-content:flex-start;">
+        <button class="btn primary" id="restockBtn" type="button">Save &amp; Resume Posting</button>
+        <button class="btn" id="partialBtn" type="button">Post ready stock now</button>
+      </div>
+      <div class="msg" id="restockMsg"></div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <h2>Current Slot Status</h2>
+        <span class="pill" id="phaseBadge">idle</span>
+      </div>
+      <p id="activeMsg">No active slot right now.</p>
+      <div class="slots" id="queueList"></div>
+    </div>
+
+    <div class="card">
+      <h2>Peak IST Schedule &amp; Phone Alerts</h2>
+      <div class="slots" id="slotList"></div>
+      <div class="row" style="margin-top:10px; justify-content:flex-start;">
+        <button class="btn small" id="testAlertBtn" type="button">Send test phone alert</button>
+        <a class="btn small" id="ntfyLink" href="#" target="_blank" rel="noopener" hidden>Open ntfy.sh topic</a>
+      </div>
+      <p class="msg" id="alertMsg"></p>
+    </div>
+
+    <div class="card">
+      <h2>Recent Slot History</h2>
+      <div class="slots" id="histList"><p class="muted">No runs recorded yet.</p></div>
+    </div>
+  </div>
+  <script>
+    const APP_URL = ${safeAppUrl};
+    document.getElementById('openStudio').href = APP_URL;
+    let enabled = true;
+
+    async function load() {
+      const res = await fetch('/api/schedule', { cache: 'no-store' });
+      if (res.status === 401) { location.href = '/?next=/restock'; return; }
+      const d = await res.json();
+      enabled = Boolean(d.enabled);
+      const sb = document.getElementById('schedBadge');
+      sb.textContent = enabled ? 'Scheduler ON' : 'Scheduler OFF';
+      sb.className = 'pill ' + (enabled ? 'ok' : 'warn');
+      document.getElementById('toggleBtn').textContent = enabled ? 'Pause' : 'Enable';
+      const nextDt = new Date(d.nextSlot.nextWakeAt);
+      document.getElementById('nextInfo').textContent =
+        'Next: ' + d.nextSlot.slot.label + ' — wakes ' + nextDt.toLocaleTimeString('en-IN', { timeZone:'Asia/Kolkata', hour:'2-digit', minute:'2-digit' }) + ' IST (posts ' + d.nextSlot.slot.postIst + ')' +
+        (d.pendingAccountsQueued ? ' · ⏳ accounts queued for sync' : '');
+
+      const sl = document.getElementById('slotList');
+      sl.textContent = '';
+      for (const s of d.slots || []) {
+        const div = document.createElement('div');
+        div.className = 'slot';
+        const left = document.createElement('span');
+        const strong = document.createElement('strong');
+        strong.textContent = s.label;
+        left.appendChild(strong);
+        const right = document.createElement('span');
+        right.textContent = s.postIst + ' (wake ' + s.wakeIst + ')';
+        div.append(left, right);
+        sl.appendChild(div);
+      }
+
+      const ntfy = document.getElementById('ntfyLink');
+      if (d.ntfySubscribeUrl) { ntfy.href = d.ntfySubscribeUrl; ntfy.hidden = false; }
+
+      const a = d.activeSlot;
+      const pb = document.getElementById('phaseBadge');
+      pb.textContent = a ? a.phase : 'idle';
+      pb.className = 'pill ' + (a?.phase === 'done' ? 'ok' : a?.phase === 'waiting_accounts' ? 'warn' : a?.phase === 'error' ? 'err' : '');
+      document.getElementById('activeMsg').textContent = a ? a.lastMessage : 'Idle — waiting for the next peak IST slot.';
+
+      const ql = document.getElementById('queueList');
+      ql.textContent = '';
+      for (const q of a?.queue || []) {
+        const row = document.createElement('div');
+        row.className = 'qitem';
+        const left = document.createElement('span');
+        left.textContent = q.mode.toUpperCase() + ' · ' + q.asin;
+        const right = document.createElement('span');
+        if (q.permalink) {
+          const link = document.createElement('a');
+          link.href = q.permalink; link.target = '_blank'; link.rel = 'noopener';
+          link.textContent = 'LIVE ↗';
+          right.appendChild(link);
+        } else {
+          right.textContent = q.status + (q.error ? ': ' + q.error.slice(0, 40) : '');
+        }
+        row.append(left, right);
+        ql.appendChild(row);
+      }
+
+      const hl = document.getElementById('histList');
+      hl.textContent = '';
+      if (!d.history?.length) {
+        hl.innerHTML = '<p class="muted">No slot runs recorded yet.</p>';
+      } else {
+        for (const h of d.history.slice(0, 8)) {
+          const div = document.createElement('div');
+          div.className = 'qitem';
+          const when = new Date(h.at).toLocaleString('en-IN', { timeZone:'Asia/Kolkata', day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit' });
+          const left = document.createElement('span');
+          const strong = document.createElement('strong');
+          strong.textContent = h.label;
+          const br = document.createElement('br');
+          const sum = document.createElement('span');
+          sum.className = 'muted';
+          sum.textContent = String(h.summary || '').slice(0, 90);
+          left.append(strong, br, sum);
+          const right = document.createElement('span');
+          right.style.whiteSpace = 'nowrap';
+          right.textContent = h.status + ' · ' + when;
+          div.append(left, right);
+          hl.appendChild(div);
+        }
+      }
+    }
+
+    document.getElementById('toggleBtn').onclick = async () => {
+      await fetch('/api/schedule/toggle', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ enabled: !enabled }) });
+      await load();
+    };
+    document.getElementById('runNowBtn').onclick = async () => {
+      const res = await fetch('/api/schedule/run-now', { method:'POST', headers:{'content-type':'application/json'}, body: '{}' });
+      const d = await res.json();
+      document.getElementById('restockMsg').textContent = d.activeSlot?.lastMessage || 'Triggered!';
+      await load();
+    };
+    document.getElementById('restockBtn').onclick = async () => {
+      const btn = document.getElementById('restockBtn');
+      btn.disabled = true;
+      document.getElementById('restockMsg').textContent = 'Saving accounts & resuming pipeline…';
+      try {
+        const res = await fetch('/api/restock', {
+          method:'POST',
+          headers:{'content-type':'application/json'},
+          body: JSON.stringify({
+            accountsText: document.getElementById('accBox').value,
+            asinsText: document.getElementById('asinBox').value,
+          }),
+        });
+        const d = await res.json();
+        document.getElementById('restockMsg').textContent = d.addedSummary || 'Done!';
+        if (res.ok) {
+          document.getElementById('accBox').value = '';
+          document.getElementById('asinBox').value = '';
+        }
+      } finally {
+        btn.disabled = false;
+        await load();
+      }
+    };
+    document.getElementById('partialBtn').onclick = async () => {
+      const res = await fetch('/api/restock', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ postPartialNow: true }) });
+      const d = await res.json();
+      document.getElementById('restockMsg').textContent = d.activeSlot?.lastMessage || d.addedSummary || 'Started!';
+      await load();
+    };
+    document.getElementById('testAlertBtn').onclick = async () => {
+      const res = await fetch('/api/schedule/test-alert', { method:'POST' });
+      const d = await res.json();
+      document.getElementById('alertMsg').textContent = d.sent ? 'Test alert sent to your phone!' : ('Failed: ' + (d.reason || 'unknown'));
+    };
+    load();
+    setInterval(load, 8000);
+  </script>
+</body>
+</html>`;
+}
+
+function sanitizeNext(raw: string | null): string {
+  const s = String(raw ?? "/").trim();
+  if (!s.startsWith("/") || s.startsWith("//") || s.includes("\\")) return "/";
+  return s;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const appUrl = (env.APP_URL ?? "").trim().replace(/\/+$/, "");
+    const workerOrigin = url.origin;
 
     if (request.method === "GET" && url.pathname === "/api/health") {
-      return Response.json({ ok: true, worker: "aureon-studio-wake" });
+      return Response.json({ ok: true, worker: "aureon-studio-wake", scheduler: true, slots: PEAK_SLOTS.map((s) => s.postIst) });
     }
 
     if (request.method === "POST" && url.pathname === "/api/admin/seed-login") {
@@ -517,23 +1591,19 @@ export default {
       const raw = await request.json().catch(() => null);
       if (!raw) return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
       try {
-        const vault = vaultStub(env);
-        const result = await vault.seedLogin(raw);
-        return Response.json(result);
+        return Response.json(await vaultStub(env).seedLogin(raw));
       } catch (err) {
-        return Response.json(
-          { ok: false, error: err instanceof Error ? err.message : String(err) },
-          { status: 502 },
-        );
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 502 });
       }
     }
 
     if (request.method === "POST" && url.pathname === "/api/wake-login") {
       const form = await request.formData().catch(() => null);
       const pin = String(form?.get("pin") ?? "").trim();
+      const next = sanitizeNext(String(form?.get("next") ?? "/"));
       const expected = (env.WAKE_PIN ?? "").trim();
       if (!expected || !(await safeEqualSha256(pin, expected))) {
-        return new Response(renderPinPage("Invalid Wake PIN."), {
+        return new Response(renderPinPage(next, "Invalid Wake PIN."), {
           status: 401,
           headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
         });
@@ -541,7 +1611,7 @@ export default {
       return new Response(null, {
         status: 302,
         headers: {
-          location: "/",
+          location: next,
           "set-cookie": buildWakeCookie(await pinCookieDigest(expected), url, COOKIE_MAX_AGE_SEC),
           "cache-control": "no-store",
         },
@@ -551,50 +1621,88 @@ export default {
     if (request.method === "POST" && url.pathname === "/api/wake-logout") {
       return new Response(null, {
         status: 302,
-        headers: {
-          location: "/",
-          "set-cookie": buildWakeCookie("", url, 0),
-          "cache-control": "no-store",
-        },
+        headers: { location: "/", "set-cookie": buildWakeCookie("", url, 0), "cache-control": "no-store" },
       });
     }
 
+    const authed = async () => (await isAuthorizedCookie(request, env)) || (await isAuthorizedPinHeader(request, env));
+
     if (request.method === "GET" && url.pathname === "/api/status") {
-      if (!(await isAuthorizedCookie(request, env)) && !(await isAuthorizedPinHeader(request, env))) {
-        return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
-      }
+      if (!(await authed())) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
       const health = await checkAppHealth(appUrl, 2_500);
       if (health.ok) {
         return Response.json({ ok: true, appHealthy: true, appUrl, studio: { phase: "RUNNING", startupPercentage: 100 } });
       }
-      const vault = vaultStub(env);
-      const studio = await vault.getStatus();
+      const studio = await vaultStub(env).getStatus();
       return Response.json({ ok: true, appHealthy: false, appStatus: health.status, appUrl, studio });
     }
 
     if (request.method === "POST" && url.pathname === "/api/wake") {
-      if (!(await isAuthorizedCookie(request, env)) && !(await isAuthorizedPinHeader(request, env))) {
-        return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
-      }
+      if (!(await authed())) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
       try {
-        const vault = vaultStub(env);
-        const started = await vault.startStudio();
+        const started = await vaultStub(env).startStudio();
         return Response.json(started, { status: started.ok ? 200 : 502 });
       } catch (err) {
-        return Response.json(
-          { ok: false, error: err instanceof Error ? err.message : String(err) },
-          { status: 502 },
-        );
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 502 });
       }
     }
 
-    if (request.method === "GET" && url.pathname === "/") {
-      const health = await checkAppHealth(appUrl, 3_000);
-      if (health.ok) {
-        return Response.redirect(appUrl, 302);
-      }
+    if (request.method === "GET" && url.pathname === "/api/schedule") {
+      if (!(await authed())) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+      return Response.json(await vaultStub(env).getScheduleSnapshot());
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/schedule/toggle") {
+      if (!(await authed())) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+      const body = (await request.json().catch(() => ({}))) as { enabled?: boolean };
+      return Response.json(await vaultStub(env).setScheduleEnabled(body.enabled !== false));
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/schedule/run-now") {
+      if (!(await authed())) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+      const body = (await request.json().catch(() => ({}))) as { slotId?: string; allowPartial?: boolean };
+      return Response.json(await vaultStub(env).startScheduledSlot(body.slotId || nextSlotRunUtc().slot.id, "manual", { allowPartial: body.allowPartial === true }));
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/schedule/test-alert") {
+      if (!(await authed())) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+      return Response.json(await vaultStub(env).sendTestAlert(workerOrigin));
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/restock") {
+      if (!(await authed())) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+      const body = (await request.json().catch(() => ({}))) as { accountsText?: string; asinsText?: string; postPartialNow?: boolean };
+      return Response.json(await vaultStub(env).submitRestock(body));
+    }
+
+    if (request.method === "GET" && url.pathname === "/restock") {
       if (!(await isAuthorizedCookie(request, env))) {
-        return new Response(renderPinPage(), {
+        return new Response(renderPinPage("/restock"), {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+        });
+      }
+      return new Response(renderRestockPage(appUrl), {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+      });
+    }
+
+    if (request.method === "GET" && url.pathname === "/") {
+      const next = sanitizeNext(url.searchParams.get("next") || "/");
+      if (next === "/restock") {
+        if (!(await isAuthorizedCookie(request, env))) {
+          return new Response(renderPinPage("/restock"), {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+          });
+        }
+        return Response.redirect(`${workerOrigin}/restock`, 302);
+      }
+      const health = await checkAppHealth(appUrl, 3_000);
+      if (health.ok) return Response.redirect(appUrl, 302);
+      if (!(await isAuthorizedCookie(request, env))) {
+        return new Response(renderPinPage("/"), {
           status: 200,
           headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
         });
