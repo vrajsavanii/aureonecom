@@ -208,6 +208,7 @@ export type GenerationJob = {
   error: string | null;
   autoVerify: boolean;
   forceFresh: boolean;
+  resumeExisting?: boolean;
   autoRerunUsed: number;
   verified: boolean | null;
   missingSummary: string | null;
@@ -2958,8 +2959,8 @@ async function runWorkerJob(job: GenerationJob, initialClaim: Extract<ClaimResul
           (e) => applyJobProgress(job, e),
           active,
           {
-            skipRecentWork: sameAccountRetry ? false : job.forceFresh || job.autoRerunUsed > 0,
-            resumeExisting: sameAccountRetry,
+            skipRecentWork: sameAccountRetry || job.resumeExisting ? false : job.forceFresh || job.autoRerunUsed > 0,
+            resumeExisting: sameAccountRetry || job.resumeExisting === true,
             ...(job.galleryPrompt ? { galleryPrompt: job.galleryPrompt } : {}),
             ...(typeof job.galleryImageCount === "number" ? { galleryImageCount: job.galleryImageCount } : {}),
             ...(job.videoFormats !== null ? { videoFormats: job.videoFormats } : {}),
@@ -3227,6 +3228,7 @@ async function startRun(
   options: {
     autoVerify?: boolean;
     forceFresh?: boolean;
+    resumeExisting?: boolean;
     galleryPrompt?: string;
     galleryImageCount?: number;
     videoFormats?: string[];
@@ -3316,6 +3318,7 @@ async function startRun(
       error: null,
       autoVerify: options.autoVerify !== false,
       forceFresh: options.forceFresh === true,
+      ...(options.resumeExisting === true ? { resumeExisting: true } : {}),
       autoRerunUsed: 0,
       verified: null,
       missingSummary: null,
@@ -5589,6 +5592,7 @@ const server = http.createServer(async (req, res) => {
       const { enqueued, skippedActive } = await startRun(items, country, prompt, body.concurrency, {
         autoVerify: body.autoVerify !== false,
         forceFresh: body.forceFresh === true,
+        ...(body.resumeExisting === true ? { resumeExisting: true } : {}),
         ...(galleryPrompt ? { galleryPrompt } : {}),
         ...(typeof galleryImageCount === "number" && Number.isFinite(galleryImageCount) ? { galleryImageCount } : {}),
         ...(videoFormats !== undefined ? { videoFormats } : {}),

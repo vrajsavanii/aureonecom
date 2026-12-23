@@ -191,8 +191,13 @@ export async function ensurePixiiLogin(
   const isLoggedIn = async () => {
     if (page.isClosed()) return false;
     const stillOnLoginUrl = /\/login/i.test(page.url());
-    const passwordCount = await page.locator('input[type="password"]').count().catch(() => 1);
-    return !stillOnLoginUrl && passwordCount === 0;
+    if (stillOnLoginUrl) return false;
+    const pwInputs = page.locator('input[type="password"]');
+    const pwCount = await pwInputs.count().catch(() => 1);
+    for (let i = 0; i < pwCount; i++) {
+      if (await pwInputs.nth(i).isVisible().catch(() => true)) return false;
+    }
+    return true;
   };
 
   let capturedAuthError: string | null = null;
@@ -907,9 +912,17 @@ async function openCampaignRightPanelTool(
       if (await isOpen()) return;
       await page.waitForTimeout(150);
     }
+
+    if (attempt < maxAttempts - 1) {
+      await clickRightPanelBack(page);
+      await page.waitForTimeout(350);
+    }
   }
 
   if (!(await isOpen())) {
+    const shot = path.resolve(dir || "out", `missing-${slug(toolLabel)}-controls.png`);
+    await mkdir(path.dirname(shot), { recursive: true });
+    await page.screenshot({ path: shot, fullPage: true }).catch(() => {});
     throw new Error(`Opened "${toolLabel}", but its controls did not appear`);
   }
 }
