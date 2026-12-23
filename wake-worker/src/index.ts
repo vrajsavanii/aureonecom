@@ -1,5 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../cloudflare.config";
+import { renderAppIconSvg, renderManifestJson, renderMobileAppHtml, renderServiceWorkerJs } from "./app-ui";
+import {
+  generateVapidKeyPair,
+  sendWebPush,
+  type PushSubscriptionData,
+  type VapidKeyPair,
+} from "./push";
 
 const WAKE_COOKIE_NAME = "wake_pin";
 const COOKIE_MAX_AGE_SEC = 30 * 24 * 3600;
@@ -392,6 +399,19 @@ export class LightningAuthVault extends DurableObject<Env> {
           next_slot_id TEXT,
           updated_at INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS vapid_keys (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          public_key TEXT NOT NULL,
+          private_jwk TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS push_subscriptions (
+          endpoint TEXT PRIMARY KEY,
+          p256dh TEXT NOT NULL,
+          auth TEXT NOT NULL,
+          user_agent TEXT,
+          created_at INTEGER NOT NULL
+        );
       `);
       this.ctx.storage.sql.exec(
         "INSERT OR IGNORE INTO scheduler_meta (id, enabled, pending_asins_json, history_json, last_alert_at, updated_at) VALUES (1, 1, '[]', '[]', 0, ?)",
@@ -674,36 +694,124 @@ export class LightningAuthVault extends DurableObject<Env> {
     }
   }
 
-  private async sendPhoneAlert(title: string, message: string, options: { force?: boolean; workerBase?: string; priority?: string } = {}): Promise<{ sent: boolean; reason?: string }> {
-    const topic = (this.env.NTFY_TOPIC ?? "").trim();
-    if (!topic) return { sent: false, reason: "NTFY_TOPIC not configured" };
+  private async getOrCreateVapidKeys(): Promise<VapidKeyPair> {
+    const existing = this.ctx.storage.sql
+      .exec<{ public_key: string; private_jwk: string }>("SELECT public_key, private_jwk FROM vapid_keys WHERE id = 1")
+      .toArray()[0];
+    if (existing?.public_key && existing?.private_jwk) {
+      try {
+        return { publicKeyB64u: existing.public_key, privateJwk: JSON.parse(existing.private_jwk) as JsonWebKey };
+      } catch {
+        // Regenerate if corrupt
+      }
+    }
+    const generated = await generateVapidKeyPair();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO vapid_keys (id, public_key, private_jwk, created_at)
+       VALUES (1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         public_key = excluded.public_key,
+         private_jwk = excluded.private_jwk,
+         created_at = excluded.created_at`,
+      generated.publicKeyB64u,
+      JSON.stringify(generated.privateJwk),
+      Date.now(),
+    );
+    return generated;
+  }
 
+  async getVapidPublicKey(): Promise<{ publicKey: string }> {
+    const kp = await this.getOrCreateVapidKeys();
+    return { publicKey: kp.publicKeyB64u };
+  }
+
+  async savePushSubscription(raw: unknown, userAgent?: string): Promise<{ ok: boolean; count: number }> {
+    if (!raw || typeof raw !== "object") throw new Error("Invalid push subscription");
+    const obj = raw as { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } };
+    const endpoint = String(obj.endpoint ?? "").trim();
+    const p256dh = String(obj.keys?.p256dh ?? "").trim();
+    const auth = String(obj.keys?.auth ?? "").trim();
+    if (!endpoint.startsWith("https://") || !p256dh || !auth) {
+      throw new Error("Push subscription requires https endpoint, p256dh, and auth keys");
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT INTO push_subscriptions (endpoint, p256dh, auth, user_agent, created_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(endpoint) DO UPDATE SET
+         p256dh = excluded.p256dh,
+         auth = excluded.auth,
+         user_agent = excluded.user_agent,
+         created_at = excluded.created_at`,
+      endpoint,
+      p256dh,
+      auth,
+      (userAgent ?? "").slice(0, 180) || null,
+      Date.now(),
+    );
+    const countRow = this.ctx.storage.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM push_subscriptions").one();
+    return { ok: true, count: countRow.c };
+  }
+
+  private listPushSubscriptions(): PushSubscriptionData[] {
+    return this.ctx.storage.sql
+      .exec<{ endpoint: string; p256dh: string; auth: string }>("SELECT endpoint, p256dh, auth FROM push_subscriptions")
+      .toArray()
+      .map((r) => ({ endpoint: r.endpoint, keys: { p256dh: r.p256dh, auth: r.auth } }));
+  }
+
+  private async sendPhoneAlert(
+    title: string,
+    message: string,
+    options: { force?: boolean; workerBase?: string; priority?: string; path?: string; tag?: string } = {},
+  ): Promise<{ sent: boolean; delivered: number; failed: number; reason?: string }> {
     const meta = this.readMeta();
     if (!options.force && Date.now() - meta.lastAlertAt < ALERT_COOLDOWN_MS) {
-      return { sent: false, reason: "cooldown" };
+      return { sent: false, delivered: 0, failed: 0, reason: "cooldown" };
     }
 
-    const clickUrl = `${(options.workerBase || "https://aureon-studio-wake.aureonecom.workers.dev").replace(/\/+$/, "")}/restock`;
-    try {
-      const res = await fetch(`https://ntfy.sh/${encodeURIComponent(topic)}`, {
-        method: "POST",
-        headers: {
-          Title: title,
-          Priority: options.priority || "high",
-          Tags: "warning,robot",
-          Click: clickUrl,
-        },
-        body: message,
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!res.ok) {
-        return { sent: false, reason: `ntfy HTTP ${res.status}` };
-      }
-      if (!options.force) this.writeMeta({ lastAlertAt: Date.now() });
-      return { sent: true };
-    } catch (err) {
-      return { sent: false, reason: err instanceof Error ? err.message : String(err) };
+    const subs = this.listPushSubscriptions();
+    if (subs.length === 0) {
+      return {
+        sent: false,
+        delivered: 0,
+        failed: 0,
+        reason: "No phone subscribed yet — open /app → Alerts → Enable Push Alerts.",
+      };
     }
+
+    const vapid = await this.getOrCreateVapidKeys();
+    const base = (options.workerBase || "https://aureon-studio-wake.aureonecom.workers.dev").replace(/\/+$/, "");
+    const targetUrl = `${base}${options.path || "/app#restock"}`;
+    let delivered = 0;
+    let failed = 0;
+    let lastErr = "";
+
+    for (const sub of subs) {
+      const res = await sendWebPush(
+        sub,
+        { title, body: message, url: targetUrl, tag: options.tag || "aureon-restock" },
+        vapid,
+      );
+      if (res.ok) {
+        delivered++;
+      } else {
+        failed++;
+        lastErr = res.error || `HTTP ${res.status}`;
+        if (res.expired) {
+          this.ctx.storage.sql.exec("DELETE FROM push_subscriptions WHERE endpoint = ?", sub.endpoint);
+        }
+      }
+    }
+
+    if (delivered > 0 && !options.force) {
+      this.writeMeta({ lastAlertAt: Date.now() });
+    }
+    return {
+      sent: delivered > 0,
+      delivered,
+      failed,
+      ...(delivered === 0 ? { reason: lastErr || "Push delivery failed" } : {}),
+    };
   }
 
   async seedLogin(raw: unknown): Promise<{
@@ -770,8 +878,7 @@ export class LightningAuthVault extends DurableObject<Env> {
     activeSlot: ActiveSlotState | null;
     pendingAccountsQueued: boolean;
     pendingAsins: string[];
-    ntfyConfigured: boolean;
-    ntfySubscribeUrl: string | null;
+    pushSubscriptionCount: number;
     history: SlotHistoryEntry[];
   }> {
     const cur = this.readMeta();
@@ -779,7 +886,7 @@ export class LightningAuthVault extends DurableObject<Env> {
       await this.scheduleNextPeakAlarm();
     }
     const meta = this.readMeta();
-    const topic = (this.env.NTFY_TOPIC ?? "").trim();
+    const pushCount = this.ctx.storage.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM push_subscriptions").one().c;
     return {
       enabled: meta.enabled,
       alarmArmedAt: meta.nextSlotAlarmAt > 0 ? new Date(meta.nextSlotAlarmAt).toISOString() : null,
@@ -788,8 +895,7 @@ export class LightningAuthVault extends DurableObject<Env> {
       activeSlot: meta.activeSlot,
       pendingAccountsQueued: Boolean(meta.pendingAccountsText.trim()),
       pendingAsins: meta.pendingAsins,
-      ntfyConfigured: Boolean(topic),
-      ntfySubscribeUrl: topic ? `https://ntfy.sh/${topic}` : null,
+      pushSubscriptionCount: pushCount,
       history: meta.history,
     };
   }
@@ -801,11 +907,11 @@ export class LightningAuthVault extends DurableObject<Env> {
     return { ok: true, enabled, alarmArmedAt: m.nextSlotAlarmAt > 0 ? new Date(m.nextSlotAlarmAt).toISOString() : null };
   }
 
-  async sendTestAlert(workerBase?: string): Promise<{ sent: boolean; reason?: string }> {
+  async sendTestAlert(workerBase?: string): Promise<{ sent: boolean; delivered: number; failed: number; reason?: string }> {
     return this.sendPhoneAlert(
       "Aureon Studio Alerts Connected",
-      "You'll receive a push alert here whenever Pixii accounts run out before a scheduled Instagram slot. Tap to open /restock.",
-      { force: true, workerBase, priority: "default" },
+      "You'll get an instant push here whenever Pixii accounts run low. Tap to open the Restock tab.",
+      { force: true, workerBase, priority: "default", path: "/app#restock", tag: "aureon-test" },
     );
   }
 
@@ -1230,8 +1336,12 @@ function renderPinPage(nextPath = "/", error = ""): string {
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Aureon Studio Wake</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1220" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <title>Aureon Studio</title>
   <style>
     body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0b1220; color:#f8fafc; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; padding:20px; }
     .card { width:100%; max-width:360px; background:#111c31; border:1px solid #243350; border-radius:16px; padding:26px 22px; box-shadow:0 20px 60px rgba(0,0,0,.5); }
@@ -1282,7 +1392,7 @@ function renderWakeProgressPage(appUrl: string): string {
     <div class="bar"><div class="fill" id="fill"></div></div>
     <div class="meta"><span id="phase">STARTING</span><span id="pct">12%</span></div>
     <div class="err" id="err" hidden></div>
-    <a class="link" href="/restock">Schedule &amp; Pixii Restock →</a>
+    <a class="link" href="/app">Open Mobile App (Schedule &amp; Restock) →</a>
   </div>
   <script>
     const APP_URL = ${safeUrl};
@@ -1580,8 +1690,33 @@ export default {
     const appUrl = (env.APP_URL ?? "").trim().replace(/\/+$/, "");
     const workerOrigin = url.origin;
 
+    if (request.method === "GET" && url.pathname === "/manifest.webmanifest") {
+      return new Response(renderManifestJson(), {
+        status: 200,
+        headers: { "content-type": "application/manifest+json; charset=utf-8", "cache-control": "public, max-age=3600" },
+      });
+    }
+
+    if (request.method === "GET" && url.pathname === "/icon.svg") {
+      return new Response(renderAppIconSvg(), {
+        status: 200,
+        headers: { "content-type": "image/svg+xml; charset=utf-8", "cache-control": "public, max-age=86400" },
+      });
+    }
+
+    if (request.method === "GET" && url.pathname === "/sw.js") {
+      return new Response(renderServiceWorkerJs(), {
+        status: 200,
+        headers: {
+          "content-type": "application/javascript; charset=utf-8",
+          "cache-control": "no-store",
+          "service-worker-allowed": "/",
+        },
+      });
+    }
+
     if (request.method === "GET" && url.pathname === "/api/health") {
-      return Response.json({ ok: true, worker: "aureon-studio-wake", scheduler: true, slots: PEAK_SLOTS.map((s) => s.postIst) });
+      return Response.json({ ok: true, worker: "aureon-studio-wake", scheduler: true, pwa: true, slots: PEAK_SLOTS.map((s) => s.postIst) });
     }
 
     if (request.method === "POST" && url.pathname === "/api/admin/seed-login") {
@@ -1664,6 +1799,22 @@ export default {
       return Response.json(await vaultStub(env).startScheduledSlot(body.slotId || nextSlotRunUtc().slot.id, "manual", { allowPartial: body.allowPartial === true }));
     }
 
+    if (request.method === "GET" && url.pathname === "/api/push/vapid-key") {
+      if (!(await authed())) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+      return Response.json(await vaultStub(env).getVapidPublicKey());
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/push/subscribe") {
+      if (!(await authed())) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+      const raw = await request.json().catch(() => null);
+      if (!raw) return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
+      try {
+        return Response.json(await vaultStub(env).savePushSubscription(raw, request.headers.get("user-agent") ?? ""));
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 400 });
+      }
+    }
+
     if (request.method === "POST" && url.pathname === "/api/schedule/test-alert") {
       if (!(await authed())) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
       return Response.json(await vaultStub(env).sendTestAlert(workerOrigin));
@@ -1675,29 +1826,40 @@ export default {
       return Response.json(await vaultStub(env).submitRestock(body));
     }
 
-    if (request.method === "GET" && url.pathname === "/restock") {
+    if (request.method === "GET" && url.pathname === "/app") {
       if (!(await isAuthorizedCookie(request, env))) {
-        return new Response(renderPinPage("/restock"), {
+        return new Response(renderPinPage("/app"), {
           status: 200,
           headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
         });
       }
-      return new Response(renderRestockPage(appUrl), {
+      return new Response(renderMobileAppHtml(appUrl), {
         status: 200,
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
       });
     }
 
+    if (request.method === "GET" && url.pathname === "/restock") {
+      if (!(await isAuthorizedCookie(request, env))) {
+        return new Response(renderPinPage("/app#restock"), {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+        });
+      }
+      return Response.redirect(`${workerOrigin}/app#restock`, 302);
+    }
+
     if (request.method === "GET" && url.pathname === "/") {
       const next = sanitizeNext(url.searchParams.get("next") || "/");
-      if (next === "/restock") {
+      if (next === "/app" || next === "/restock") {
+        const dest = next === "/restock" ? "/app#restock" : "/app";
         if (!(await isAuthorizedCookie(request, env))) {
-          return new Response(renderPinPage("/restock"), {
+          return new Response(renderPinPage(dest), {
             status: 200,
             headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
           });
         }
-        return Response.redirect(`${workerOrigin}/restock`, 302);
+        return Response.redirect(`${workerOrigin}${dest}`, 302);
       }
       const health = await checkAppHealth(appUrl, 3_000);
       if (health.ok) return Response.redirect(appUrl, 302);
