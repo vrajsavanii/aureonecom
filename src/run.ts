@@ -1214,6 +1214,7 @@ async function waitForVideo(
 ) {
   const deadline = Date.now() + timeoutMs;
   const pollMs = Math.min(1_500, Math.max(250, Math.round(timeoutMs / 60)));
+  let readySince = 0;
 
   await page.waitForTimeout(300);
   const earlyCredit = getCapturedLimitError?.() || (await detectPixiiLimitError(page, 0));
@@ -1238,7 +1239,13 @@ async function waitForVideo(
       }).length;
       return { videos: videoNodes.length, readyVideos, busy };
     });
-    if (state.videos > before && state.readyVideos > before && !state.busy) return;
+    if (state.videos > before && state.readyVideos > before) {
+      if (!state.busy) return;
+      if (!readySince) readySince = Date.now();
+      else if (Date.now() - readySince >= 15_000) return;
+    } else {
+      readySince = 0;
+    }
 
     const creditErr = getCapturedLimitError?.() || (await detectPixiiLimitError(page, 0));
     if (creditErr) throw new PixiiCreditLimitError(`Insufficient Pixii credits: ${creditErr}`);
@@ -1657,17 +1664,35 @@ export async function generateOne(
   // Legacy optional Video stage only runs when `videoFormats` is explicitly populated.
   let newVideos = 0;
   let videoCreditExhausted = false;
+  let videoStageTimedOut = false;
   if (effectiveCfg.videoFormats.length > 0 && effectiveCfg.selectors.videoGenerateButton.trim()) {
-    const videoRes = await runVideoStage(
-      page,
-      effectiveCfg,
-      visualPrompt,
-      onEvent,
-      dir,
-      mediaUrls.length + extraGeneratedUrls.length,
-    );
-    newVideos = videoRes.generated;
-    videoCreditExhausted = videoRes.creditExhausted;
+    try {
+      const videoRes = await runVideoStage(
+        page,
+        effectiveCfg,
+        visualPrompt,
+        onEvent,
+        dir,
+        mediaUrls.length + extraGeneratedUrls.length,
+      );
+      newVideos = videoRes.generated;
+      videoCreditExhausted = videoRes.creditExhausted;
+    } catch (err) {
+      const msg = (err as Error).message || String(err);
+      const domMediaCount =
+        mediaUrls.length +
+        extraGeneratedUrls.length +
+        (await collectMedia(page, effectiveCfg.selectors.resultMedia).catch(() => [])).length +
+        (await page.locator("video").count().catch(() => 0));
+      if (domMediaCount > 0) {
+        console.warn(`  ! video stage stopped (${msg}) — saving completed images & ready videos instead of discarding them`);
+        onEvent({ kind: "note", detail: `Video stage stopped (${msg}) — saving completed assets…` });
+        if (/credit|limit|quota|upgrade|balance/i.test(msg)) videoCreditExhausted = true;
+        if (/still generating after|timeout|timed out/i.test(msg)) videoStageTimedOut = true;
+      } else {
+        throw err;
+      }
+    }
     if (newVideos > 0) {
       await page.waitForTimeout(400);
       await scrollThrough(page, 4);
@@ -1920,7 +1945,7 @@ export async function generateOne(
     ) {
       const domVideos = await page.locator("video").count().catch(() => 0);
       try {
-        if (domVideos < effectiveCfg.videoFormats.length) {
+        if (!videoStageTimedOut && domVideos < effectiveCfg.videoFormats.length) {
           console.log(
             `  · post-save check ${verifyPass + 1}: ${domVideos}/${effectiveCfg.videoFormats.length} video(s) on page — completing missing video(s)…`,
           );
@@ -1946,6 +1971,7 @@ export async function generateOne(
         await trySaveBatch(refreshedAfterVid.filter((u) => !savedByUrl[u]));
       } catch (err) {
         const msg = (err as Error).message || String(err);
+        if (/still generating after|timeout|timed out/i.test(msg)) videoStageTimedOut = true;
         if (carousels.length > 0 || reels.length > 0) {
           console.warn(`  ! post-save video completion failed (${msg}) — keeping saved assets`);
           onEvent({ kind: "note", detail: `Could not finish missing video(s): ${msg}` });
