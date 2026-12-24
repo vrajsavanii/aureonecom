@@ -43,8 +43,8 @@ if [ -d "$RADAR_WORKER_DIR" ]; then
   fi
   cd "$RADAR_WORKER_DIR"
   uv python install 3.12
-  uv venv --python 3.12 "$RADAR_WORKER_DIR/.venv"
-  uv pip install --python "$RADAR_WORKER_DIR/.venv/bin/python" --no-cache -e "$RADAR_WORKER_DIR"
+  uv venv --clear --python 3.12 "$RADAR_WORKER_DIR/.venv"
+  uv pip install --python "$RADAR_WORKER_DIR/.venv/bin/python" --link-mode=copy -e "$RADAR_WORKER_DIR"
   uv cache clean || true
   cd "$SCRIPT_DIR"
 else
