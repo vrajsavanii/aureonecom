@@ -32,5 +32,7 @@ wake-worker/node_modules/
 sessions/*.json
 .lightning-studio.pid
 .lightning-studio.log
+.radar-api.pid
+.radar-web.pid
 *.apk
 !Aureon-Studio.apk

@@ -1680,8 +1680,18 @@ function renderRestockPage(appUrl: string): string {
 
 function sanitizeNext(raw: string | null): string {
   const s = String(raw ?? "/").trim();
-  if (!s.startsWith("/") || s.startsWith("//") || s.includes("\\")) return "/";
+  if (!s.startsWith("/") || s.startsWith("//") || s.includes("\\") || /[\r\n]/.test(s)) return "/";
   return s;
+}
+
+function isProductRadarPath(pathname: string): boolean {
+  return pathname === "/product-research" || pathname.startsWith("/product-research/");
+}
+
+function joinAppPath(appUrl: string, pathAndSearch: string): string {
+  const safe = sanitizeNext(pathAndSearch);
+  if (safe === "/") return appUrl;
+  return `${appUrl}${safe}`;
 }
 
 export default {
@@ -1849,6 +1859,23 @@ export default {
       return Response.redirect(`${workerOrigin}/app#restock`, 302);
     }
 
+    if (request.method === "GET" && isProductRadarPath(url.pathname)) {
+      const targetPath = `${url.pathname}${url.search}`;
+      const targetUrl = joinAppPath(appUrl, targetPath);
+      const health = await checkAppHealth(appUrl, 3_000);
+      if (health.ok) return Response.redirect(targetUrl, 302);
+      if (!(await isAuthorizedCookie(request, env))) {
+        return new Response(renderPinPage(targetPath), {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+        });
+      }
+      return new Response(renderWakeProgressPage(targetUrl), {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+      });
+    }
+
     if (request.method === "GET" && url.pathname === "/") {
       const next = sanitizeNext(url.searchParams.get("next") || "/");
       if (next === "/app" || next === "/restock") {
@@ -1861,15 +1888,16 @@ export default {
         }
         return Response.redirect(`${workerOrigin}${dest}`, 302);
       }
+      const destUrl = joinAppPath(appUrl, next);
       const health = await checkAppHealth(appUrl, 3_000);
-      if (health.ok) return Response.redirect(appUrl, 302);
+      if (health.ok) return Response.redirect(destUrl, 302);
       if (!(await isAuthorizedCookie(request, env))) {
-        return new Response(renderPinPage("/"), {
+        return new Response(renderPinPage(next), {
           status: 200,
           headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
         });
       }
-      return new Response(renderWakeProgressPage(appUrl), {
+      return new Response(renderWakeProgressPage(destUrl), {
         status: 200,
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
       });

@@ -1,0 +1,123 @@
+# AUREON Product Radar — Docker Compose
+#
+# Security & deployment notes:
+# - Non-root users: worker runs as uid:gid 1000:1000 ("radar") and web should run
+#   as the non-root "node" user (uid 1000) in apps/web/Dockerfile.
+# - Dashboard is bound strictly to 127.0.0.1:4174 — reach remotely via SSH tunnel:
+#     ssh -L 4174:127.0.0.1:4174 <user>@<host>
+# - Never mount .env into the web container or commit Telegram session files.
+#   Keep the host session file chmod 600 inside ./sessions/.
+# - ARM64 compatibility:
+#   - python:3.12-slim, node:22-slim, ollama/ollama, and pgvector/pgvector:pg16
+#     all publish multi-arch manifests (linux/amd64 and linux/arm64).
+#   - Tested target: Oracle Always Free Ampere A1 (arm64, 4 OCPU / 24 GB RAM).
+#     Use a compact quantized Ollama model (e.g. llama3.2:3b or qwen2.5:7b-instruct-q4_K_M)
+#     for CPU-only inference on ARM64.
+# - Optional local Postgres: enable with `docker compose --profile postgres up -d`.
+#   When using Supabase Free, leave the postgres profile disabled and set DATABASE_URL.
+
+services:
+  worker:
+    build:
+      context: ./apps/worker
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      RADAR_CONFIG_PATH: /app/config/settings.default.yaml
+      RADAR_MIGRATIONS_DIR: /app/supabase/migrations
+      OLLAMA_HOST: ${OLLAMA_HOST:-http://ollama:11434}
+    volumes:
+      - ./data:/app/data
+      - ./sessions:/app/sessions
+      - ./config:/app/config:ro
+      - ./supabase/migrations:/app/supabase/migrations:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      ollama:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import radar.config; radar.config.load_settings(); print('ok')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # Note: apps/web/Dockerfile runs as non-root user "node" (uid 1000).
+    user: "1000:1000"
+    environment:
+      NODE_ENV: production
+      PORT: "4174"
+      HOSTNAME: "0.0.0.0"
+      PRODUCT_RADAR_API_URL: http://worker:${PRODUCT_RADAR_API_PORT:-8000}
+      PRODUCT_RADAR_AUTH_PASSWORD: ${PRODUCT_RADAR_AUTH_PASSWORD:-}
+      PRODUCT_RADAR_SESSION_SECRET: ${PRODUCT_RADAR_SESSION_SECRET:-}
+    ports:
+      - "127.0.0.1:${PRODUCT_RADAR_PORT:-4174}:4174"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      worker:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4174/api/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 25s
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    # Internal Compose network only; uncomment below for local host debugging.
+    # ports:
+    #   - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+
+  postgres:
+    profiles: ["postgres"]
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-radar}
+      POSTGRES_USER: ${POSTGRES_USER:-radar}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-radar_local_dev_only}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./supabase/migrations:/docker-entrypoint-initdb.d:ro
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-radar} -d ${POSTGRES_DB:-radar}"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  ollama_data:
+  postgres_data:

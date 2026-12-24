@@ -1,0 +1,48 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --surface: 0 0% 100%;
+    --surface-muted: 245 33% 98%;
+    --surface-subtle: 240 20% 96%;
+    --border: 240 16% 90%;
+    --foreground: 222 47% 11%;
+    --muted: 240 14% 95%;
+    --muted-foreground: 215 16% 42%;
+  }
+
+  .dark {
+    --surface: 232 24% 11%;
+    --surface-muted: 232 26% 8%;
+    --surface-subtle: 232 22% 15%;
+    --border: 232 18% 22%;
+    --foreground: 220 20% 94%;
+    --muted: 232 20% 17%;
+    --muted-foreground: 218 14% 68%;
+  }
+
+  html,
+  body {
+    max-width: 100vw;
+    overflow-x: hidden;
+    background-color: hsl(var(--surface-muted));
+    color: hsl(var(--foreground));
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  * {
+    border-color: hsl(var(--border));
+  }
+
+  :focus-visible {
+    outline: 2px solid #7F77DD;
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

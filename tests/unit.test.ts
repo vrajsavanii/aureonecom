@@ -2872,3 +2872,276 @@ describe("src/branding.ts", () => {
     expect(compact).toContain("प्रोडक्ट लिंक पाने के लिए कुछ भी कमेंट करें");
   });
 });
+
+describe("src/server.ts product-research mount", () => {
+  const origApiUrl = process.env.PRODUCT_RADAR_API_URL;
+  const origWebUrl = process.env.PRODUCT_RADAR_WEB_URL;
+
+  afterEach(() => {
+    if (origApiUrl === undefined) delete process.env.PRODUCT_RADAR_API_URL;
+    else process.env.PRODUCT_RADAR_API_URL = origApiUrl;
+    if (origWebUrl === undefined) delete process.env.PRODUCT_RADAR_WEB_URL;
+    else process.env.PRODUCT_RADAR_WEB_URL = origWebUrl;
+  });
+
+  test("matchProductRadarTarget matches exact prefixes and rejects Content Studio / lookalike routes", async () => {
+    delete process.env.PRODUCT_RADAR_API_URL;
+    delete process.env.PRODUCT_RADAR_WEB_URL;
+    const { matchProductRadarTarget } = await import("../src/server.ts");
+
+    expect(matchProductRadarTarget("/product-research")).toEqual({
+      targetBaseUrl: "http://127.0.0.1:4174",
+      label: "web",
+      kind: "web",
+    });
+    expect(matchProductRadarTarget("/product-research/")).toEqual({
+      targetBaseUrl: "http://127.0.0.1:4174",
+      label: "web",
+      kind: "web",
+    });
+    expect(matchProductRadarTarget("/product-research/opportunities")).toEqual({
+      targetBaseUrl: "http://127.0.0.1:4174",
+      label: "web",
+      kind: "web",
+    });
+    expect(matchProductRadarTarget("/api/product-research")).toEqual({
+      targetBaseUrl: "http://127.0.0.1:8000",
+      label: "API",
+      kind: "api",
+    });
+    expect(matchProductRadarTarget("/api/product-research/health")).toEqual({
+      targetBaseUrl: "http://127.0.0.1:8000",
+      label: "API",
+      kind: "api",
+    });
+
+    process.env.PRODUCT_RADAR_API_URL = "http://127.0.0.1:18000/";
+    process.env.PRODUCT_RADAR_WEB_URL = "http://127.0.0.1:14174///";
+    expect(matchProductRadarTarget("/api/product-research/overview")?.targetBaseUrl).toBe("http://127.0.0.1:18000");
+    expect(matchProductRadarTarget("/product-research/login")?.targetBaseUrl).toBe("http://127.0.0.1:14174");
+
+    for (const nonMatch of [
+      "/product-research-other",
+      "/product-research-foo/bar",
+      "/api/product-research-other",
+      "/",
+      "/index.html",
+      "/api/state",
+      "/api/health",
+      "/api/media",
+      "/login",
+    ]) {
+      expect(matchProductRadarTarget(nonMatch)).toBeNull();
+    }
+  });
+
+  test("proxyToProductRadar forwards method, query, Cookie/Set-Cookie, headers, and JSON body while stripping hop-by-hop headers", async () => {
+    const http = await import("node:http");
+    const { matchProductRadarTarget, proxyToProductRadar } = await import("../src/server.ts");
+
+    let captured: {
+      method: string | undefined;
+      url: string | undefined;
+      headers: Record<string, string | string[] | undefined>;
+      body: string;
+    } | null = null;
+
+    const upstream = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      captured = {
+        method: req.method,
+        url: req.url,
+        headers: req.headers,
+        body: Buffer.concat(chunks).toString("utf8"),
+      };
+      res.setHeader("content-type", "application/json; charset=utf-8");
+      res.setHeader("set-cookie", [
+        "radar_session=tok1; HttpOnly; SameSite=Lax; Path=/",
+        "radar_prefs=compact; Path=/product-research",
+      ]);
+      res.setHeader("connection", "close, x-resp-hop");
+      res.setHeader("x-resp-hop", "should-be-stripped");
+      res.writeHead(201);
+      res.end(JSON.stringify({ ok: true, echoed: JSON.parse(captured.body || "{}") }));
+    });
+
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const upstreamAddr = upstream.address() as { port: number };
+    const upstreamBase = `http://127.0.0.1:${upstreamAddr.port}`;
+    process.env.PRODUCT_RADAR_API_URL = upstreamBase;
+
+    const proxy = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const target = matchProductRadarTarget(url.pathname);
+      if (!target) {
+        res.writeHead(404);
+        res.end("no match");
+        return;
+      }
+      proxyToProductRadar(req, res, target.targetBaseUrl, target.label);
+    });
+
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    const proxyAddr = proxy.address() as { port: number };
+
+    try {
+      const payload = { decision: "approve", note: "looks solid" };
+      const res = await fetch(`http://127.0.0.1:${proxyAddr.port}/api/product-research/products/p1/decision?src=ui&dry=0`, {
+        method: "POST",
+        headers: {
+          cookie: "radar_session=incoming-cookie",
+          "content-type": "application/json",
+          accept: "application/json",
+          origin: "http://127.0.0.1:4173",
+          referer: "http://127.0.0.1:4173/product-research/products/p1",
+          "x-forwarded-proto": "https",
+          connection: "keep-alive, x-req-hop",
+          "x-req-hop": "drop-this",
+        },
+        body: JSON.stringify(payload),
+      });
+
+      expect(res.status).toBe(201);
+      expect(await res.json()).toEqual({ ok: true, echoed: payload });
+      expect(res.headers.get("x-resp-hop")).toBeNull();
+      const setCookies =
+        typeof (res.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === "function"
+          ? (res.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+          : [res.headers.get("set-cookie") ?? ""];
+      expect(setCookies).toEqual([
+        "radar_session=tok1; HttpOnly; SameSite=Lax; Path=/",
+        "radar_prefs=compact; Path=/product-research",
+      ]);
+
+      expect(captured).not.toBeNull();
+      expect(captured!.method).toBe("POST");
+      expect(captured!.url).toBe("/api/product-research/products/p1/decision?src=ui&dry=0");
+      expect(captured!.headers.cookie).toBe("radar_session=incoming-cookie");
+      expect(captured!.headers["content-type"]).toBe("application/json");
+      expect(captured!.headers.accept).toBe("application/json");
+      expect(captured!.headers.origin).toBe("http://127.0.0.1:4173");
+      expect(captured!.headers.referer).toBe("http://127.0.0.1:4173/product-research/products/p1");
+      expect(captured!.headers["x-forwarded-proto"]).toBe("https");
+      expect(captured!.headers["x-req-hop"]).toBeUndefined();
+      expect(JSON.parse(captured!.body)).toEqual(payload);
+    } finally {
+      proxy.close();
+      upstream.close();
+    }
+  });
+
+  test("proxyToProductRadar returns clean 503 JSON for API and HTML for web when upstream is closed", async () => {
+    const http = await import("node:http");
+    const { proxyToProductRadar } = await import("../src/server.ts");
+
+    const getClosedPort = async (): Promise<number> => {
+      const tmp = http.createServer();
+      await new Promise<void>((resolve) => tmp.listen(0, "127.0.0.1", resolve));
+      const port = (tmp.address() as { port: number }).port;
+      await new Promise<void>((resolve) => tmp.close(() => resolve()));
+      return port;
+    };
+
+    const closedApiPort = await getClosedPort();
+    const closedWebPort = await getClosedPort();
+    const closedApiUrl = `http://127.0.0.1:${closedApiPort}`;
+    const closedWebUrl = `http://127.0.0.1:${closedWebPort}`;
+
+    const proxy = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname.startsWith("/api/product-research")) {
+        proxyToProductRadar(req, res, closedApiUrl, "API");
+        return;
+      }
+      proxyToProductRadar(req, res, closedWebUrl, "web");
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    const proxyAddr = proxy.address() as { port: number };
+
+    try {
+      const apiRes = await fetch(`http://127.0.0.1:${proxyAddr.port}/api/product-research/health`);
+      expect(apiRes.status).toBe(503);
+      expect(apiRes.headers.get("content-type")).toContain("application/json");
+      expect(await apiRes.json()).toEqual({
+        ok: false,
+        error: "Product Radar API is not running",
+        upstream: closedApiUrl,
+      });
+
+      const webRes = await fetch(`http://127.0.0.1:${proxyAddr.port}/product-research/opportunities`);
+      expect(webRes.status).toBe(503);
+      expect(webRes.headers.get("content-type")).toContain("text/html");
+      const html = await webRes.text();
+      expect(html).toContain("Product Radar web is not running");
+      expect(html).toContain(closedWebUrl);
+      expect(html).toContain('href="/"');
+    } finally {
+      proxy.close();
+    }
+  });
+
+  test("mounted src/server.ts isolates Product Radar routes from APP_ACCESS_PIN while keeping Content Studio protected", async () => {
+    const http = await import("node:http");
+    const getFreePort = async (): Promise<number> => {
+      const tmp = http.createServer();
+      await new Promise<void>((resolve) => tmp.listen(0, "127.0.0.1", resolve));
+      const port = (tmp.address() as { port: number }).port;
+      await new Promise<void>((resolve) => tmp.close(() => resolve()));
+      return port;
+    };
+
+    const serverPort = await getFreePort();
+    const closedApiPort = await getFreePort();
+    const closedWebPort = await getFreePort();
+    const proc = Bun.spawn([process.execPath, "run", "src/server.ts"], {
+      cwd: PROJECT_ROOT,
+      env: {
+        ...process.env,
+        PORT: String(serverPort),
+        HOST: "127.0.0.1",
+        APP_ACCESS_PIN: "987654",
+        PRODUCT_RADAR_API_URL: `http://127.0.0.1:${closedApiPort}`,
+        PRODUCT_RADAR_WEB_URL: `http://127.0.0.1:${closedWebPort}`,
+        DISABLE_TUNNEL: "1",
+        INSTAFORGE_AUTO_TUNNEL: "0",
+        INSTAFORGE_NO_BROWSER: "1",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    try {
+      const base = `http://127.0.0.1:${serverPort}`;
+      let ready = false;
+      for (let i = 0; i < 40; i++) {
+        try {
+          const r = await fetch(`${base}/api/health`);
+          if (r.ok) {
+            ready = true;
+            break;
+          }
+        } catch {}
+        await Bun.sleep(100);
+      }
+      expect(ready).toBe(true);
+
+      const remoteHeaders = { "x-forwarded-for": "203.0.113.10" };
+      // Content Studio protected routes still require APP_ACCESS_PIN
+      expect((await fetch(`${base}/api/state`, { headers: remoteHeaders })).status).toBe(401);
+      expect((await fetch(`${base}/product-research-other`, { headers: remoteHeaders })).status).toBe(401);
+
+      // Mounted Product Radar routes bypass APP_ACCESS_PIN (gated by Product Radar auth) and proxy cleanly
+      const api503 = await fetch(`${base}/api/product-research/health`, { headers: remoteHeaders });
+      expect(api503.status).toBe(503);
+      expect((await api503.json()).error).toBe("Product Radar API is not running");
+
+      const web503 = await fetch(`${base}/product-research`, { headers: remoteHeaders });
+      expect(web503.status).toBe(503);
+      expect(await web503.text()).toContain("Product Radar web is not running");
+    } finally {
+      proc.kill();
+      await proc.exited;
+    }
+  }, 15_000);
+});

@@ -8,6 +8,7 @@
  */
 import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
+import https from "node:https";
 import path from "node:path";
 import { copyFile, mkdir, readFile, readdir, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -4872,6 +4873,200 @@ async function pollCloudBridgeOnce(): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------- product radar mount
+
+const PRODUCT_RADAR_PROXY_TIMEOUT_MS = 15_000;
+const HOP_BY_HOP_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+]);
+
+export type ProductRadarTarget = {
+  targetBaseUrl: string;
+  label: "API" | "web";
+  kind: "api" | "web";
+};
+
+export function matchProductRadarTarget(pathname: string): ProductRadarTarget | null {
+  if (pathname === "/api/product-research" || pathname.startsWith("/api/product-research/")) {
+    const targetBaseUrl = (process.env.PRODUCT_RADAR_API_URL || "http://127.0.0.1:8000").trim().replace(/\/+$/, "");
+    return { targetBaseUrl, label: "API", kind: "api" };
+  }
+  if (pathname === "/product-research" || pathname.startsWith("/product-research/")) {
+    const targetBaseUrl = (process.env.PRODUCT_RADAR_WEB_URL || "http://127.0.0.1:4174").trim().replace(/\/+$/, "");
+    return { targetBaseUrl, label: "web", kind: "web" };
+  }
+  return null;
+}
+
+function collectHopByHopHeaders(headers: http.IncomingHttpHeaders): Set<string> {
+  const skip = new Set(HOP_BY_HOP_HEADERS);
+  const conn = headers.connection;
+  const values = Array.isArray(conn) ? conn : conn ? [conn] : [];
+  for (const raw of values) {
+    for (const token of raw.split(",")) {
+      const name = token.trim().toLowerCase();
+      if (name) skip.add(name);
+    }
+  }
+  return skip;
+}
+
+function renderProductRadarUnavailableHtml(label: string, targetBaseUrl: string): string {
+  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Product Radar Unavailable</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0f172a; color: #f8fafc; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; padding: 20px; }
+    .card { width: 100%; max-width: 460px; background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 28px 24px; box-shadow: 0 20px 50px rgba(0,0,0,.45); }
+    h1 { margin: 0 0 8px; font-size: 20px; }
+    p { margin: 0 0 12px; color: #cbd5e1; font-size: 14px; line-height: 1.5; }
+    code, pre { background: #0f172a; border: 1px solid #334155; border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; color: #e2e8f0; }
+    code { padding: 2px 6px; }
+    pre { margin: 0 0 16px; padding: 10px 12px; overflow-x: auto; }
+    a { display: inline-block; padding: 10px 14px; border-radius: 10px; background: #7F77DD; color: #fff; text-decoration: none; font-weight: 600; font-size: 14px; }
+    a:hover { opacity: .92; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Product Radar ${esc(label)} is not running</h1>
+    <p>Could not reach upstream at <code>${esc(targetBaseUrl)}</code>.</p>
+    <p>Start the Product Radar web dashboard and API locally, then refresh:</p>
+    <pre>cd product-research/apps/web &amp;&amp; npm run start
+cd product-research/apps/worker &amp;&amp; uvicorn radar.api:create_app --factory --host 127.0.0.1 --port 8000</pre>
+    <a href="/">Back to Content Studio</a>
+  </main>
+</body>
+</html>`;
+}
+
+function sendProductRadarUnavailable(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  targetBaseUrl: string,
+  label: string,
+  isApi: boolean,
+): void {
+  if (res.headersSent || res.writableEnded) {
+    res.destroy();
+    return;
+  }
+  if (isApi) {
+    const payload = JSON.stringify({ ok: false, error: `Product Radar ${label} is not running`, upstream: targetBaseUrl });
+    res.writeHead(503, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    res.end(req.method === "HEAD" ? undefined : payload);
+    return;
+  }
+  const html = renderProductRadarUnavailableHtml(label, targetBaseUrl);
+  res.writeHead(503, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+  res.end(req.method === "HEAD" ? undefined : html);
+}
+
+export function proxyToProductRadar(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  targetBaseUrl: string,
+  label: string,
+): void {
+  const reqUrl = new URL(req.url ?? "/", `http://${HOST}:${PORT}`);
+  const isApi =
+    label.toLowerCase() === "api" ||
+    reqUrl.pathname === "/api/product-research" ||
+    reqUrl.pathname.startsWith("/api/product-research/");
+
+  let upstream: URL;
+  try {
+    upstream = new URL(targetBaseUrl);
+    if (upstream.protocol !== "http:" && upstream.protocol !== "https:") {
+      throw new Error("Unsupported protocol");
+    }
+  } catch {
+    sendProductRadarUnavailable(req, res, targetBaseUrl, label, isApi);
+    return;
+  }
+
+  const basePath = upstream.pathname === "/" ? "" : upstream.pathname.replace(/\/+$/, "");
+  const forwardPath = `${basePath}${reqUrl.pathname}${reqUrl.search}`;
+  const skipReq = collectHopByHopHeaders(req.headers);
+  const outHeaders: http.OutgoingHttpHeaders = {};
+  for (const [key, value] of Object.entries(req.headers)) {
+    const lower = key.toLowerCase();
+    if (value === undefined || skipReq.has(lower) || lower === "host") continue;
+    outHeaders[lower] = value;
+  }
+  outHeaders.host = upstream.host;
+  if (!outHeaders["x-forwarded-proto"]) {
+    outHeaders["x-forwarded-proto"] = isHttpsRequest(req) ? "https" : "http";
+  }
+  if (!outHeaders["x-forwarded-host"] && req.headers.host) {
+    outHeaders["x-forwarded-host"] = req.headers.host;
+  }
+  if (req.socket?.remoteAddress) {
+    const existing = outHeaders["x-forwarded-for"];
+    const prior = Array.isArray(existing) ? existing.join(", ") : existing ?? "";
+    outHeaders["x-forwarded-for"] = prior ? `${prior}, ${req.socket.remoteAddress}` : req.socket.remoteAddress;
+  }
+
+  const client = upstream.protocol === "https:" ? https : http;
+  const proxyReq = client.request(
+    {
+      protocol: upstream.protocol,
+      hostname: upstream.hostname,
+      port: upstream.port || (upstream.protocol === "https:" ? 443 : 80),
+      method: req.method ?? "GET",
+      path: forwardPath,
+      headers: outHeaders,
+    },
+    (proxyRes) => {
+      const skipRes = collectHopByHopHeaders(proxyRes.headers);
+      const resHeaders: http.OutgoingHttpHeaders = {};
+      for (const [key, value] of Object.entries(proxyRes.headers)) {
+        const lower = key.toLowerCase();
+        if (value === undefined || skipRes.has(lower)) continue;
+        resHeaders[lower] = value;
+      }
+      if (!res.headersSent) {
+        res.writeHead(proxyRes.statusCode ?? 502, resHeaders);
+      }
+      if (req.method === "HEAD") {
+        proxyRes.resume();
+        res.end();
+        return;
+      }
+      proxyRes.on("error", () => res.destroy());
+      proxyRes.pipe(res);
+    },
+  );
+
+  proxyReq.setTimeout(PRODUCT_RADAR_PROXY_TIMEOUT_MS, () => {
+    proxyReq.destroy(new Error("Upstream request timed out"));
+  });
+  proxyReq.on("error", () => {
+    sendProductRadarUnavailable(req, res, targetBaseUrl, label, isApi);
+  });
+  res.on("close", () => {
+    if (!res.writableEnded) proxyReq.destroy();
+  });
+
+  if (req.method === "GET" || req.method === "HEAD") {
+    proxyReq.end();
+  } else {
+    req.on("error", () => proxyReq.destroy());
+    req.pipe(proxyReq);
+  }
+}
+
 // ---------------------------------------------------------------- server
 
 const server = http.createServer(async (req, res) => {
@@ -4879,6 +5074,12 @@ const server = http.createServer(async (req, res) => {
   const route = `${req.method} ${url.pathname}`;
 
   try {
+    const radarTarget = matchProductRadarTarget(url.pathname);
+    if (radarTarget) {
+      proxyToProductRadar(req, res, radarTarget.targetBaseUrl, radarTarget.label);
+      return;
+    }
+
     if (req.method === "OPTIONS") {
       res.writeHead(204, { "cache-control": "no-store" });
       res.end();
@@ -5901,65 +6102,77 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, LISTEN_HOST, () => {
-  const address = server.address();
-  const actualPort = typeof address === "object" && address ? address.port : PORT;
-  currentPort = actualPort;
-  const lanUrls = getLanUrls(actualPort);
-  console.log(`\nContent Studio running at http://${HOST}:${actualPort}`);
-  if (lanUrls[0]) console.log(`Mobile LAN URL: ${lanUrls[0]}`);
-  console.log(`Results folder: ${OUT_ROOT}`);
-  console.log("Press Ctrl+C to stop.\n");
+const isMainModule = (() => {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  const resolvedEntry = path.resolve(entry);
+  const resolvedSelf = path.resolve(fileURLToPath(import.meta.url));
+  return process.platform === "win32"
+    ? resolvedEntry.toLowerCase() === resolvedSelf.toLowerCase()
+    : resolvedEntry === resolvedSelf;
+})();
 
-  void pruneMediaCacheIfEnabled().catch(() => {});
+if (isMainModule) {
+  server.listen(PORT, LISTEN_HOST, () => {
+    const address = server.address();
+    const actualPort = typeof address === "object" && address ? address.port : PORT;
+    currentPort = actualPort;
+    const lanUrls = getLanUrls(actualPort);
+    console.log(`\nContent Studio running at http://${HOST}:${actualPort}`);
+    if (lanUrls[0]) console.log(`Mobile LAN URL: ${lanUrls[0]}`);
+    console.log(`Results folder: ${OUT_ROOT}`);
+    console.log("Press Ctrl+C to stop.\n");
 
-  const hasCloudSync = Boolean((process.env.CLOUDFLARE_WORKER_URL ?? "").trim() && (process.env.CLOUDFLARE_WORKER_ADMIN_KEY || process.env.ADMIN_API_KEY || "").trim());
-  if ((process.env.META_ACCESS_TOKEN ?? "").trim() && (process.env.CLOUDFLARE_WORKER_URL ?? "").trim()) {
-    setTimeout(() => {
-      void autoDmPayload(true).then(() => syncAutoDmToCloud()).catch(() => {});
-    }, 2500).unref();
-  }
+    void pruneMediaCacheIfEnabled().catch(() => {});
 
-  const publicUrlOverride =
-    (process.env.CLOUD_PUBLIC_URL || process.env.PUBLIC_STUDIO_URL || "").trim().replace(/\/+$/, "") || undefined;
-  const tunnelDisabled = process.env.DISABLE_TUNNEL === "1" || process.env.INSTAFORGE_AUTO_TUNNEL === "0";
-  if (publicUrlOverride && tunnelDisabled) {
-    currentTunnelUrl = publicUrlOverride;
-  }
+    const hasCloudSync = Boolean((process.env.CLOUDFLARE_WORKER_URL ?? "").trim() && (process.env.CLOUDFLARE_WORKER_ADMIN_KEY || process.env.ADMIN_API_KEY || "").trim());
+    if ((process.env.META_ACCESS_TOKEN ?? "").trim() && (process.env.CLOUDFLARE_WORKER_URL ?? "").trim()) {
+      setTimeout(() => {
+        void autoDmPayload(true).then(() => syncAutoDmToCloud()).catch(() => {});
+      }, 2500).unref();
+    }
 
-  if (hasCloudSync) {
-    const namedTunnelToken = (process.env.CLOUDFLARED_TUNNEL_TOKEN ?? "").trim() || undefined;
-    if (!tunnelDisabled) {
-      tunnelHandle = startCloudflareTunnel(actualPort, {
-        publicUrl: publicUrlOverride,
-        tunnelToken: namedTunnelToken,
-        onUrl: (tunnelUrl) => {
-          currentTunnelUrl = tunnelUrl;
-          void syncMobileEndpointToCloud(true);
-        },
-        onLog: (level, text) => log(level, text),
-      });
-    } else if (publicUrlOverride) {
+    const publicUrlOverride =
+      (process.env.CLOUD_PUBLIC_URL || process.env.PUBLIC_STUDIO_URL || "").trim().replace(/\/+$/, "") || undefined;
+    const tunnelDisabled = process.env.DISABLE_TUNNEL === "1" || process.env.INSTAFORGE_AUTO_TUNNEL === "0";
+    if (publicUrlOverride && tunnelDisabled) {
       currentTunnelUrl = publicUrlOverride;
     }
-    void syncMobileEndpointToCloud(true);
-    setInterval(() => void syncMobileEndpointToCloud(true), 45_000).unref();
-    setInterval(() => void pollCloudBridgeOnce(), 3_500).unref();
-  }
-});
 
-const handleShutdown = () => {
-  tunnelHandle?.stop();
-  void syncMobileEndpointToCloud(false).finally(() => process.exit(0));
-};
-process.once("SIGINT", handleShutdown);
-process.once("SIGTERM", handleShutdown);
+    if (hasCloudSync) {
+      const namedTunnelToken = (process.env.CLOUDFLARED_TUNNEL_TOKEN ?? "").trim() || undefined;
+      if (!tunnelDisabled) {
+        tunnelHandle = startCloudflareTunnel(actualPort, {
+          publicUrl: publicUrlOverride,
+          tunnelToken: namedTunnelToken,
+          onUrl: (tunnelUrl) => {
+            currentTunnelUrl = tunnelUrl;
+            void syncMobileEndpointToCloud(true);
+          },
+          onLog: (level, text) => log(level, text),
+        });
+      } else if (publicUrlOverride) {
+        currentTunnelUrl = publicUrlOverride;
+      }
+      void syncMobileEndpointToCloud(true);
+      setInterval(() => void syncMobileEndpointToCloud(true), 45_000).unref();
+      setInterval(() => void pollCloudBridgeOnce(), 3_500).unref();
+    }
+  });
 
-server.on("error", (err: NodeJS.ErrnoException) => {
-  if (err.code === "EADDRINUSE") {
-    console.error(`Port ${PORT} is already in use. Close the other process or run: PORT=4174 bun run ui`);
-  } else {
-    console.error(err.message);
-  }
-  process.exit(1);
-});
+  const handleShutdown = () => {
+    tunnelHandle?.stop();
+    void syncMobileEndpointToCloud(false).finally(() => process.exit(0));
+  };
+  process.once("SIGINT", handleShutdown);
+  process.once("SIGTERM", handleShutdown);
+
+  server.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EADDRINUSE") {
+      console.error(`Port ${PORT} is already in use. Close the other process or run: PORT=4174 bun run ui`);
+    } else {
+      console.error(err.message);
+    }
+    process.exit(1);
+  });
+}

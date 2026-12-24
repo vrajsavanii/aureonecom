@@ -1,0 +1,651 @@
+{
+  "actor": "alfalfa~amazon-product-scraper",
+  "actorId": "yXsjBfM1dQOkdtlwy",
+  "maxTotalChargeUsdTotalCap": 0.1,
+  "totalUsageUsd": 0.02904,
+  "usageNote": "Re-polled post-completion.",
+  "runs": {
+    "search": {
+      "runId": "8SMdDbpG3S6mgWDXZ",
+      "actorId": "yXsjBfM1dQOkdtlwy",
+      "buildId": "XwlP4L3G4HF5VsGMm",
+      "buildNumber": "0.0.30",
+      "status": "SUCCEEDED",
+      "statusMessage": "Finished: 90 products in 00:00:05",
+      "startedAt": "2026-12-24T02:49:37.021Z",
+      "finishedAt": "2026-12-24T02:49:43.053Z",
+      "inputUsed": {
+        "keywords": [
+          "transforming robot car toy",
+          "gift wrapping paper cutter",
+          "keyboard fidget keychain"
+        ],
+        "domain": "amazon.in",
+        "maxItems": 30,
+        "scrapeDetails": false,
+        "includeSponsored": false
+      },
+      "itemCount": 90,
+      "usageTotalUsd": 0.025199999999999997,
+      "chargedEventCounts": {
+        "apify-default-dataset-item": 90,
+        "product-details": 0
+      },
+      "optionsMaxTotalChargeUsd": 0.05,
+      "topLevelKeys": [
+        "asin",
+        "badges",
+        "bestSellerText",
+        "coupon",
+        "delivery",
+        "domain",
+        "input",
+        "isAmazonChoice",
+        "isBestSeller",
+        "isSponsored",
+        "listPrice",
+        "monthlyPurchaseVolume",
+        "page",
+        "position",
+        "price",
+        "reviewsCount",
+        "scrapedAt",
+        "stars",
+        "thumbnailImage",
+        "title",
+        "unitPrice",
+        "url"
+      ]
+    },
+    "asins": {
+      "runId": "siFgzn8iUAJOgulmb",
+      "actorId": "yXsjBfM1dQOkdtlwy",
+      "buildId": "XwlP4L3G4HF5VsGMm",
+      "buildNumber": "0.0.30",
+      "status": "SUCCEEDED",
+      "statusMessage": "Finished: 3 products in 00:00:12",
+      "startedAt": "2026-12-24T02:49:43.719Z",
+      "finishedAt": "2026-12-24T02:49:56.915Z",
+      "inputUsed": {
+        "asins": [
+          "B0HPGZCSYD",
+          "B0HQ1BM77L",
+          "B0HM9MTP19"
+        ],
+        "domain": "amazon.in",
+        "scrapeDetails": true,
+        "includeSponsored": false
+      },
+      "itemCount": 3,
+      "usageTotalUsd": 0.00384,
+      "chargedEventCounts": {
+        "apify-default-dataset-item": 3,
+        "product-details": 3
+      },
+      "optionsMaxTotalChargeUsd": 0.05,
+      "topLevelKeys": [
+        "asin",
+        "attributes",
+        "bestsellerRanks",
+        "brand",
+        "breadCrumbs",
+        "categories",
+        "condition",
+        "coupon",
+        "delivery",
+        "detailsComplete",
+        "discountPercent",
+        "domain",
+        "features",
+        "galleryThumbnails",
+        "highResolutionImages",
+        "inStock",
+        "inStockText",
+        "input",
+        "isAmazonChoice",
+        "isBestSeller",
+        "listPrice",
+        "locationText",
+        "monthlyPurchaseVolume",
+        "price",
+        "productOverview",
+        "productPageReviews",
+        "reviewsCount",
+        "scrapedAt",
+        "seller",
+        "shipsFrom",
+        "stars",
+        "starsBreakdown",
+        "thumbnailImage",
+        "title",
+        "url",
+        "videosCount"
+      ]
+    }
+  },
+  "currencyCheck": {
+    "search": {
+      "totalItems": 90,
+      "withPrice": 90,
+      "withoutPrice": 0,
+      "currencyCounts": {
+        "INR": 90
+      },
+      "minPriceInr": 58,
+      "maxPriceInr": 6034,
+      "priceShape": "{ currency: 'INR', value: number }",
+      "listPricePresentCount": 89
+    },
+    "asins": {
+      "totalItems": 3,
+      "withPrice": 2,
+      "withoutPrice": 1,
+      "currencyCounts": {
+        "INR": 2,
+        "(missing)": 1
+      },
+      "items": [
+        {
+          "asin": "B0HQ1BM77L",
+          "price": {
+            "currency": "INR",
+            "value": 179
+          },
+          "listPrice": {
+            "currency": "INR",
+            "value": 399
+          },
+          "inStock": true,
+          "inStockText": "In stock"
+        },
+        {
+          "asin": "B0HPGZCSYD",
+          "price": {
+            "currency": "INR",
+            "value": 349
+          },
+          "listPrice": {
+            "currency": "INR",
+            "value": 1000
+          },
+          "inStock": true,
+          "inStockText": "In stock"
+        },
+        {
+          "asin": "B0HM9MTP19",
+          "price": null,
+          "listPrice": null,
+          "inStock": false,
+          "inStockText": "Currently unavailable."
+        }
+      ]
+    }
+  },
+  "sponsoredCheck": {
+    "search": {
+      "field": "isSponsored",
+      "isSponsoredTrue": 0,
+      "isSponsoredFalse": 90,
+      "isSponsoredMissing": 0
+    },
+    "asins": {
+      "fieldPresent": false
+    }
+  },
+  "badgeFieldCheck": {
+    "search": {
+      "totalItems": 90,
+      "field": "monthlyPurchaseVolume",
+      "nonNullCount": 35,
+      "byQuery": {
+        "keyboard fidget keychain": {
+          "total": 30,
+          "withMonthlyPurchaseVolume": 18,
+          "withoutMonthlyPurchaseVolume": 12,
+          "distinctBadges": [
+            "100+ bought in past month",
+            "200+ bought in past month",
+            "300+ bought in past month",
+            "50+ bought in past month",
+            "600+ bought in past month",
+            "700+ bought in past month",
+            "800+ bought in past month"
+          ],
+          "withPriceInr": 30,
+          "isSponsoredTrue": 0,
+          "isSponsoredFalse": 30,
+          "distinctPages": [
+            1
+          ]
+        },
+        "transforming robot car toy": {
+          "total": 30,
+          "withMonthlyPurchaseVolume": 9,
+          "withoutMonthlyPurchaseVolume": 21,
+          "distinctBadges": [
+            "100+ bought in past month",
+            "200+ bought in past month",
+            "300+ bought in past month",
+            "400+ bought in past month",
+            "700+ bought in past month"
+          ],
+          "withPriceInr": 30,
+          "isSponsoredTrue": 0,
+          "isSponsoredFalse": 30,
+          "distinctPages": [
+            1
+          ]
+        },
+        "gift wrapping paper cutter": {
+          "total": 30,
+          "withMonthlyPurchaseVolume": 8,
+          "withoutMonthlyPurchaseVolume": 22,
+          "distinctBadges": [
+            "100+ bought in past month",
+            "200+ bought in past month",
+            "300+ bought in past month",
+            "50+ bought in past month",
+            "500+ bought in past month",
+            "800+ bought in past month"
+          ],
+          "withPriceInr": 30,
+          "isSponsoredTrue": 0,
+          "isSponsoredFalse": 30,
+          "distinctPages": [
+            1
+          ]
+        }
+      },
+      "otherBadgeField": "badges (array of strings like 'Amazon\\'s Choice', 'Limited time deal', 'Best seller')",
+      "otherBadgeNonEmptyCount": 13
+    },
+    "asins": {
+      "totalItems": 3,
+      "field": "monthlyPurchaseVolume",
+      "nonNullCount": 2,
+      "byAsin": [
+        {
+          "asin": "B0HQ1BM77L",
+          "monthlyPurchaseVolume": "100+ bought in past month",
+          "price": {
+            "currency": "INR",
+            "value": 179
+          },
+          "listPrice": {
+            "currency": "INR",
+            "value": 399
+          },
+          "inStock": true,
+          "inStockText": "In stock",
+          "detailsComplete": true
+        },
+        {
+          "asin": "B0HPGZCSYD",
+          "monthlyPurchaseVolume": "100+ bought in past month",
+          "price": {
+            "currency": "INR",
+            "value": 349
+          },
+          "listPrice": {
+            "currency": "INR",
+            "value": 1000
+          },
+          "inStock": true,
+          "inStockText": "In stock",
+          "detailsComplete": true
+        },
+        {
+          "asin": "B0HM9MTP19",
+          "monthlyPurchaseVolume": null,
+          "price": null,
+          "listPrice": null,
+          "inStock": false,
+          "inStockText": "Currently unavailable.",
+          "detailsComplete": true
+        }
+      ]
+    }
+  },
+  "topLevelKeysUnion": [
+    "asin",
+    "attributes",
+    "badges",
+    "bestSellerText",
+    "bestsellerRanks",
+    "brand",
+    "breadCrumbs",
+    "categories",
+    "condition",
+    "coupon",
+    "delivery",
+    "detailsComplete",
+    "discountPercent",
+    "domain",
+    "features",
+    "galleryThumbnails",
+    "highResolutionImages",
+    "inStock",
+    "inStockText",
+    "input",
+    "isAmazonChoice",
+    "isBestSeller",
+    "isSponsored",
+    "listPrice",
+    "locationText",
+    "monthlyPurchaseVolume",
+    "page",
+    "position",
+    "price",
+    "productOverview",
+    "productPageReviews",
+    "reviewsCount",
+    "scrapedAt",
+    "seller",
+    "shipsFrom",
+    "stars",
+    "starsBreakdown",
+    "thumbnailImage",
+    "title",
+    "unitPrice",
+    "url",
+    "videosCount"
+  ],
+  "strippedSensitiveKeyNames": {
+    "search": [],
+    "asins": []
+  },
+  "sampleRedactedRows": {
+    "search": [
+      {
+        "asin": "B0HVCSNYJG",
+        "title": "Mechanical Keyboard Switch Fidget Toy Keychain, 4-Key Clicker Fidget Pad with Clear Blue Switches, Portable Keyboard Cli",
+        "price": {
+          "currency": "INR",
+          "value": 99
+        },
+        "listPrice": {
+          "currency": "INR",
+          "value": 299
+        },
+        "currency": "INR",
+        "monthlyPurchaseVolume": null,
+        "isSponsored": false,
+        "input": "keyboard fidget keychain",
+        "inStock": null,
+        "inStockText": null,
+        "detailsComplete": null,
+        "url": "https://www.amazon.in/dp/B0HVCSNYJG",
+        "scrapedAt": "2026-12-24T02:49:40Z"
+      },
+      {
+        "asin": "B0HGMZ19C1",
+        "title": "YBN Fidget Keyboard Keychain with LED Light 4 Button – Clicker Mechanical Switch Stress Relief Toy, Anti Nail Biting, Po",
+        "price": {
+          "currency": "INR",
+          "value": 58
+        },
+        "listPrice": {
+          "currency": "INR",
+          "value": 999
+        },
+        "currency": "INR",
+        "monthlyPurchaseVolume": "800+ bought in past month",
+        "isSponsored": false,
+        "input": "keyboard fidget keychain",
+        "inStock": null,
+        "inStockText": null,
+        "detailsComplete": null,
+        "url": "https://www.amazon.in/dp/B0HGMZ19C1",
+        "scrapedAt": "2026-12-24T02:49:40Z"
+      },
+      {
+        "asin": "B0HPGZCSYD",
+        "title": "AUREON 2-in-1 Transforming Robot Car Toy with Fidget Spinner, Pull-Back Friction Stunt Car & Robot Dog, Moving Legs, 360",
+        "price": {
+          "currency": "INR",
+          "value": 349
+        },
+        "listPrice": {
+          "currency": "INR",
+          "value": 1000
+        },
+        "currency": "INR",
+        "monthlyPurchaseVolume": "100+ bought in past month",
+        "isSponsored": false,
+        "input": "transforming robot car toy",
+        "inStock": null,
+        "inStockText": null,
+        "detailsComplete": null,
+        "url": "https://www.amazon.in/dp/B0HPGZCSYD",
+        "scrapedAt": "2026-12-24T02:49:42Z"
+      },
+      {
+        "asin": "B0D37Z1Q1K",
+        "title": "Kidology Transforming Robot Car With Light - Police Cars for Kids, Race Car to Robot Toy for Boys, Bump and Go Toddler R",
+        "price": {
+          "currency": "INR",
+          "value": 999
+        },
+        "listPrice": {
+          "currency": "INR",
+          "value": 1349
+        },
+        "currency": "INR",
+        "monthlyPurchaseVolume": "700+ bought in past month",
+        "isSponsored": false,
+        "input": "transforming robot car toy",
+        "inStock": null,
+        "inStockText": null,
+        "detailsComplete": null,
+        "url": "https://www.amazon.in/dp/B0D37Z1Q1K",
+        "scrapedAt": "2026-12-24T02:49:42Z"
+      },
+      {
+        "asin": "B0FHBFL4DF",
+        "title": "Effortless Gift Wrapping Paper Cutter for Rolls – Green Safety Sliding Blade Tool | Pack of 1 | Perfect for Holidays, Bi",
+        "price": {
+          "currency": "INR",
+          "value": 199
+        },
+        "listPrice": {
+          "currency": "INR",
+          "value": 999
+        },
+        "currency": "INR",
+        "monthlyPurchaseVolume": "100+ bought in past month",
+        "isSponsored": false,
+        "input": "gift wrapping paper cutter",
+        "inStock": null,
+        "inStockText": null,
+        "detailsComplete": null,
+        "url": "https://www.amazon.in/dp/B0FHBFL4DF",
+        "scrapedAt": "2026-12-24T02:49:42Z"
+      },
+      {
+        "asin": "B0HQ1BM77L",
+        "title": "AUREON Wrapping Paper Cutter for Rolls Safety Sliding Blade Gift Wrap Cutting Tool | Clean Straight Cuts | Reusable | Ho",
+        "price": {
+          "currency": "INR",
+          "value": 179
+        },
+        "listPrice": {
+          "currency": "INR",
+          "value": 399
+        },
+        "currency": "INR",
+        "monthlyPurchaseVolume": "100+ bought in past month",
+        "isSponsored": false,
+        "input": "gift wrapping paper cutter",
+        "inStock": null,
+        "inStockText": null,
+        "detailsComplete": null,
+        "url": "https://www.amazon.in/dp/B0HQ1BM77L",
+        "scrapedAt": "2026-12-24T02:49:42Z"
+      }
+    ],
+    "asins": [
+      {
+        "asin": "B0HQ1BM77L",
+        "title": "AUREON Wrapping Paper Cutter for Rolls Safety Sliding Blade Gift Wrap Cutting Tool | Clean Straight Cuts | Reusable | Ho",
+        "price": {
+          "currency": "INR",
+          "value": 179
+        },
+        "listPrice": {
+          "currency": "INR",
+          "value": 399
+        },
+        "currency": "INR",
+        "monthlyPurchaseVolume": "100+ bought in past month",
+        "isSponsored": null,
+        "input": "B0HQ1BM77L",
+        "inStock": true,
+        "inStockText": "In stock",
+        "detailsComplete": true,
+        "url": "https://www.amazon.in/dp/B0HQ1BM77L",
+        "scrapedAt": "2026-12-24T02:49:50Z"
+      },
+      {
+        "asin": "B0HPGZCSYD",
+        "title": "AUREON 2-in-1 Transforming Robot Car Toy with Fidget Spinner, Pull-Back Friction Stunt Car & Robot Dog, Moving Legs, 360",
+        "price": {
+          "currency": "INR",
+          "value": 349
+        },
+        "listPrice": {
+          "currency": "INR",
+          "value": 1000
+        },
+        "currency": "INR",
+        "monthlyPurchaseVolume": "100+ bought in past month",
+        "isSponsored": null,
+        "input": "B0HPGZCSYD",
+        "inStock": true,
+        "inStockText": "In stock",
+        "detailsComplete": true,
+        "url": "https://www.amazon.in/dp/B0HPGZCSYD",
+        "scrapedAt": "2026-12-24T02:49:53Z"
+      },
+      {
+        "asin": "B0HM9MTP19",
+        "title": "AUREON Keyboard Fidget Keychain with Clicky Tactile Switches | Stress Relief EDC Fidget Toy for Adults & Kids | Portable",
+        "price": null,
+        "listPrice": null,
+        "currency": null,
+        "monthlyPurchaseVolume": null,
+        "isSponsored": null,
+        "input": "B0HM9MTP19",
+        "inStock": false,
+        "inStockText": "Currently unavailable.",
+        "detailsComplete": true,
+        "url": "https://www.amazon.in/dp/B0HM9MTP19",
+        "scrapedAt": "2026-12-24T02:49:56Z"
+      }
+    ]
+  },
+  "asinDetailSummary": [
+    {
+      "asin": "B0HQ1BM77L",
+      "input": "B0HQ1BM77L",
+      "title": "AUREON Wrapping Paper Cutter for Rolls Safety Sliding Blade Gift Wrap Cutting Tool | Clean Straight Cuts | Reusable | Ho",
+      "price": {
+        "currency": "INR",
+        "value": 179
+      },
+      "listPrice": {
+        "currency": "INR",
+        "value": 399
+      },
+      "discountPercent": 55,
+      "stars": 3.3,
+      "reviewsCount": 5,
+      "monthlyPurchaseVolume": "100+ bought in past month",
+      "inStock": true,
+      "inStockText": "In stock",
+      "detailsComplete": true,
+      "brand": "AUREON",
+      "seller": {
+        "id": "A16L8PE11SUUCS",
+        "name": "AUREON",
+        "url": "https://www.amazon.in/sp?seller=A16L8PE11SUUCS"
+      },
+      "categories": [
+        "Home & Kitchen",
+        "Craft Materials",
+        "Gift Wrapping Supplies",
+        "Gift Wrap Papers"
+      ],
+      "isAmazonChoice": false,
+      "isBestSeller": false,
+      "url": "https://www.amazon.in/dp/B0HQ1BM77L",
+      "scrapedAt": "2026-12-24T02:49:50Z"
+    },
+    {
+      "asin": "B0HPGZCSYD",
+      "input": "B0HPGZCSYD",
+      "title": "AUREON 2-in-1 Transforming Robot Car Toy with Fidget Spinner, Pull-Back Friction Stunt Car & Robot Dog, Moving Legs, 360",
+      "price": {
+        "currency": "INR",
+        "value": 349
+      },
+      "listPrice": {
+        "currency": "INR",
+        "value": 1000
+      },
+      "discountPercent": 65,
+      "stars": 3.4,
+      "reviewsCount": 4,
+      "monthlyPurchaseVolume": "100+ bought in past month",
+      "inStock": true,
+      "inStockText": "In stock",
+      "detailsComplete": true,
+      "brand": "AUREON",
+      "seller": {
+        "id": "A16L8PE11SUUCS",
+        "name": "AUREON",
+        "url": "https://www.amazon.in/sp?seller=A16L8PE11SUUCS"
+      },
+      "categories": [
+        "Toys & Games",
+        "Toy Vehicles",
+        "Cars & Race Cars"
+      ],
+      "isAmazonChoice": false,
+      "isBestSeller": false,
+      "url": "https://www.amazon.in/dp/B0HPGZCSYD",
+      "scrapedAt": "2026-12-24T02:49:53Z"
+    },
+    {
+      "asin": "B0HM9MTP19",
+      "input": "B0HM9MTP19",
+      "title": "AUREON Keyboard Fidget Keychain with Clicky Tactile Switches | Stress Relief EDC Fidget Toy for Adults & Kids | Portable",
+      "price": null,
+      "listPrice": null,
+      "discountPercent": null,
+      "stars": 1,
+      "reviewsCount": 1,
+      "monthlyPurchaseVolume": null,
+      "inStock": false,
+      "inStockText": "Currently unavailable.",
+      "detailsComplete": true,
+      "brand": "AUREON",
+      "seller": null,
+      "categories": [
+        "Bags, Wallets and Luggage",
+        "Travel Accessories",
+        "Keyrings & Keychains"
+      ],
+      "isAmazonChoice": false,
+      "isBestSeller": false,
+      "url": "https://www.amazon.in/dp/B0HM9MTP19",
+      "scrapedAt": "2026-12-24T02:49:56Z"
+    }
+  ],
+  "generatedAt": "2026-12-24T02:50:21.301Z",
+  "redactedEmbeddedValues": {
+    "asins": [
+      "2 embedded @gmail.com strings redacted to [REDACTED_EMAIL] in B0HPGZCSYD attributes ('Importer Contact Information', 'Packer Contact Information')"
+    ],
+    "search": []
+  }
+}

@@ -1,0 +1,92 @@
+# AUREON Product Radar — Amazon.in Seller Central Rate Card
+# Copy every null/empty value once from your Amazon.in Seller Central fee schedule
+# and keep effective_date current (the worker warns when the card is > 90 days old).
+#
+# CRITICAL RULES (CLAUDE.md section 10):
+# - NEVER guess or infer fees or GST rates with an LLM.
+# - Any required value left null or unmatched makes profit "Unknown" (never 0).
+# - All monetary numbers and rates are parsed as exact Decimal in Python.
+# - Profit formula assumes NO input tax credit; confirm GST treatment with your CA.
+
+# Date printed at the top of the Seller Central rate card / fee schedule (YYYY-MM-DD).
+# Copy from: Seller Central -> Payments / Fee Schedule PDF header date.
+effective_date: null
+
+# Exact Seller Central URL or announcement page from which you copied this rate card.
+# Copy from: browser address bar on the Seller Central Help / Fee Schedule page.
+source_url: null
+
+# GST charged by Amazon on seller fees (referral, closing, weight handling, pick & pack).
+# Confirm on Seller Central rate card (18% standard SAC 9985/9968 fee GST; verify before launch).
+fee_gst: 0.18 # confirm on the rate card
+
+# Zero referral fee threshold verified in CLAUDE.md section 2 (effective 16 March 2026
+# in 1,800+ eligible categories). Confirm your exact category eligibility below.
+zero_referral_below: 1000
+
+# List exact category keys eligible for 0% referral fee strictly below zero_referral_below.
+# Copy from: Seller Central -> "Zero Referral Fee" eligible category list / PDF.
+# Format example (replace with real keys): ["<category_key>"]
+zero_referral_categories: []
+
+# Referral fee percentage by category key (decimal fraction, e.g. "<rate>" = rate * 100%).
+# Copy from: Seller Central -> Referral Fee Schedule (Amazon.in).
+# Supports either a flat decimal fraction OR price-tiered entries:
+#   "<category_key>": "<rate_decimal>"
+#   "<tiered_category_key>":
+#     - min_price: <inr_lower_inclusive_or_null>
+#       max_price: <inr_upper_inclusive_or_null>
+#       rate: "<rate_decimal>"
+referral_by_category: {}
+
+# Closing fee slabs by selling price band (INR) for your fulfillment channel
+# (Easy Ship / FBA / Self-Ship — do not mix channels).
+# Copy from: Seller Central -> Closing Fee table for your chosen fulfillment channel.
+# Format:
+#   - min_price: <inr_lower_inclusive_or_null>
+#     max_price: <inr_upper_inclusive_or_null>
+#     fee: <inr_fee>
+closing_by_price_band: []
+
+# Weight handling / shipping fee slabs (grams) for your target zone (e.g. National).
+# Copy from: Seller Central -> Weight Handling Fee table (Easy Ship / FBA / Self-Ship).
+# Format (flat slab or base + incremental step):
+#   - min_weight_g: <grams_lower_inclusive_or_null>
+#     max_weight_g: <grams_upper_inclusive_or_null>
+#     fee: <inr_fee>
+#     step_g: <optional_increment_grams>
+#     extra_fee_per_step: <optional_inr_per_step>
+weight_handling: []
+
+# Per-unit Pick & Pack fee (INR).
+# Copy from: Seller Central -> FBA Pick & Pack Fee table.
+# Set explicitly to 0 only after confirming you use Easy Ship / Self-Ship (not FBA).
+pick_pack: null
+
+# Default inbound shipping cost per unit (INR): supplier-to-prep/warehouse freight / batch qty.
+# Copy from: your own supplier invoices / courier receipts.
+inbound_shipping_default: null
+
+# Default packaging cost per unit (INR): box, polybag, bubble wrap, tape, thermal label.
+# Copy from: your own packaging material invoices.
+packaging_default: null
+
+# Owner business assumptions (all must be confirmed before profit is calculated).
+assumptions:
+  # Expected ads / Sponsored Products spend as a decimal fraction of selling price P.
+  # Copy from: your own Amazon Ads ACOS / TACoS target.
+  ads_pct: null
+
+  # Expected customer return / RTO rate as a decimal fraction of orders.
+  # Copy from: Seller Central -> Returns report (or conservative launch assumption you approve).
+  return_rate: null
+
+  # Average unrecovered INR loss per returned unit (return shipping + packaging + damage).
+  # Copy from: Seller Central -> Payments / Return reimbursement & shipping chargeback reports.
+  loss_per_return: null
+
+  # Output GST rate by category key as a decimal fraction (HSN slab confirmed by your CA).
+  # Copy from: your CA's HSN/GST schedule — NEVER infer with an LLM.
+  # Format:
+  #   "<category_key>": "<gst_rate_decimal>"
+  gst_by_category: {}

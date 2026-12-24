@@ -1,0 +1,46 @@
+{
+  "inputs": [
+    {
+      "input": "transforming robot car toy",
+      "target": "www.amazon.in/s?k=transforming robot car toy",
+      "rows": 0,
+      "notes": [
+        "Amazon showed a error page to every address tried. Nothing was charged."
+      ],
+      "charged": {},
+      "trafficKb": 0
+    },
+    {
+      "input": "gift wrapping paper cutter",
+      "target": "www.amazon.in/s?k=gift wrapping paper cutter",
+      "rows": 0,
+      "notes": [
+        "Amazon showed a error page to every address tried. Nothing was charged."
+      ],
+      "charged": {},
+      "trafficKb": 0
+    },
+    {
+      "input": "keyboard fidget keychain",
+      "target": "www.amazon.in/s?k=keyboard fidget keychain",
+      "rows": 0,
+      "notes": [
+        "Amazon showed a error page to every address tried. Nothing was charged."
+      ],
+      "charged": {},
+      "trafficKb": 0
+    },
+    {
+      "input": "products 1-3",
+      "target": "www.amazon.in/dp/B0HPGZCSYD and 2 more",
+      "rows": 0,
+      "notes": [
+        "Amazon showed a error page to every address tried. Products not read were not charged."
+      ],
+      "charged": {},
+      "trafficKb": 0
+    }
+  ],
+  "rows": 0,
+  "stoppedAtSpendingLimit": false
+}

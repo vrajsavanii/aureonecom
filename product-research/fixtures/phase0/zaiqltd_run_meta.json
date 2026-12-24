@@ -1,0 +1,82 @@
+{
+  "actorId": "x37XcvyrTwW78flna",
+  "actorSlug": "zaiqltd/amazon-india-scraper",
+  "runId": "HwOKgLwGTHJ61kNov",
+  "buildNumber": "0.1.5",
+  "status": "SUCCEEDED",
+  "statusMessage": "Done: 0 rows. Notes per input: key-value store record SUMMARY.",
+  "exitCode": 0,
+  "startedAt": "2026-12-24T02:49:39.847Z",
+  "finishedAt": "2026-12-24T02:50:05.503Z",
+  "inputUsed": {
+    "searches": [
+      "transforming robot car toy",
+      "gift wrapping paper cutter",
+      "keyboard fidget keychain"
+    ],
+    "products": [
+      "B0HPGZCSYD",
+      "B0HQ1BM77L",
+      "B0HM9MTP19"
+    ],
+    "maxResultsPerSearch": 1,
+    "sponsored": false
+  },
+  "itemCount": 0,
+  "itemTypeCounts": {},
+  "usageTotalUsd": 5e-05,
+  "chargedEventCounts": {
+    "search-result": 0,
+    "product": 0,
+    "browser-page": 0,
+    "apify-actor-start": 1
+  },
+  "optionsMaxTotalChargeUsd": 0.1,
+  "pricingModel": "PAY_PER_EVENT",
+  "summaryKvsHttpStatus": 200,
+  "summarySaved": true,
+  "topLevelKeysSorted": [],
+  "currencyPriceCheck": {
+    "currencyCounts": {},
+    "currencySymbolCounts": {},
+    "items": []
+  },
+  "boughtPastMonthFindings": [],
+  "sponsoredFindings": [],
+  "browserPageFired": false,
+  "browserPageCount": 0,
+  "strippedKeys": {
+    "items": [],
+    "summary": []
+  },
+  "runDataTopLevelKeysPresent": [
+    "accountedChargedEventCounts",
+    "actId",
+    "buildId",
+    "buildNumber",
+    "chargedEventCounts",
+    "containerUrl",
+    "defaultDatasetId",
+    "defaultKeyValueStoreId",
+    "defaultRequestQueueId",
+    "eventUsage",
+    "exitCode",
+    "finishedAt",
+    "generalAccess",
+    "id",
+    "isStatusMessageTerminal",
+    "meta",
+    "options",
+    "output",
+    "platformUsageBillingModel",
+    "pricingInfo",
+    "standby",
+    "startedAt",
+    "stats",
+    "status",
+    "statusMessage",
+    "storageIds",
+    "usageTotalUsd",
+    "userId"
+  ]
+}

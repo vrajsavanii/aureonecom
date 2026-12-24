@@ -1,0 +1,244 @@
+# AUREON Product Radar — Default Configuration
+# Money, percentages, and scores are parsed as Decimal in Python.
+# Starting thresholds are calibrated on golden datasets (CLAUDE.md sections 3, 7, 9, 10, 11).
+
+scoring_version: "v1.0"
+timezone: "Asia/Kolkata"
+report_hour_ist: 9
+report_minute_ist: 0
+
+budget:
+  monthly_credit_usd: "5.00"
+  alert_threshold_pct: "0.80"
+  max_search_limit: 20
+  max_queries_per_product: 2
+  max_detail_candidates: 5
+  max_unit_cost_inr: null
+
+cache:
+  query_ttl_days: 7
+  detail_ttl_days: 14
+
+dedup:
+  phash_max_distance: 6
+  img_dup_cosine: "0.95"
+  txt_dup_cosine: "0.92"
+  min_layers_auto_merge: 2
+
+match:
+  exact_img_cosine: "0.90"
+  exact_txt_cosine: "0.85"
+  similar_img_cosine: "0.80"
+
+reeval:
+  min_age_days: 30
+  min_score: "60"
+  min_price_move_pct: "0.10"
+
+gates:
+  min_margin_pct: "0.20"
+  min_net_inr: "60"
+
+scoring:
+  margin_zero_pct: "0.20"
+  margin_full_pct: "0.45"
+  margin_max_points: 30
+  demand_max_points: 35
+  demand_bands:
+    - min_bought: 1000
+      points: 35
+    - min_bought: 500
+      points: 31
+    - min_bought: 300
+      points: 27
+    - min_bought: 100
+      points: 22
+    - min_bought: 50
+      points: 15
+  competition_max_points: 25
+  competition_cutoffs:
+    median_reviews_max_points: 10
+    median_reviews_low_max: 100
+    median_reviews_medium_max: 500
+    median_reviews_high_max: 1500
+    close_matches_max_points: 8
+    close_matches_few_max: 3
+    close_matches_moderate_max: 7
+    close_matches_crowded_max: 12
+    strong_brands_max_points: 7
+    strong_brands_few_max: 1
+    strong_brands_moderate_max: 3
+  data_quality_max_points: 10
+
+rate_card_max_age_days: 90
+
+queue:
+  poll_interval_seconds: 2.0
+  stale_lock_seconds: 300
+  max_attempts: 5
+  base_backoff_seconds: 30
+  max_backoff_seconds: 3600
+  heartbeat_interval_minutes: 15
+  credit_check_interval_minutes: 60
+  reeval_sweep_hour_ist: 3
+
+provider:
+  primary_actor: "alfalfa/amazon-product-scraper"
+  fallback_actor: "zaiqltd/amazon-india-scraper"
+  circuit_breaker_failures: 3
+
+telegram:
+  album_debounce_seconds: 2.0
+  top_n_report: 5
+
+compliance_keywords:
+  # Toys & childcare
+  - "toy"
+  - "toys"
+  - "kids toy"
+  - "baby"
+  - "infant"
+  - "teether"
+  - "pacifier"
+  - "plush"
+  - "puzzle"
+  # Electricals & electronics
+  - "electric"
+  - "electrical"
+  - "charger"
+  - "adapter"
+  - "plug"
+  - "voltage"
+  - "watt"
+  - "led lamp"
+  - "heater"
+  - "kettle"
+  - "trimmer"
+  - "massager"
+  - "usb cable"
+  # Cosmetics & personal care
+  - "cosmetic"
+  - "serum"
+  - "cream"
+  - "lotion"
+  - "shampoo"
+  - "perfume"
+  - "lipstick"
+  - "foundation"
+  - "skincare"
+  - "sunscreen"
+  - "hair oil"
+  # Food contact & consumables
+  - "food contact"
+  - "lunch box"
+  - "tiffin"
+  - "water bottle"
+  - "sipper"
+  - "cookware"
+  - "cutlery"
+  - "kitchenware"
+  - "supplement"
+  - "edible"
+  - "tea"
+  - "coffee"
+  # Medical & wellness claims
+  - "medical"
+  - "thermometer"
+  - "oximeter"
+  - "bp monitor"
+  - "bandage"
+  - "syringe"
+  - "orthopedic"
+  - "nebulizer"
+  # Liquids, aerosols, gels
+  - "liquid"
+  - "spray"
+  - "aerosol"
+  - "gel"
+  - "essential oil"
+  - "detergent"
+  - "cleaner"
+  - "sanitizer"
+  # Batteries
+  - "battery"
+  - "batteries"
+  - "lithium"
+  - "li-ion"
+  - "power bank"
+  - "rechargeable"
+  - "cell"
+  # Sharp items
+  - "knife"
+  - "knives"
+  - "blade"
+  - "razor"
+  - "scissor"
+  - "scissors"
+  - "cutter"
+  - "needle"
+  - "chisel"
+
+ip_review_keywords:
+  # Copy / counterfeit / inspiration indicators
+  - "first copy"
+  - "1st copy"
+  - "master copy"
+  - "replica"
+  - "duplicate"
+  - "knockoff"
+  - "inspired by"
+  - "lookalike"
+  - "same as"
+  - "1:1"
+  - "oem copy"
+  - "branded"
+  - "branded surplus"
+  - "surplus"
+  - "logo"
+  # Commonly gated brands requiring authorization / IP review
+  - "apple"
+  - "iphone"
+  - "airpods"
+  - "samsung"
+  - "oneplus"
+  - "sony"
+  - "jbl"
+  - "boat"
+  - "nike"
+  - "adidas"
+  - "puma"
+  - "reebok"
+  - "gucci"
+  - "louis vuitton"
+  - "dyson"
+  - "philips"
+  - "lego"
+  - "barbie"
+  - "disney"
+  - "marvel"
+  - "pokemon"
+  - "sanrio"
+  - "hello kitty"
+  - "milton"
+  - "cello"
+  - "prestige"
+
+blocked_categories:
+  - "weapons"
+  - "ammunition"
+  - "fireworks"
+  - "explosives"
+  - "adult"
+  - "tobacco"
+  - "vape"
+  - "e-cigarette"
+  - "alcohol"
+  - "prescription_drugs"
+  - "narcotics"
+  - "counterfeit"
+  - "hazardous_chemicals"
+  - "flammable_liquids"
+  - "currency"
+  - "wildlife_products"
+  - "live_animals"
+  - "gambling"

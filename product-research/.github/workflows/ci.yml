@@ -1,0 +1,88 @@
+name: Product Radar CI
+
+on:
+  push:
+    paths:
+      - "product-research/**"
+  pull_request:
+    paths:
+      - "product-research/**"
+
+permissions:
+  contents: read
+
+env:
+  OFFLINE_CI: "1"
+  APIFY_TOKEN: ""
+  TG_BOT_TOKEN: ""
+  TG_API_HASH: ""
+  TEST_DATABASE_URL: ""
+
+jobs:
+  worker:
+    name: Worker (Python 3.12 lint + offline pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: product-research/apps/worker
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: product-research/apps/worker/pyproject.toml
+
+      - name: Install worker package with dev extras (no live ML weights)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check src/radar tests
+
+      - name: Run offline unit & fixture tests
+        run: pytest -v
+
+  web:
+    name: Web (Next.js typecheck + build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check whether web app exists yet
+        id: check_web
+        run: |
+          if [ -f "product-research/apps/web/package.json" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "apps/web/package.json not present yet (built in Phase 8); skipping web build."
+          fi
+
+      - name: Set up Node 22
+        if: steps.check_web.outputs.exists == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: product-research/apps/web/package-lock.json
+
+      - name: Install dependencies
+        if: steps.check_web.outputs.exists == 'true'
+        working-directory: product-research/apps/web
+        run: npm ci
+
+      - name: TypeScript check
+        if: steps.check_web.outputs.exists == 'true'
+        working-directory: product-research/apps/web
+        run: npx tsc --noEmit
+
+      - name: Production build
+        if: steps.check_web.outputs.exists == 'true'
+        working-directory: product-research/apps/web
+        run: npm run build
