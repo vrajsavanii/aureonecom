@@ -326,7 +326,9 @@ function buildStockInventory(
       }
     }
 
-    const carFiles = (run.carousels ?? []).map((c) => c.name).filter(Boolean);
+    const carFiles = (run.carousels ?? [])
+      .map((c) => c.name)
+      .filter((name) => Boolean(name) && !/(?:^|\/)(?:missing-|debug-|error-|timeout-|failed-)/i.test(name));
     if (!hasCarouselPub && carFiles.length > 0) {
       unpublishedCarousels.push({ runId: run.id, asin: run.asin, files: carFiles.slice(0, 10) });
     }

@@ -1184,7 +1184,7 @@ async function chooseVideoFormat(page: Page, cfg: SiteConfig, format: string) {
 class PixiiCreditLimitError extends Error {}
 
 const CREDIT_LIMIT_TEXT_RE =
-  /(out of credits|insufficient credits|no credits|0 credits|credits? exhausted|credit limit|not enough credits|low credits|need (?:more |\d+ )?credits|requires? \d+ credits|monthly limit|free limit|plan limit|quota (?:exceeded|limit)|limit (?:exceeded|reached)|upgrade (?:your )?plan|upgrade (?:now )?to (?:continue|generate|unlock)|buy (?:more )?credits|insufficient_credits|payment required)/i;
+  /(out of credits|insufficient credits|no credits|0 credits|credits? exhausted|credit limit|not enough credits|low credits|need (?:more |\d+ )?credits|requires? \d+ credits|monthly limit|free limit|plan limit|quota (?:exceeded|limit)|limit (?:exceeded|reached)|trial (?:has )?expired|free trial (?:has )?ended|upgrade (?:your )?plan|upgrade (?:now )?to (?:continue|generate|unlock|growth|scale|pro|paid)|upgrade to (?:growth|scale|pro|paid)|buy (?:more )?credits|insufficient_credits|payment required)/i;
 
 async function extractCreditResponseError(res: Response): Promise<string | null> {
   if (res.status() < 400) return null;
@@ -1480,6 +1480,11 @@ async function detectPixiiLimitError(page: Page, initialWaitMs = 250): Promise<s
       return txt.slice(0, 140);
     }
   }
+  const trialBanner = page.getByText(/your trial has expired|upgrade to growth or scale/i).first();
+  if (await trialBanner.isVisible().catch(() => false)) {
+    const txt = ((await trialBanner.innerText().catch(() => "")) || "").replace(/\s+/g, " ").trim();
+    return (txt || "Your trial has expired — upgrade to Growth or Scale.").slice(0, 140);
+  }
   return null;
 }
 
@@ -1609,7 +1614,19 @@ export async function generateOne(
       .first()
       .waitFor({ state: "hidden", timeout: effectiveCfg.timing.resultTimeoutMs })
       .catch(() => {});
-    await clickSpec(page, effectiveCfg.selectors.visualsButton, "Go to Visuals button", dir);
+    const preVisualsLimit = await detectPixiiLimitError(page, 0);
+    if (preVisualsLimit) {
+      throw new PixiiCreditLimitError(`Insufficient Pixii credits: ${preVisualsLimit}`);
+    }
+    try {
+      await clickSpec(page, effectiveCfg.selectors.visualsButton, "Go to Visuals button", dir);
+    } catch (err) {
+      const postVisualsLimit = await detectPixiiLimitError(page, 0);
+      if (postVisualsLimit) {
+        throw new PixiiCreditLimitError(`Insufficient Pixii credits: ${postVisualsLimit}`);
+      }
+      throw err;
+    }
     console.log(`  · clicked Go to Visuals (${page.url()})`);
     await page.waitForTimeout(450);
   }

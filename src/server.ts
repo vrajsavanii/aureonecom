@@ -779,7 +779,14 @@ async function readGenerationRun(
   for (const entry of entries) {
     if (!entry.isFile()) continue;
     const name = entry.name;
-    if (name === "meta.json" || name === "published.json" || /\.ig\.jpg$/i.test(name)) continue;
+    if (
+      name === "meta.json" ||
+      name === "published.json" ||
+      /\.ig\.jpg$/i.test(name) ||
+      /^(?:missing-|debug-|error-|timeout-|failed-)/i.test(name)
+    ) {
+      continue;
+    }
     const info = await stat(path.join(dir, name)).catch(() => null);
     if (!info?.isFile()) continue;
     const classified = classifyMediaFile(name, info.size, id);
