@@ -171,7 +171,7 @@ export async function forwardAlertToCentralHub(
 ): Promise<boolean> {
   const url = centralUrl.trim();
   const key = centralKey.trim();
-  if (!url || !url.startsWith("https://") || !key) return false;
+  if (!url || !url.startsWith("https://") || !key || key.toLowerCase() === "disabled") return false;
   try {
     const res = await fetch(url, {
       method: "POST",
