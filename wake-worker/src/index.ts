@@ -28,13 +28,25 @@ export type PeakSlotDef = {
   postIst: string;
   utcHour: number;
   utcMinute: number;
+  kind?: "post" | "prep";
 };
 
 const PEAK_SLOTS: PeakSlotDef[] = [
-  { id: "morning", label: "Morning Commute", cron: "55 4 * * *", wakeIst: "10:25 AM IST", postIst: "10:30 AM IST", utcHour: 4, utcMinute: 55 },
-  { id: "lunch", label: "Lunch Scroll Peak", cron: "55 7 * * *", wakeIst: "1:25 PM IST", postIst: "1:30 PM IST", utcHour: 7, utcMinute: 55 },
-  { id: "evening", label: "Prime Evening Checkout", cron: "55 14 * * *", wakeIst: "8:25 PM IST", postIst: "8:30 PM IST", utcHour: 14, utcMinute: 55 },
+  { id: "morning", label: "Morning Commute", cron: "55 4 * * *", wakeIst: "10:25 AM IST", postIst: "10:30 AM IST", utcHour: 4, utcMinute: 55, kind: "post" },
+  { id: "lunch", label: "Lunch Scroll Peak", cron: "55 7 * * *", wakeIst: "1:25 PM IST", postIst: "1:30 PM IST", utcHour: 7, utcMinute: 55, kind: "post" },
+  { id: "evening", label: "Prime Evening Checkout", cron: "55 14 * * *", wakeIst: "8:25 PM IST", postIst: "8:30 PM IST", utcHour: 14, utcMinute: 55, kind: "post" },
 ];
+
+const DAILY_PREP_SLOT: PeakSlotDef = {
+  id: "daily-prep",
+  label: "9:00 PM Daily ASIN Reminder",
+  cron: "30 15 * * *",
+  wakeIst: "9:00 PM IST",
+  postIst: "9:00 PM IST",
+  utcHour: 15,
+  utcMinute: 30,
+  kind: "prep",
+};
 
 type OAuthSessionRow = {
   id: number;
@@ -261,15 +273,23 @@ function parseCodeStatus(data: unknown, statusCode: number): ParsedStudioStatus 
   return { ok: true, phase, startupStages, startupPercentage, computeConfig, rawStatusCode: statusCode };
 }
 
-function nextSlotRunUtc(nowMs = Date.now()): { slot: PeakSlotDef; nextWakeAt: string } {
+function nextFromDefs(defs: PeakSlotDef[], nowMs = Date.now()): { slot: PeakSlotDef; nextWakeAt: string } {
   const now = new Date(nowMs);
   let best: { slot: PeakSlotDef; ts: number } | null = null;
-  for (const slot of PEAK_SLOTS) {
+  for (const slot of defs) {
     const candidate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), slot.utcHour, slot.utcMinute, 0, 0));
     if (candidate.getTime() <= nowMs + 1_000) candidate.setUTCDate(candidate.getUTCDate() + 1);
     if (!best || candidate.getTime() < best.ts) best = { slot, ts: candidate.getTime() };
   }
   return { slot: best!.slot, nextWakeAt: new Date(best!.ts).toISOString() };
+}
+
+function nextSlotRunUtc(nowMs = Date.now()): { slot: PeakSlotDef; nextWakeAt: string } {
+  return nextFromDefs(PEAK_SLOTS, nowMs);
+}
+
+function nextAlarmEventUtc(nowMs = Date.now()): { slot: PeakSlotDef; nextWakeAt: string } {
+  return nextFromDefs([...PEAK_SLOTS, DAILY_PREP_SLOT], nowMs);
 }
 
 function extractAsinsFromText(raw: string): string[] {
@@ -555,7 +575,7 @@ export class LightningAuthVault extends DurableObject<Env> {
     return Boolean(slot && (slot.phase === "waking" || slot.phase === "checking_stock" || slot.phase === "generating" || slot.phase === "publishing"));
   }
 
-  /** Arms the single Durable Object alarm for the next peak IST slot (uses 0 Cron Triggers). */
+  /** Arms the single Durable Object alarm for the next peak IST post slot OR 9:00 PM IST daily ASIN prompt (0 Cron Triggers). */
   private async scheduleNextPeakAlarm(): Promise<void> {
     const meta = this.readMeta();
     if (!meta.enabled) {
@@ -566,10 +586,41 @@ export class LightningAuthVault extends DurableObject<Env> {
       return;
     }
     if (this.isSlotInFlight(meta.activeSlot)) return;
-    const { slot, nextWakeAt } = nextSlotRunUtc();
+    const { slot, nextWakeAt } = nextAlarmEventUtc();
     const wakeTs = Date.parse(nextWakeAt);
     this.writeMeta({ nextSlotAlarmAt: wakeTs, nextSlotId: slot.id });
     await this.ctx.storage.setAlarm(wakeTs);
+  }
+
+  /** Sends the daily 9:00 PM IST reminder without waking Lightning Studio. */
+  private async runDailyPrepReminder(): Promise<{ sent: boolean; delivered: number; failed: number; reason?: string }> {
+    const meta = this.readMeta();
+    const count = meta.pendingAsins.length;
+    const title = "Aureon: Add ASINs for Tomorrow";
+    const body =
+      count === 0
+        ? "No ASINs queued yet for tomorrow. Tap to paste tomorrow's ASINs (and Pixii accounts if needed) before 10:30 AM IST."
+        : `${count} ASIN(s) queued for tomorrow (${meta.pendingAsins.slice(0, 4).join(", ")}${count > 4 ? "…" : ""}). Tap to add more or update Pixii accounts.`;
+    const push = await this.sendPhoneAlert(title, body, {
+      force: true,
+      priority: "high",
+      path: "/app#restock",
+      tag: "aureon-daily-prep",
+    });
+    this.pushHistory({
+      at: new Date().toISOString(),
+      slotId: DAILY_PREP_SLOT.id,
+      label: DAILY_PREP_SLOT.label,
+      trigger: "cron",
+      status: "done",
+      published: 0,
+      failed: 0,
+      summary: push.sent
+        ? `Sent 9:00 PM IST prompt (${count} ASIN(s) queued) to ${push.delivered} device(s).`
+        : `9:00 PM IST prompt fired (${count} ASIN(s) queued; push not delivered: ${push.reason || "no device subscribed"}).`,
+      links: [],
+    });
+    return push;
   }
 
   private pushHistory(entry: SlotHistoryEntry): void {
@@ -876,8 +927,10 @@ export class LightningAuthVault extends DurableObject<Env> {
   async getScheduleSnapshot(): Promise<{
     enabled: boolean;
     alarmArmedAt: string | null;
+    dailyPrepIst: string;
     slots: PeakSlotDef[];
     nextSlot: { slot: PeakSlotDef; nextWakeAt: string };
+    nextAlarm: { slot: PeakSlotDef; nextWakeAt: string };
     activeSlot: ActiveSlotState | null;
     pendingAccountsQueued: boolean;
     pendingAsins: string[];
@@ -893,13 +946,40 @@ export class LightningAuthVault extends DurableObject<Env> {
     return {
       enabled: meta.enabled,
       alarmArmedAt: meta.nextSlotAlarmAt > 0 ? new Date(meta.nextSlotAlarmAt).toISOString() : null,
+      dailyPrepIst: DAILY_PREP_SLOT.postIst,
       slots: PEAK_SLOTS,
       nextSlot: nextSlotRunUtc(),
+      nextAlarm: nextAlarmEventUtc(),
       activeSlot: meta.activeSlot,
       pendingAccountsQueued: Boolean(meta.pendingAccountsText.trim()),
       pendingAsins: meta.pendingAsins,
       pushSubscriptionCount: pushCount,
       history: meta.history,
+    };
+  }
+
+  async clearQueue(): Promise<{ ok: boolean; pendingAsins: string[]; pendingAccountsQueued: boolean }> {
+    this.writeMeta({ pendingAccountsText: null, pendingAsins: [] });
+    return { ok: true, pendingAsins: [], pendingAccountsQueued: false };
+  }
+
+  async resetState(): Promise<{ ok: boolean; cleared: string[]; preserved: string[]; alarmArmedAt: string | null }> {
+    this.writeMeta({
+      activeSlot: null,
+      pendingAccountsText: null,
+      pendingAsins: [],
+      history: [],
+      lastAlertAt: 0,
+      nextSlotAlarmAt: 0,
+      nextSlotId: null,
+    });
+    await this.scheduleNextPeakAlarm();
+    const m = this.readMeta();
+    return {
+      ok: true,
+      cleared: ["active_slot", "pending_accounts", "pending_asins", "history", "last_alert_at"],
+      preserved: ["oauth_session", "vapid_keys", "push_subscriptions", "enabled"],
+      alarmArmedAt: m.nextSlotAlarmAt > 0 ? new Date(m.nextSlotAlarmAt).toISOString() : null,
     };
   }
 
@@ -972,7 +1052,8 @@ export class LightningAuthVault extends DurableObject<Env> {
     accountsText?: string;
     asinsText?: string;
     postPartialNow?: boolean;
-  }): Promise<{ ok: boolean; queuedLocally: boolean; addedSummary: string; activeSlot: ActiveSlotState | null }> {
+    queueOnly?: boolean;
+  }): Promise<{ ok: boolean; queuedLocally: boolean; addedSummary: string; activeSlot: ActiveSlotState | null; pendingAsins: string[] }> {
     const meta = this.readMeta();
     const rawAccounts = (input.accountsText ?? "").trim();
     const newAsins = extractAsinsFromText(input.asinsText ?? "");
@@ -982,6 +1063,19 @@ export class LightningAuthVault extends DurableObject<Env> {
       : meta.pendingAccountsText;
 
     this.writeMeta({ pendingAccountsText: combinedAccounts || null, pendingAsins: mergedAsins });
+
+    if (input.queueOnly === true) {
+      const parts: string[] = [];
+      if (newAsins.length > 0) parts.push(`${newAsins.length} ASIN(s) added (${mergedAsins.length} total)`);
+      if (rawAccounts) parts.push("Pixii accounts saved in queue");
+      return {
+        ok: true,
+        queuedLocally: true,
+        addedSummary: parts.length ? `Queued for tomorrow: ${parts.join(" · ")}. Will run automatically at 10:30 AM, 1:30 PM & 8:30 PM IST.` : "No new ASINs or accounts entered.",
+        activeSlot: this.readMeta().activeSlot,
+        pendingAsins: mergedAsins,
+      };
+    }
 
     let addedSummary = "";
     let queuedLocally = Boolean(rawAccounts);
@@ -1016,6 +1110,7 @@ export class LightningAuthVault extends DurableObject<Env> {
       queuedLocally,
       addedSummary: addedSummary || "Resumed slot check.",
       activeSlot: this.readMeta().activeSlot,
+      pendingAsins: this.readMeta().pendingAsins,
     };
   }
 
@@ -1023,13 +1118,18 @@ export class LightningAuthVault extends DurableObject<Env> {
     const meta = this.readMeta();
     if (this.isSlotInFlight(meta.activeSlot)) {
       await this.advanceSlot(false);
-      // If advanceSlot just completed/paused/errored, arm the next peak IST slot alarm.
+      // If advanceSlot just completed/paused/errored, arm the next scheduled event alarm.
       await this.scheduleNextPeakAlarm();
       return;
     }
     if (meta.enabled && meta.nextSlotAlarmAt > 0 && Date.now() >= meta.nextSlotAlarmAt - 30_000) {
-      const slotId = meta.nextSlotId || nextSlotRunUtc().slot.id;
+      const slotId = meta.nextSlotId || nextAlarmEventUtc().slot.id;
       this.writeMeta({ nextSlotAlarmAt: 0, nextSlotId: null });
+      if (slotId === DAILY_PREP_SLOT.id) {
+        await this.runDailyPrepReminder();
+        await this.scheduleNextPeakAlarm();
+        return;
+      }
       await this.startScheduledSlot(slotId, "cron");
     }
     await this.scheduleNextPeakAlarm();
@@ -1729,7 +1829,21 @@ export default {
     }
 
     if (request.method === "GET" && url.pathname === "/api/health") {
-      return Response.json({ ok: true, worker: "aureon-studio-wake", scheduler: true, pwa: true, slots: PEAK_SLOTS.map((s) => s.postIst) });
+      return Response.json({
+        ok: true,
+        worker: "aureon-studio-wake",
+        scheduler: true,
+        pwa: true,
+        dailyPrepIst: DAILY_PREP_SLOT.postIst,
+        slots: PEAK_SLOTS.map((s) => s.postIst),
+      });
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/admin/reset-state") {
+      if (!(await isAuthorizedPinHeader(request, env))) {
+        return Response.json({ ok: false, error: "Invalid X-Wake-Pin header" }, { status: 401 });
+      }
+      return Response.json(await vaultStub(env).resetState());
     }
 
     if (request.method === "POST" && url.pathname === "/api/admin/seed-login") {
@@ -1835,8 +1949,13 @@ export default {
 
     if (request.method === "POST" && url.pathname === "/api/restock") {
       if (!(await authed())) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
-      const body = (await request.json().catch(() => ({}))) as { accountsText?: string; asinsText?: string; postPartialNow?: boolean };
+      const body = (await request.json().catch(() => ({}))) as { accountsText?: string; asinsText?: string; postPartialNow?: boolean; queueOnly?: boolean };
       return Response.json(await vaultStub(env).submitRestock(body));
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/schedule/clear-queue") {
+      if (!(await authed())) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+      return Response.json(await vaultStub(env).clearQueue());
     }
 
     if (request.method === "GET" && url.pathname === "/app") {

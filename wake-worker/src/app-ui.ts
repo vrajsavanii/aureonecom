@@ -302,17 +302,21 @@ export function renderMobileAppHtml(appUrl: string): string {
     <!-- RESTOCK TAB -->
     <section class="pane" id="paneRestock" hidden>
       <div class="card">
-        <h2>Add Pixii Accounts</h2>
-        <p class="muted">Paste <code>email:password</code> lines (or emails with <code>all these accounts with same pass : ...</code>). Works even if Lightning is sleeping — queues, wakes, generates missing Reels/Carousels, and resumes posting automatically.</p>
-        <textarea id="accBox" placeholder="user1@domain.com:Pass123&#10;user2@domain.com:Pass123&#10;all these accounts with same pass : MyPass123"></textarea>
-        <input id="asinBox" type="text" placeholder="Optional ASINs to queue (e.g. B0HM9MTP19 B0HQ1BM77L)" />
-        <button class="btn primary full" style="margin-top:12px;" id="restockBtn" type="button">Save Accounts &amp; Resume Posting</button>
+        <h2>Add Tomorrow's ASINs &amp; Pixii Accounts</h2>
+        <p class="muted">You'll get a daily <strong>9:00 PM IST push notification</strong> prompting you for tomorrow's ASINs. Queue them without posting now, or save &amp; resume immediately.</p>
+        <input id="asinBox" type="text" placeholder="ASINs for tomorrow (e.g. B0HM9MTP19 B0HQ1BM77L)" />
+        <textarea id="accBox" placeholder="Optional Pixii accounts:&#10;user1@domain.com:Pass123&#10;user2@domain.com:Pass123&#10;all these accounts with same pass : MyPass123"></textarea>
+        <button class="btn primary full" style="margin-top:12px;" id="queueTomorrowBtn" type="button">Queue for Tomorrow (No Post Now)</button>
+        <button class="btn full" style="margin-top:8px;" id="restockBtn" type="button">Save Accounts &amp; Post / Resume Now</button>
         <button class="btn full" style="margin-top:8px;" id="partialBtn" type="button">Post Already-Ready Stock Now</button>
         <div class="msg" id="restockMsg"></div>
       </div>
 
       <div class="card">
-        <h2>Queued Info</h2>
+        <h2>
+          <span>Queued for Next Day</span>
+          <button class="btn small" id="clearQueueBtn" type="button">Clear</button>
+        </h2>
         <p class="muted" id="queuedSummary">No pending accounts or ASINs queued in Worker.</p>
       </div>
     </section>
@@ -547,7 +551,7 @@ export function renderMobileAppHtml(appUrl: string): string {
           title.textContent = s.label;
           const sub = document.createElement('span');
           sub.className = 'sub';
-          sub.textContent = 'Wake ' + s.wakeIst + ' · 1 Carousel + 3 Reels';
+          sub.textContent = 'Wake ' + s.wakeIst + ' · 3 Reels + 1 Carousel';
           left.append(title, sub);
           const right = document.createElement('span');
           right.className = 'badge';
@@ -555,6 +559,20 @@ export function renderMobileAppHtml(appUrl: string): string {
           row.append(left, right);
           sl.appendChild(row);
         }
+        const prepRow = document.createElement('div');
+        prepRow.className = 'item';
+        const prepLeft = document.createElement('div');
+        const prepTitle = document.createElement('strong');
+        prepTitle.textContent = 'Daily ASIN Prompt';
+        const prepSub = document.createElement('span');
+        prepSub.className = 'sub';
+        prepSub.textContent = 'Push alert asking for next day ASINs (no wake)';
+        prepLeft.append(prepTitle, prepSub);
+        const prepBadge = document.createElement('span');
+        prepBadge.className = 'badge warn';
+        prepBadge.textContent = d.dailyPrepIst || '9:00 PM IST';
+        prepRow.append(prepLeft, prepBadge);
+        sl.appendChild(prepRow);
 
         const qs = [];
         if (d.pendingAccountsQueued) qs.push('Pixii accounts waiting for Studio sync');
@@ -621,6 +639,38 @@ export function renderMobileAppHtml(appUrl: string): string {
         btn.disabled = false;
         await refresh();
       }
+    };
+    document.getElementById('queueTomorrowBtn').onclick = async () => {
+      const btn = document.getElementById('queueTomorrowBtn');
+      const msg = document.getElementById('restockMsg');
+      btn.disabled = true;
+      msg.textContent = 'Saving ASINs / accounts for tomorrow…';
+      try {
+        const res = await fetch('/api/restock', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            accountsText: document.getElementById('accBox').value,
+            asinsText: document.getElementById('asinBox').value,
+            queueOnly: true,
+          }),
+        });
+        const d = await res.json();
+        msg.textContent = d.addedSummary || 'Queued!';
+        if (res.ok) {
+          document.getElementById('accBox').value = '';
+          document.getElementById('asinBox').value = '';
+        }
+      } finally {
+        btn.disabled = false;
+        await refresh();
+      }
+    };
+    document.getElementById('clearQueueBtn').onclick = async () => {
+      const msg = document.getElementById('restockMsg');
+      await fetch('/api/schedule/clear-queue', { method: 'POST' });
+      msg.textContent = 'Cleared pending queue.';
+      await refresh();
     };
     document.getElementById('restockBtn').onclick = async () => {
       const btn = document.getElementById('restockBtn');
