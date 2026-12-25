@@ -16,6 +16,9 @@ const WAKE_TIMEOUT_MS = 10 * 60_000;
 const GENERATE_TIMEOUT_MS = 32 * 60_000;
 const SLOT_CAROUSELS_TARGET = 1;
 const SLOT_REELS_TARGET = 3;
+const HUB_RETENTION_MS = 7 * 24 * 3600 * 1000;
+const ANALYTICS_CACHE_TTL_MS = 15 * 60_000;
+const DEFAULT_WORKER_BASE = "https://aureon-studio-wake.aureon-ecom.workers.dev";
 // Pacing offsets (ms) inside each slot so Instagram never triggers 4/2207051 spam-guard cooldown.
 const PACING_OFFSETS_MS = [0, 6 * 60_000, 14 * 60_000, 22 * 60_000];
 const textEncoder = new TextEncoder();
@@ -193,6 +196,95 @@ async function isAuthorizedCookie(req: Request, env: Env): Promise<boolean> {
   const cookies = parseCookies(req.headers.get("cookie"));
   const provided = (cookies[WAKE_COOKIE_NAME] ?? "").trim();
   return safeEqualSha256(provided, await pinCookieDigest(pin));
+}
+
+type HubAlertRow = {
+  id: number;
+  ts: number;
+  level: string;
+  category: string;
+  title: string;
+  body: string;
+  meta_json: string | null;
+};
+
+type HubPageAnalytics = {
+  pageId: string;
+  pageName: string;
+  igUserId: string;
+  username: string;
+  followers: number | null;
+  follows: number | null;
+  mediaCount: number | null;
+  reachDay: number | null;
+  profileViewsDay: number | null;
+  accountsEngagedDay: number | null;
+  error?: string;
+};
+
+type HubAnalyticsPayload = {
+  ok: boolean;
+  configured: boolean;
+  fetchedAt: string | null;
+  cached: boolean;
+  graphVersion: string;
+  primaryUsername: string;
+  totals: {
+    pages: number;
+    followers: number;
+    mediaCount: number;
+    reachDay: number;
+    profileViewsDay: number;
+    accountsEngagedDay: number;
+  };
+  pages: HubPageAnalytics[];
+  error?: string;
+};
+
+type HubDailyReportData = {
+  reportDateIst: string;
+  slotsRun: number;
+  published: number;
+  failed: number;
+  prepReminders: number;
+  alertsCount: number;
+  links: string[];
+  analyticsTotals: HubAnalyticsPayload["totals"] | null;
+  lastUpdatedAt: string;
+};
+
+function istDateString(ms = Date.now()): string {
+  // Format YYYY-MM-DD in Asia/Kolkata without locale quirks.
+  return new Date(ms + 330 * 60_000).toISOString().slice(0, 10);
+}
+
+function corsHubHeaders(): Record<string, string> {
+  return {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET, POST, OPTIONS",
+    "access-control-allow-headers": "authorization, content-type, x-wake-pin, x-hub-key",
+    "access-control-max-age": "86400",
+    "cache-control": "no-store",
+  };
+}
+
+function hubJson(data: unknown, status = 200): Response {
+  return Response.json(data, { status, headers: corsHubHeaders() });
+}
+
+async function isAuthorizedHubRequest(req: Request, env: Env): Promise<boolean> {
+  if (await isAuthorizedCookie(req, env)) return true;
+  if (await isAuthorizedPinHeader(req, env)) return true;
+  const authHeader = (req.headers.get("authorization") ?? "").trim();
+  const bearer = /^bearer\s+(.+)$/i.exec(authHeader)?.[1]?.trim() ?? "";
+  const hubHeader = (req.headers.get("x-hub-key") ?? "").trim();
+  const candidate = hubHeader || bearer;
+  if (!candidate) return false;
+  const hubKey = (env.HUB_API_KEY ?? "").trim();
+  if (hubKey && (await safeEqualSha256(candidate, hubKey))) return true;
+  const pin = (env.WAKE_PIN ?? "").trim();
+  if (pin && (await safeEqualSha256(candidate, pin))) return true;
+  return false;
 }
 
 async function isAuthorizedPinHeader(req: Request, env: Env): Promise<boolean> {
@@ -435,6 +527,30 @@ export class LightningAuthVault extends DurableObject<Env> {
           user_agent TEXT,
           created_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS hub_alerts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ts INTEGER NOT NULL,
+          level TEXT NOT NULL,
+          category TEXT NOT NULL,
+          title TEXT NOT NULL,
+          body TEXT NOT NULL,
+          meta_json TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_hub_alerts_ts ON hub_alerts (ts DESC);
+        CREATE TABLE IF NOT EXISTS hub_daily_reports (
+          report_date TEXT PRIMARY KEY,
+          ts INTEGER NOT NULL,
+          data_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS hub_config (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS analytics_cache (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          fetched_at INTEGER NOT NULL,
+          payload_json TEXT NOT NULL
+        );
       `);
       this.ctx.storage.sql.exec(
         "INSERT OR IGNORE INTO scheduler_meta (id, enabled, pending_asins_json, history_json, last_alert_at, updated_at) VALUES (1, 1, '[]', '[]', 0, ?)",
@@ -620,6 +736,7 @@ export class LightningAuthVault extends DurableObject<Env> {
         : `9:00 PM IST prompt fired (${count} ASIN(s) queued; push not delivered: ${push.reason || "no device subscribed"}).`,
       links: [],
     });
+    this.upsertDailyReport({ prepDelta: 1 });
     return push;
   }
 
@@ -813,11 +930,431 @@ export class LightningAuthVault extends DurableObject<Env> {
       .map((r) => ({ endpoint: r.endpoint, keys: { p256dh: r.p256dh, auth: r.auth } }));
   }
 
+  private pruneHubData(nowMs = Date.now()): void {
+    const cutoff = nowMs - HUB_RETENTION_MS;
+    this.ctx.storage.sql.exec("DELETE FROM hub_alerts WHERE ts < ?", cutoff);
+    this.ctx.storage.sql.exec("DELETE FROM hub_daily_reports WHERE ts < ?", cutoff);
+    const meta = this.readMeta();
+    const freshHistory = meta.history.filter((h) => {
+      const parsed = Date.parse(h.at);
+      return !Number.isFinite(parsed) || parsed >= cutoff;
+    });
+    if (freshHistory.length !== meta.history.length) {
+      this.writeMeta({ history: freshHistory });
+    }
+  }
+
+  private getHubConfig(key: string): string {
+    const row = this.ctx.storage.sql
+      .exec<{ value: string }>("SELECT value FROM hub_config WHERE key = ?", key)
+      .toArray()[0];
+    return row?.value ?? "";
+  }
+
+  private setHubConfig(key: string, value: string): void {
+    if (!value) {
+      this.ctx.storage.sql.exec("DELETE FROM hub_config WHERE key = ?", key);
+      return;
+    }
+    this.ctx.storage.sql.exec(
+      "INSERT INTO hub_config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      key,
+      value,
+    );
+  }
+
+  private async dispatchWebhook(event: Record<string, unknown>): Promise<boolean> {
+    const url = this.getHubConfig("webhook_url").trim();
+    if (!url || !url.startsWith("https://")) return false;
+    const secret = this.getHubConfig("webhook_secret").trim();
+    const headers: Record<string, string> = { "content-type": "application/json", "user-agent": "aureon-hub-api/1.0" };
+    if (secret) headers["x-hub-secret"] = secret;
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(event),
+        signal: AbortSignal.timeout(6_000),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  private recordHubAlert(
+    level: "info" | "warn" | "error",
+    category: string,
+    title: string,
+    body: string,
+    meta?: Record<string, unknown>,
+  ): { id: number; ts: number; level: string; category: string; title: string; body: string; meta: Record<string, unknown> | null } {
+    const ts = Date.now();
+    this.pruneHubData(ts);
+    const metaJson = meta ? JSON.stringify(meta) : null;
+    this.ctx.storage.sql.exec(
+      "INSERT INTO hub_alerts (ts, level, category, title, body, meta_json) VALUES (?, ?, ?, ?, ?, ?)",
+      ts,
+      level,
+      category,
+      title.slice(0, 180),
+      body.slice(0, 1200),
+      metaJson,
+    );
+    const lastId = this.ctx.storage.sql.exec<{ id: number }>("SELECT last_insert_rowid() AS id").one().id;
+    this.upsertDailyReport({ alertsDelta: 1, ts });
+    return { id: lastId, ts, level, category, title, body, meta: meta ?? null };
+  }
+
+  private readDailyReport(reportDate: string): HubDailyReportData {
+    const row = this.ctx.storage.sql
+      .exec<{ data_json: string }>("SELECT data_json FROM hub_daily_reports WHERE report_date = ?", reportDate)
+      .toArray()[0];
+    if (row?.data_json) {
+      try {
+        return JSON.parse(row.data_json) as HubDailyReportData;
+      } catch {
+        // Fall back to fresh object
+      }
+    }
+    return {
+      reportDateIst: reportDate,
+      slotsRun: 0,
+      published: 0,
+      failed: 0,
+      prepReminders: 0,
+      alertsCount: 0,
+      links: [],
+      analyticsTotals: null,
+      lastUpdatedAt: new Date().toISOString(),
+    };
+  }
+
+  private upsertDailyReport(patch: {
+    slotsDelta?: number;
+    publishedDelta?: number;
+    failedDelta?: number;
+    prepDelta?: number;
+    alertsDelta?: number;
+    links?: string[];
+    analyticsTotals?: HubAnalyticsPayload["totals"] | null;
+    ts?: number;
+  }): void {
+    const nowMs = patch.ts ?? Date.now();
+    const reportDate = istDateString(nowMs);
+    const cur = this.readDailyReport(reportDate);
+    const mergedLinks = patch.links?.length ? [...new Set([...cur.links, ...patch.links])].slice(0, 40) : cur.links;
+    const next: HubDailyReportData = {
+      reportDateIst: reportDate,
+      slotsRun: cur.slotsRun + (patch.slotsDelta ?? 0),
+      published: cur.published + (patch.publishedDelta ?? 0),
+      failed: cur.failed + (patch.failedDelta ?? 0),
+      prepReminders: cur.prepReminders + (patch.prepDelta ?? 0),
+      alertsCount: cur.alertsCount + (patch.alertsDelta ?? 0),
+      links: mergedLinks,
+      analyticsTotals: patch.analyticsTotals ?? cur.analyticsTotals,
+      lastUpdatedAt: new Date(nowMs).toISOString(),
+    };
+    this.ctx.storage.sql.exec(
+      `INSERT INTO hub_daily_reports (report_date, ts, data_json)
+       VALUES (?, ?, ?)
+       ON CONFLICT(report_date) DO UPDATE SET ts = excluded.ts, data_json = excluded.data_json`,
+      reportDate,
+      nowMs,
+      JSON.stringify(next),
+    );
+    this.pruneHubData(nowMs);
+  }
+
+  async getHubAlerts(sinceMs = 0, limit = 50): Promise<{
+    items: Array<{ id: number; at: string; ts: number; level: string; category: string; title: string; body: string; meta: string | null }>;
+    retentionDays: number;
+    cursorTs: number;
+  }> {
+    this.pruneHubData();
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit || 50)));
+    const rows = sinceMs > 0
+      ? this.ctx.storage.sql
+          .exec<HubAlertRow>("SELECT id, ts, level, category, title, body, meta_json FROM hub_alerts WHERE ts > ? ORDER BY ts DESC LIMIT ?", sinceMs, safeLimit)
+          .toArray()
+      : this.ctx.storage.sql
+          .exec<HubAlertRow>("SELECT id, ts, level, category, title, body, meta_json FROM hub_alerts ORDER BY ts DESC LIMIT ?", safeLimit)
+          .toArray();
+    const items = rows.map((r) => ({
+      id: r.id,
+      at: new Date(r.ts).toISOString(),
+      ts: r.ts,
+      level: r.level,
+      category: r.category,
+      title: r.title,
+      body: r.body,
+      meta: r.meta_json,
+    }));
+    const cursorTs = rows.reduce((max, r) => Math.max(max, r.ts), sinceMs || 0);
+    return { items, retentionDays: 7, cursorTs };
+  }
+
+  async getHubReports(): Promise<{ items: HubDailyReportData[]; retentionDays: number }> {
+    this.pruneHubData();
+    const rows = this.ctx.storage.sql
+      .exec<{ data_json: string }>("SELECT data_json FROM hub_daily_reports ORDER BY report_date DESC LIMIT 7")
+      .toArray();
+    const items: HubDailyReportData[] = [];
+    for (const r of rows) {
+      try { items.push(JSON.parse(r.data_json) as HubDailyReportData); } catch {}
+    }
+    return { items, retentionDays: 7 };
+  }
+
+  async getHubAnalytics(forceRefresh = false): Promise<HubAnalyticsPayload> {
+    const graphVersion = (this.env.META_GRAPH_VERSION || "v23.0").trim();
+    const primaryUsername = this.targetIgUsername();
+    const emptyTotals = { pages: 0, followers: 0, mediaCount: 0, reachDay: 0, profileViewsDay: 0, accountsEngagedDay: 0 };
+
+    if (!forceRefresh) {
+      const cachedRow = this.ctx.storage.sql
+        .exec<{ fetched_at: number; payload_json: string }>("SELECT fetched_at, payload_json FROM analytics_cache WHERE id = 1")
+        .toArray()[0];
+      if (cachedRow && Date.now() - cachedRow.fetched_at < ANALYTICS_CACHE_TTL_MS) {
+        try {
+          const parsed = JSON.parse(cachedRow.payload_json) as HubAnalyticsPayload;
+          return { ...parsed, cached: true };
+        } catch {}
+      }
+    }
+
+    const token = (this.env.META_ACCESS_TOKEN ?? "").trim();
+    if (!token) {
+      return {
+        ok: false,
+        configured: false,
+        fetchedAt: null,
+        cached: false,
+        graphVersion,
+        primaryUsername,
+        totals: emptyTotals,
+        pages: [],
+        error: "META_ACCESS_TOKEN secret is not configured on this Worker.",
+      };
+    }
+
+    const headers = { authorization: `Bearer ${token}` };
+    try {
+      const accRes = await fetch(
+        `https://graph.facebook.com/${encodeURIComponent(graphVersion)}/me/accounts?fields=id,name,instagram_business_account{id,username,followers_count,follows_count,media_count}`,
+        { headers, signal: AbortSignal.timeout(12_000) },
+      );
+      if (!accRes.ok) {
+        const errText = (await accRes.text().catch(() => "")).slice(0, 200);
+        return {
+          ok: false,
+          configured: true,
+          fetchedAt: new Date().toISOString(),
+          cached: false,
+          graphVersion,
+          primaryUsername,
+          totals: emptyTotals,
+          pages: [],
+          error: `Meta /me/accounts HTTP ${accRes.status}: ${errText}`,
+        };
+      }
+      const accJson = (await accRes.json()) as {
+        data?: Array<{
+          id?: string;
+          name?: string;
+          instagram_business_account?: {
+            id?: string;
+            username?: string;
+            followers_count?: number;
+            follows_count?: number;
+            media_count?: number;
+          };
+        }>;
+      };
+      const pages: HubPageAnalytics[] = [];
+      for (const p of accJson.data ?? []) {
+        const ig = p.instagram_business_account;
+        if (!ig?.id) continue;
+        let reachDay: number | null = null;
+        let profileViewsDay: number | null = null;
+        let accountsEngagedDay: number | null = null;
+        let pageErr: string | undefined;
+        try {
+          const insRes = await fetch(
+            `https://graph.facebook.com/${encodeURIComponent(graphVersion)}/${encodeURIComponent(ig.id)}/insights?metric=reach,profile_views,accounts_engaged&metric_type=total_value&period=day`,
+            { headers, signal: AbortSignal.timeout(10_000) },
+          );
+          if (insRes.ok) {
+            const insJson = (await insRes.json()) as {
+              data?: Array<{ name?: string; total_value?: { value?: number } }>;
+            };
+            for (const m of insJson.data ?? []) {
+              const v = typeof m.total_value?.value === "number" ? m.total_value.value : null;
+              if (m.name === "reach") reachDay = v;
+              if (m.name === "profile_views") profileViewsDay = v;
+              if (m.name === "accounts_engaged") accountsEngagedDay = v;
+            }
+          } else {
+            pageErr = `insights HTTP ${insRes.status}`;
+          }
+        } catch (err) {
+          pageErr = err instanceof Error ? err.message : String(err);
+        }
+        pages.push({
+          pageId: String(p.id ?? ""),
+          pageName: String(p.name ?? ""),
+          igUserId: String(ig.id),
+          username: String(ig.username ?? ""),
+          followers: typeof ig.followers_count === "number" ? ig.followers_count : null,
+          follows: typeof ig.follows_count === "number" ? ig.follows_count : null,
+          mediaCount: typeof ig.media_count === "number" ? ig.media_count : null,
+          reachDay,
+          profileViewsDay,
+          accountsEngagedDay,
+          ...(pageErr ? { error: pageErr } : {}),
+        });
+      }
+
+      const totals = pages.reduce(
+        (acc, p) => ({
+          pages: acc.pages + 1,
+          followers: acc.followers + (p.followers ?? 0),
+          mediaCount: acc.mediaCount + (p.mediaCount ?? 0),
+          reachDay: acc.reachDay + (p.reachDay ?? 0),
+          profileViewsDay: acc.profileViewsDay + (p.profileViewsDay ?? 0),
+          accountsEngagedDay: acc.accountsEngagedDay + (p.accountsEngagedDay ?? 0),
+        }),
+        { ...emptyTotals },
+      );
+
+      const nowMs = Date.now();
+      const payload: HubAnalyticsPayload = {
+        ok: true,
+        configured: true,
+        fetchedAt: new Date(nowMs).toISOString(),
+        cached: false,
+        graphVersion,
+        primaryUsername,
+        totals,
+        pages,
+      };
+      this.ctx.storage.sql.exec(
+        `INSERT INTO analytics_cache (id, fetched_at, payload_json)
+         VALUES (1, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET fetched_at = excluded.fetched_at, payload_json = excluded.payload_json`,
+        nowMs,
+        JSON.stringify(payload),
+      );
+      this.upsertDailyReport({ analyticsTotals: totals, ts: nowMs });
+      return payload;
+    } catch (err) {
+      return {
+        ok: false,
+        configured: true,
+        fetchedAt: new Date().toISOString(),
+        cached: false,
+        graphVersion,
+        primaryUsername,
+        totals: emptyTotals,
+        pages: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async setHubWebhook(input: { url?: string; secret?: string }): Promise<{ ok: boolean; webhookConfigured: boolean; webhookUrl: string | null }> {
+    const rawUrl = String(input.url ?? "").trim();
+    if (rawUrl && !rawUrl.startsWith("https://")) {
+      throw new Error("Webhook URL must start with https:// (or empty string to remove)");
+    }
+    this.setHubConfig("webhook_url", rawUrl);
+    if (input.secret !== undefined) {
+      this.setHubConfig("webhook_secret", String(input.secret ?? "").trim());
+    }
+    return {
+      ok: true,
+      webhookConfigured: Boolean(rawUrl),
+      webhookUrl: rawUrl || null,
+    };
+  }
+
+  async getHubSummary(): Promise<Record<string, unknown>> {
+    this.pruneHubData();
+    const appUrl = this.appUrl();
+    const [health, schedule, analytics, alerts, reports] = await Promise.all([
+      checkAppHealth(appUrl, 2_500),
+      this.getScheduleSnapshot(),
+      this.getHubAnalytics(false),
+      this.getHubAlerts(0, 20),
+      this.getHubReports(),
+    ]);
+    const studio = health.ok
+      ? { ok: true, phase: "RUNNING", startupPercentage: 100 }
+      : await this.getStatus().catch((err) => ({ ok: false, phase: "UNKNOWN", startupPercentage: null, error: String(err) }));
+    const webhookUrl = this.getHubConfig("webhook_url").trim();
+    return {
+      ok: true,
+      schemaVersion: "hub-v1",
+      automation: {
+        id: "aureon-content-studio",
+        name: "Aureon Content Studio",
+        handle: `@${this.targetIgUsername()}`,
+        platform: "instagram",
+        compute: "lightning-cpu-4",
+        workerUrl: DEFAULT_WORKER_BASE,
+        appUrl,
+        productRadarUrl: `${appUrl}/product-research`,
+      },
+      studio: {
+        awake: health.ok,
+        healthStatus: health.status,
+        phase: studio.phase,
+        startupPercentage: studio.startupPercentage ?? null,
+      },
+      schedule: {
+        enabled: schedule.enabled,
+        alarmArmedAt: schedule.alarmArmedAt,
+        dailyPrepIst: schedule.dailyPrepIst,
+        slots: schedule.slots,
+        nextSlot: schedule.nextSlot,
+        nextAlarm: schedule.nextAlarm,
+        activeSlot: schedule.activeSlot,
+        pendingAsins: schedule.pendingAsins,
+        pendingAccountsQueued: schedule.pendingAccountsQueued,
+        history: schedule.history,
+      },
+      analytics,
+      alerts,
+      reports,
+      notifications: {
+        webPushDevices: schedule.pushSubscriptionCount,
+        webhookConfigured: Boolean(webhookUrl),
+        webhookUrl: webhookUrl || null,
+      },
+      retentionDays: 7,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
   private async sendPhoneAlert(
     title: string,
     message: string,
     options: { force?: boolean; workerBase?: string; priority?: string; path?: string; tag?: string } = {},
   ): Promise<{ sent: boolean; delivered: number; failed: number; reason?: string }> {
+    const level: "info" | "warn" | "error" =
+      /fail|error|cooldown|timeout/i.test(`${title} ${message}`)
+        ? "warn"
+        : "info";
+    const recorded = this.recordHubAlert(level, options.tag || "aureon-alert", title, message, {
+      path: options.path || "/app#restock",
+      priority: options.priority || "default",
+    });
+    void this.dispatchWebhook({
+      event: "alert",
+      automationId: "aureon-content-studio",
+      ...recorded,
+    });
+
     const meta = this.readMeta();
     if (!options.force && Date.now() - meta.lastAlertAt < ALERT_COOLDOWN_MS) {
       return { sent: false, delivered: 0, failed: 0, reason: "cooldown" };
@@ -834,7 +1371,7 @@ export class LightningAuthVault extends DurableObject<Env> {
     }
 
     const vapid = await this.getOrCreateVapidKeys();
-    const base = (options.workerBase || "https://aureon-studio-wake.aureonecom.workers.dev").replace(/\/+$/, "");
+    const base = (options.workerBase || DEFAULT_WORKER_BASE).replace(/\/+$/, "");
     const targetUrl = `${base}${options.path || "/app#restock"}`;
     let delivered = 0;
     let failed = 0;
@@ -964,6 +1501,8 @@ export class LightningAuthVault extends DurableObject<Env> {
   }
 
   async resetState(): Promise<{ ok: boolean; cleared: string[]; preserved: string[]; alarmArmedAt: string | null }> {
+    this.ctx.storage.sql.exec("DELETE FROM hub_alerts");
+    this.ctx.storage.sql.exec("DELETE FROM hub_daily_reports");
     this.writeMeta({
       activeSlot: null,
       pendingAccountsText: null,
@@ -977,8 +1516,8 @@ export class LightningAuthVault extends DurableObject<Env> {
     const m = this.readMeta();
     return {
       ok: true,
-      cleared: ["active_slot", "pending_accounts", "pending_asins", "history", "last_alert_at"],
-      preserved: ["oauth_session", "vapid_keys", "push_subscriptions", "enabled"],
+      cleared: ["active_slot", "pending_accounts", "pending_asins", "history", "last_alert_at", "hub_alerts", "hub_daily_reports"],
+      preserved: ["oauth_session", "vapid_keys", "push_subscriptions", "enabled", "hub_config"],
       alarmArmedAt: m.nextSlotAlarmAt > 0 ? new Date(m.nextSlotAlarmAt).toISOString() : null,
     };
   }
@@ -1223,6 +1762,24 @@ export class LightningAuthVault extends DurableObject<Env> {
       failed: failedItems.length,
       summary: slot.lastMessage,
       links,
+    });
+    this.upsertDailyReport({
+      slotsDelta: 1,
+      publishedDelta: doneItems.length,
+      failedDelta: failedItems.length,
+      links,
+    });
+    void this.dispatchWebhook({
+      event: "slot_finished",
+      automationId: "aureon-content-studio",
+      slotId: slot.slotId,
+      label: slot.label,
+      status: finalStatus,
+      published: doneItems.length,
+      failed: failedItems.length,
+      summary: slot.lastMessage,
+      links,
+      at: new Date().toISOString(),
     });
     await this.scheduleNextPeakAlarm();
   }
@@ -1956,6 +2513,89 @@ export default {
     if (request.method === "POST" && url.pathname === "/api/schedule/clear-queue") {
       if (!(await authed())) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
       return Response.json(await vaultStub(env).clearQueue());
+    }
+
+    // === UNIFIED HUB API v1 (single API for your separate mobile app; CORS + Bearer/X-Hub-Key/X-Wake-Pin) ===
+    if (url.pathname === "/api/hub" || url.pathname.startsWith("/api/hub/")) {
+      if (request.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: corsHubHeaders() });
+      }
+      if (!(await isAuthorizedHubRequest(request, env))) {
+        return hubJson({ ok: false, error: "Unauthorized — pass Authorization: Bearer <HUB_API_KEY|WAKE_PIN> or X-Wake-Pin" }, 401);
+      }
+      const vault = vaultStub(env);
+
+      if (request.method === "GET" && (url.pathname === "/api/hub" || url.pathname === "/api/hub/summary")) {
+        return hubJson(await vault.getHubSummary());
+      }
+      if (request.method === "GET" && url.pathname === "/api/hub/analytics") {
+        const refresh = url.searchParams.get("refresh") === "1";
+        return hubJson(await vault.getHubAnalytics(refresh));
+      }
+      if (request.method === "GET" && url.pathname === "/api/hub/alerts") {
+        const since = Number(url.searchParams.get("since") ?? "0") || 0;
+        const limit = Number(url.searchParams.get("limit") ?? "50") || 50;
+        const res = await vault.getHubAlerts(since, limit);
+        return hubJson({ ok: true, items: res.items, retentionDays: res.retentionDays, cursorTs: res.cursorTs });
+      }
+      if (request.method === "GET" && url.pathname === "/api/hub/reports") {
+        const res = await vault.getHubReports();
+        return hubJson({ ok: true, items: res.items, retentionDays: res.retentionDays });
+      }
+      if (request.method === "POST" && url.pathname === "/api/hub/action") {
+        const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+        const action = String(body?.action ?? "").trim().toLowerCase();
+        try {
+          if (action === "wake") {
+            const started = await vault.startStudio();
+            return hubJson(started, started.ok ? 200 : 502);
+          }
+          if (action === "toggle") {
+            return hubJson(await vault.setScheduleEnabled(body?.enabled !== false));
+          }
+          if (action === "run_now") {
+            const slotId = typeof body?.slotId === "string" && body.slotId ? body.slotId : nextSlotRunUtc().slot.id;
+            return hubJson(await vault.startScheduledSlot(slotId, "manual", { allowPartial: body?.allowPartial === true }));
+          }
+          if (action === "queue") {
+            return hubJson(await vault.submitRestock({
+              asinsText: typeof body?.asinsText === "string" ? body.asinsText : Array.isArray(body?.asins) ? body.asins.join(" ") : "",
+              accountsText: typeof body?.accountsText === "string" ? body.accountsText : "",
+              queueOnly: true,
+            }));
+          }
+          if (action === "restock") {
+            return hubJson(await vault.submitRestock({
+              asinsText: typeof body?.asinsText === "string" ? body.asinsText : Array.isArray(body?.asins) ? body.asins.join(" ") : "",
+              accountsText: typeof body?.accountsText === "string" ? body.accountsText : "",
+              postPartialNow: body?.postPartialNow === true,
+              queueOnly: body?.queueOnly === true,
+            }));
+          }
+          if (action === "clear_queue") {
+            return hubJson(await vault.clearQueue());
+          }
+          if (action === "reset") {
+            return hubJson(await vault.resetState());
+          }
+          if (action === "test_alert") {
+            return hubJson({ ok: true, ...(await vault.sendTestAlert(workerOrigin)) });
+          }
+          if (action === "refresh_analytics") {
+            return hubJson(await vault.getHubAnalytics(true));
+          }
+          if (action === "set_webhook") {
+            return hubJson(await vault.setHubWebhook({
+              url: typeof body?.url === "string" ? body.url : "",
+              secret: typeof body?.secret === "string" ? body.secret : undefined,
+            }));
+          }
+          return hubJson({ ok: false, error: `Unknown action "${action}". Allowed: wake, toggle, run_now, queue, restock, clear_queue, reset, test_alert, refresh_analytics, set_webhook.` }, 400);
+        } catch (err) {
+          return hubJson({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+        }
+      }
+      return hubJson({ ok: false, error: "Not found" }, 404);
     }
 
     if (request.method === "GET" && url.pathname === "/app") {
