@@ -7,6 +7,29 @@ import {
   type PushSubscriptionData,
   type VapidKeyPair,
 } from "./push";
+import {
+  AUTOMATION_ID,
+  AUTOMATION_NAME,
+  DEFAULT_CENTRAL_HUB_URL,
+  V1_RETENTION_DAYS,
+  V1_RETENTION_MS,
+  clampDays,
+  emptyV1Daily,
+  emptyV1Totals,
+  fetchInstagramV1Analytics,
+  forwardAlertToCentralHub,
+  istWindowDates,
+  mapStudioState,
+  matchesAutomationFilter,
+  normalizeAlertKind,
+  safeHttpsOrNull,
+  v1IstDate,
+  v1Json,
+  v1CorsHeaders,
+  type V1AlertKind,
+  type V1AnalyticsSnapshot,
+  type V1RunningJob,
+} from "./v1-helpers";
 
 const WAKE_COOKIE_NAME = "wake_pin";
 const COOKIE_MAX_AGE_SEC = 30 * 24 * 3600;
@@ -287,6 +310,18 @@ async function isAuthorizedHubRequest(req: Request, env: Env): Promise<boolean> 
   return false;
 }
 
+async function isAuthorizedV1Request(req: Request, env: Env): Promise<boolean> {
+  const authHeader = (req.headers.get("authorization") ?? "").trim();
+  const bearer = /^bearer\s+(.+)$/i.exec(authHeader)?.[1]?.trim() ?? "";
+  const hubHeader = (req.headers.get("x-hub-api-key") ?? "").trim();
+  const candidate = hubHeader || bearer;
+  if (!candidate) return false;
+  const hubKey = (env.HUB_API_KEY ?? "").trim();
+  const expected = hubKey || (env.WAKE_PIN ?? "").trim();
+  if (!expected) return false;
+  return safeEqualSha256(candidate, expected);
+}
+
 async function isAuthorizedPinHeader(req: Request, env: Env): Promise<boolean> {
   const pin = (env.WAKE_PIN ?? "").trim();
   if (!pin) return false;
@@ -550,6 +585,39 @@ export class LightningAuthVault extends DurableObject<Env> {
           id INTEGER PRIMARY KEY CHECK (id = 1),
           fetched_at INTEGER NOT NULL,
           payload_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS v1_alerts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ts INTEGER NOT NULL,
+          source TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          title TEXT NOT NULL,
+          body TEXT NOT NULL,
+          url TEXT,
+          yt_url TEXT,
+          ig_url TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_v1_alerts_ts ON v1_alerts (ts DESC);
+        CREATE TABLE IF NOT EXISTS v1_reports (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ts INTEGER NOT NULL,
+          date_ist TEXT NOT NULL,
+          app_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          slot_id TEXT,
+          title TEXT,
+          summary TEXT,
+          error TEXT,
+          ig_url TEXT,
+          yt_url TEXT,
+          links_json TEXT,
+          metrics_json TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_v1_reports_date ON v1_reports (date_ist DESC, ts DESC);
+        CREATE TABLE IF NOT EXISTS v1_cache (
+          key TEXT PRIMARY KEY,
+          updated_at INTEGER NOT NULL,
+          value_json TEXT NOT NULL
         );
       `);
       this.ctx.storage.sql.exec(
@@ -932,8 +1000,11 @@ export class LightningAuthVault extends DurableObject<Env> {
 
   private pruneHubData(nowMs = Date.now()): void {
     const cutoff = nowMs - HUB_RETENTION_MS;
+    const cutoffDateIst = v1IstDate(nowMs - (V1_RETENTION_DAYS - 1) * 86_400_000);
     this.ctx.storage.sql.exec("DELETE FROM hub_alerts WHERE ts < ?", cutoff);
     this.ctx.storage.sql.exec("DELETE FROM hub_daily_reports WHERE ts < ?", cutoff);
+    this.ctx.storage.sql.exec("DELETE FROM v1_alerts WHERE ts < ?", nowMs - V1_RETENTION_MS);
+    this.ctx.storage.sql.exec("DELETE FROM v1_reports WHERE date_ist < ? OR ts < ?", cutoffDateIst, nowMs - V1_RETENTION_MS);
     const meta = this.readMeta();
     const freshHistory = meta.history.filter((h) => {
       const parsed = Date.parse(h.at);
@@ -942,6 +1013,546 @@ export class LightningAuthVault extends DurableObject<Env> {
     if (freshHistory.length !== meta.history.length) {
       this.writeMeta({ history: freshHistory });
     }
+  }
+
+  private getV1Cache<T>(key: string): { updatedAt: number; value: T } | null {
+    const row = this.ctx.storage.sql
+      .exec<{ updated_at: number; value_json: string }>("SELECT updated_at, value_json FROM v1_cache WHERE key = ?", key)
+      .toArray()[0];
+    if (!row?.value_json) return null;
+    try {
+      return { updatedAt: row.updated_at, value: JSON.parse(row.value_json) as T };
+    } catch {
+      return null;
+    }
+  }
+
+  private setV1Cache(key: string, value: unknown, ts = Date.now()): void {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO v1_cache (key, updated_at, value_json) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET updated_at = excluded.updated_at, value_json = excluded.value_json",
+      key,
+      ts,
+      JSON.stringify(value),
+    );
+  }
+
+  private recordV1Alert(input: {
+    source?: string;
+    kind?: V1AlertKind;
+    title: string;
+    body: string;
+    url?: string | null;
+    yt_url?: string | null;
+    ig_url?: string | null;
+  }): { id: number; ts: number; at: string; source: string; kind: V1AlertKind; title: string; body: string; url: string | null; yt_url: string | null; ig_url: string | null } {
+    const ts = Date.now();
+    this.pruneHubData(ts);
+    const source = String(input.source || AUTOMATION_ID).trim().slice(0, 64) || AUTOMATION_ID;
+    const kind = normalizeAlertKind(input.kind, `${input.title} ${input.body}`);
+    const title = String(input.title || "Aureon Alert").trim().slice(0, 180);
+    const body = String(input.body || "").trim().slice(0, 1200);
+    const url = safeHttpsOrNull(input.url);
+    const yt_url = safeHttpsOrNull(input.yt_url);
+    const ig_url = safeHttpsOrNull(input.ig_url);
+    this.ctx.storage.sql.exec(
+      "INSERT INTO v1_alerts (ts, source, kind, title, body, url, yt_url, ig_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ts,
+      source,
+      kind,
+      title,
+      body,
+      url,
+      yt_url,
+      ig_url,
+    );
+    const id = this.ctx.storage.sql.exec<{ id: number }>("SELECT last_insert_rowid() AS id").one().id;
+    return { id, ts, at: new Date(ts).toISOString(), source, kind, title, body, url, yt_url, ig_url };
+  }
+
+  private recordV1Report(input: {
+    ts?: number;
+    app_id?: string;
+    status: string;
+    slot_id?: string | null;
+    title?: string | null;
+    summary?: string | null;
+    error?: string | null;
+    ig_url?: string | null;
+    yt_url?: string | null;
+    links?: string[];
+    metrics?: Record<string, number | string | null>;
+  }): void {
+    const ts = input.ts ?? Date.now();
+    const date_ist = v1IstDate(ts);
+    this.pruneHubData(ts);
+    this.ctx.storage.sql.exec(
+      `INSERT INTO v1_reports (ts, date_ist, app_id, status, slot_id, title, summary, error, ig_url, yt_url, links_json, metrics_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ts,
+      date_ist,
+      input.app_id || AUTOMATION_ID,
+      input.status,
+      input.slot_id ?? null,
+      input.title ?? null,
+      input.summary ? input.summary.slice(0, 800) : null,
+      input.error ? input.error.slice(0, 500) : null,
+      safeHttpsOrNull(input.ig_url),
+      safeHttpsOrNull(input.yt_url),
+      JSON.stringify(input.links ?? []),
+      JSON.stringify(input.metrics ?? {}),
+    );
+  }
+
+  private buildV1RunningJob(slot: ActiveSlotState | null): V1RunningJob | null {
+    if (!slot || !this.isSlotInFlight(slot)) return null;
+    const elapsed_seconds = Math.max(0, Math.round((Date.now() - slot.startedAt) / 1000));
+    const progressByPhase: Record<string, number> = {
+      waking: 15,
+      checking_stock: 30,
+      generating: 55,
+      publishing: 82,
+    };
+    const doneQ = slot.queue.filter((q) => q.status === "done").length;
+    const totalQ = slot.queue.length;
+    const progress =
+      slot.phase === "publishing" && totalQ > 0
+        ? Math.min(98, 70 + Math.round((doneQ / totalQ) * 28))
+        : progressByPhase[slot.phase] ?? 25;
+    return {
+      phase: slot.phase,
+      label: slot.label,
+      progress,
+      message: slot.lastMessage,
+      elapsed_seconds,
+    };
+  }
+
+  private async getV1AnalyticsSnapshot(forceSync = false): Promise<{ snapshot: V1AnalyticsSnapshot; synced: boolean; syncError: string | null }> {
+    const cached = this.getV1Cache<V1AnalyticsSnapshot>("analytics_v1");
+    if (!forceSync && cached && Date.now() - cached.updatedAt < ANALYTICS_CACHE_TTL_MS) {
+      return { snapshot: cached.value, synced: false, syncError: cached.value.error };
+    }
+    const token = (this.env.META_ACCESS_TOKEN ?? "").trim();
+    if (!token && cached) {
+      return { snapshot: cached.value, synced: false, syncError: cached.value.error };
+    }
+    const snap = await fetchInstagramV1Analytics({
+      token,
+      graphVersion: (this.env.META_GRAPH_VERSION || "v23.0").trim(),
+      targetUsername: this.targetIgUsername(),
+    });
+    if (!snap.error || !cached) {
+      this.setV1Cache("analytics_v1", snap, snap.fetchedAtMs);
+    }
+    return { snapshot: snap.error && cached ? cached.value : snap, synced: true, syncError: snap.error };
+  }
+
+  private async syncV1StudioSnapshot(): Promise<{ appReady: boolean; synced: boolean; syncError: string | null }> {
+    const health = await checkAppHealth(this.appUrl(), 2_200);
+    if (!health.ok) return { appReady: false, synced: false, syncError: null };
+    const inv = await this.fetchInventory();
+    if (!inv) return { appReady: true, synced: false, syncError: "Studio inventory endpoint unavailable" };
+    const cachedInv = {
+      unpublishedCarousels: inv.unpublishedCarousels.length,
+      unpublishedReels: inv.unpublishedReels.length,
+      unusedAccounts: inv.unusedAccounts,
+      cachedAsins: inv.cachedAsins.length,
+    };
+    this.setV1Cache("studio_snapshot", cachedInv);
+    return { appReady: true, synced: true, syncError: null };
+  }
+
+  async v1IngestAlert(input: {
+    source?: string;
+    kind?: string;
+    title?: string;
+    body?: string;
+    url?: string;
+    yt_url?: string;
+    ig_url?: string;
+    send_push?: boolean;
+  }): Promise<{ ok: boolean; alert: Record<string, string | number | null>; push: { sent: boolean; delivered: number; failed: number; reason?: string } | null }> {
+    const title = String(input.title ?? "").trim();
+    const body = String(input.body ?? "").trim();
+    if (!title && !body) throw new Error("Alert requires title or body");
+    const saved = this.recordV1Alert({
+      source: input.source,
+      kind: normalizeAlertKind(input.kind, `${title} ${body}`),
+      title: title || "Automation Alert",
+      body: body || title,
+      url: input.url ?? input.ig_url ?? input.yt_url ?? null,
+      yt_url: input.yt_url ?? null,
+      ig_url: input.ig_url ?? null,
+    });
+    this.recordHubAlert(
+      saved.kind === "error" ? "error" : saved.kind === "limit" ? "warn" : "info",
+      saved.source,
+      saved.title,
+      saved.body,
+      { url: saved.url, ig_url: saved.ig_url, yt_url: saved.yt_url },
+    );
+    let push: { sent: boolean; delivered: number; failed: number; reason?: string } | null = null;
+    if (input.send_push !== false) {
+      push = await this.dispatchWebPushOnly(saved.title, saved.body, {
+        force: true,
+        path: "/app#alerts",
+        tag: `v1-${saved.source}`,
+      });
+    }
+    return {
+      ok: true,
+      alert: {
+        id: saved.id,
+        ts: saved.ts,
+        at: saved.at,
+        source: saved.source,
+        kind: saved.kind,
+        title: saved.title,
+        body: saved.body,
+        url: saved.url,
+        yt_url: saved.yt_url,
+        ig_url: saved.ig_url,
+      },
+      push,
+    };
+  }
+
+  private async dispatchWebPushOnly(
+    title: string,
+    message: string,
+    options: { force?: boolean; workerBase?: string; path?: string; tag?: string } = {},
+  ): Promise<{ sent: boolean; delivered: number; failed: number; reason?: string }> {
+    const meta = this.readMeta();
+    if (!options.force && Date.now() - meta.lastAlertAt < ALERT_COOLDOWN_MS) {
+      return { sent: false, delivered: 0, failed: 0, reason: "cooldown" };
+    }
+    const subs = this.listPushSubscriptions();
+    if (subs.length === 0) {
+      return {
+        sent: false,
+        delivered: 0,
+        failed: 0,
+        reason: "No phone subscribed yet — open /app → Alerts → Enable Push Alerts.",
+      };
+    }
+    const vapid = await this.getOrCreateVapidKeys();
+    const base = (options.workerBase || DEFAULT_WORKER_BASE).replace(/\/+$/, "");
+    const targetUrl = `${base}${options.path || "/app#restock"}`;
+    let delivered = 0;
+    let failed = 0;
+    let lastErr = "";
+    for (const sub of subs) {
+      const res = await sendWebPush(sub, { title, body: message, url: targetUrl, tag: options.tag || "aureon-alert" }, vapid);
+      if (res.ok) {
+        delivered++;
+      } else {
+        failed++;
+        lastErr = res.error || `HTTP ${res.status}`;
+        if (res.expired) {
+          this.ctx.storage.sql.exec("DELETE FROM push_subscriptions WHERE endpoint = ?", sub.endpoint);
+        }
+      }
+    }
+    if (delivered > 0 && !options.force) this.writeMeta({ lastAlertAt: Date.now() });
+    return { sent: delivered > 0, delivered, failed, ...(delivered === 0 ? { reason: lastErr || "Push delivery failed" } : {}) };
+  }
+
+  async v1GetAlerts(limit = 50, appFilter: string | null = "all"): Promise<{
+    ok: boolean;
+    app: string;
+    retentionDays: number;
+    count: number;
+    alerts: Array<{ id: number; ts: number; at: string; source: string; kind: string; title: string; body: string; url: string | null; yt_url: string | null; ig_url: string | null }>;
+  }> {
+    this.pruneHubData();
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit || 50)));
+    const appNorm = String(appFilter ?? "all").trim() || "all";
+    const rows = appNorm.toLowerCase() === "all"
+      ? this.ctx.storage.sql
+          .exec<{ id: number; ts: number; source: string; kind: string; title: string; body: string; url: string | null; yt_url: string | null; ig_url: string | null }>(
+            "SELECT id, ts, source, kind, title, body, url, yt_url, ig_url FROM v1_alerts ORDER BY ts DESC LIMIT ?",
+            safeLimit,
+          )
+          .toArray()
+      : this.ctx.storage.sql
+          .exec<{ id: number; ts: number; source: string; kind: string; title: string; body: string; url: string | null; yt_url: string | null; ig_url: string | null }>(
+            "SELECT id, ts, source, kind, title, body, url, yt_url, ig_url FROM v1_alerts WHERE source = ? ORDER BY ts DESC LIMIT ?",
+            appNorm,
+            safeLimit,
+          )
+          .toArray();
+    const alerts = rows.map((r) => ({ ...r, at: new Date(r.ts).toISOString() }));
+    return { ok: true, app: appNorm, retentionDays: V1_RETENTION_DAYS, count: alerts.length, alerts };
+  }
+
+  async v1GetReports(days = 7, appFilter: string | null = "all", sync = false): Promise<{
+    ok: boolean;
+    app: string;
+    retentionDays: number;
+    windowDates: string[];
+    appReady: boolean;
+    synced: boolean;
+    syncError: string | null;
+    lastSyncedMs: number;
+    count: number;
+    reports: Array<{
+      id: number;
+      ts: number;
+      at: string;
+      date_ist: string;
+      app_id: string;
+      status: string;
+      slot_id: string | null;
+      title: string | null;
+      summary: string | null;
+      error: string | null;
+      ig_url: string | null;
+      yt_url: string | null;
+      links: string[];
+      metrics: Record<string, number | string | null>;
+    }>;
+  }> {
+    this.pruneHubData();
+    const windowDates = istWindowDates(days);
+    const appNorm = String(appFilter ?? "all").trim() || "all";
+    let appReady = false;
+    let synced = false;
+    let syncError: string | null = null;
+    if (sync) {
+      const s = await this.syncV1StudioSnapshot();
+      appReady = s.appReady;
+      synced = s.synced;
+      syncError = s.syncError;
+    } else {
+      appReady = (await checkAppHealth(this.appUrl(), 1_500)).ok;
+    }
+    const minDate = windowDates[0];
+    const rows = matchesAutomationFilter(appNorm)
+      ? this.ctx.storage.sql
+          .exec<{
+            id: number;
+            ts: number;
+            date_ist: string;
+            app_id: string;
+            status: string;
+            slot_id: string | null;
+            title: string | null;
+            summary: string | null;
+            error: string | null;
+            ig_url: string | null;
+            yt_url: string | null;
+            links_json: string | null;
+            metrics_json: string | null;
+          }>("SELECT * FROM v1_reports WHERE date_ist >= ? ORDER BY ts DESC LIMIT 200", minDate)
+          .toArray()
+      : [];
+    const reports = rows.map((r) => {
+      let links: string[] = [];
+      let metrics: Record<string, number | string | null> = {};
+      try { if (r.links_json) links = JSON.parse(r.links_json) as string[]; } catch {}
+      try { if (r.metrics_json) metrics = JSON.parse(r.metrics_json) as Record<string, number | string | null>; } catch {}
+      return {
+        id: r.id,
+        ts: r.ts,
+        at: new Date(r.ts).toISOString(),
+        date_ist: r.date_ist,
+        app_id: r.app_id,
+        status: r.status,
+        slot_id: r.slot_id,
+        title: r.title,
+        summary: r.summary,
+        error: r.error,
+        ig_url: r.ig_url,
+        yt_url: r.yt_url,
+        links,
+        metrics,
+      };
+    });
+    const lastSyncedMs = this.getV1Cache<unknown>("studio_snapshot")?.updatedAt ?? 0;
+    return {
+      ok: true,
+      app: appNorm,
+      retentionDays: V1_RETENTION_DAYS,
+      windowDates,
+      appReady,
+      synced,
+      syncError,
+      lastSyncedMs,
+      count: reports.length,
+      reports,
+    };
+  }
+
+  async v1GetAnalytics(days = 7, appFilter: string | null = "all", sync = false): Promise<Record<string, unknown>> {
+    const windowDates = istWindowDates(days);
+    const windowSet = new Set(windowDates);
+    const appNorm = String(appFilter ?? "all").trim() || "all";
+    if (!matchesAutomationFilter(appNorm)) {
+      return {
+        ok: true,
+        app: appNorm,
+        retentionDays: V1_RETENTION_DAYS,
+        windowDates,
+        totals: emptyV1Totals(),
+        daily: emptyV1Daily(windowDates),
+        topPosts: [],
+        byAutomation: [],
+      };
+    }
+    const { snapshot, synced, syncError } = await this.getV1AnalyticsSnapshot(sync);
+    const daily = snapshot.daily.filter((d) => windowSet.has(d.date_ist));
+    const topPosts = snapshot.topPosts.filter((p) => windowSet.has(p.date_ist));
+    const totals = days === V1_RETENTION_DAYS
+      ? snapshot.totals
+      : (() => {
+          const t = emptyV1Totals();
+          for (const d of daily) {
+            t.posts += d.posts;
+            t.views += d.views;
+            t.reach += d.reach;
+            t.likes += d.likes;
+            t.shares += d.shares;
+            t.saved += d.saved;
+          }
+          for (const p of topPosts) {
+            t.comments += p.comments;
+            t.totalInteractions += p.totalInteractions;
+          }
+          t.engagementRate = t.reach > 0 ? Math.round((t.totalInteractions / t.reach) * 10000) / 100 : 0;
+          return t;
+        })();
+
+    return {
+      ok: true,
+      app: appNorm,
+      retentionDays: V1_RETENTION_DAYS,
+      windowDates,
+      synced,
+      syncError,
+      lastSyncedMs: snapshot.fetchedAtMs,
+      totals,
+      daily,
+      topPosts,
+      byAutomation: [
+        {
+          id: AUTOMATION_ID,
+          name: `${AUTOMATION_NAME} (@${snapshot.username})`,
+          followers: snapshot.followers,
+          mediaCount: snapshot.mediaCount,
+          totals,
+        },
+      ],
+    };
+  }
+
+  async v1GetStatus(): Promise<Record<string, unknown>> {
+    const meta = this.readMeta();
+    const health = await checkAppHealth(this.appUrl(), 2_000);
+    const studioStatus = health.ok
+      ? { phase: "RUNNING", startupPercentage: 100 }
+      : await this.getStatus().catch(() => ({ phase: "SLEEPING", startupPercentage: 0 }));
+    const studioState = mapStudioState(health.ok, studioStatus.phase);
+    const startupPercentage = health.ok
+      ? 100
+      : typeof studioStatus.startupPercentage === "number"
+        ? Math.max(0, Math.min(99, Math.round(studioStatus.startupPercentage)))
+        : studioState === "STARTING"
+          ? 40
+          : 0;
+    const nextEv = nextAlarmEventUtc();
+    const runningJob = this.buildV1RunningJob(meta.activeSlot);
+    return {
+      ok: true,
+      appReady: health.ok,
+      studioState,
+      startupPhase: studioStatus.phase || studioState,
+      startupPercentage,
+      nextSlotLabel: nextEv.slot.label,
+      jobs: runningJob ? [{ id: AUTOMATION_ID, ...runningJob }] : [],
+    };
+  }
+
+  async v1GetHub(): Promise<Record<string, unknown>> {
+    this.pruneHubData();
+    const meta = this.readMeta();
+    const todayIst = v1IstDate();
+    const [statusData, reportsData, analyticsData, alertsData] = await Promise.all([
+      this.v1GetStatus(),
+      this.v1GetReports(7, "all", false),
+      this.v1GetAnalytics(7, "all", false),
+      this.v1GetAlerts(30, "all"),
+    ]);
+    const nextEv = nextAlarmEventUtc();
+    const cachedInv = this.getV1Cache<{ unpublishedCarousels: number; unpublishedReels: number; unusedAccounts: number }>("studio_snapshot");
+    const stockSummary = meta.activeSlot?.stockSummary ?? cachedInv?.value ?? { unpublishedCarousels: 0, unpublishedReels: 0, unusedAccounts: 0 };
+    const queueReady = Math.min(stockSummary.unpublishedCarousels, Math.floor(stockSummary.unpublishedReels / 3)) + stockSummary.unpublishedReels;
+    const igTodayIst = reportsData.reports
+      .filter((r) => r.date_ist === todayIst)
+      .reduce((sum, r) => sum + (Number(r.metrics?.published ?? 0) || (r.ig_url ? 1 : 0)), 0);
+    const runningJob = this.buildV1RunningJob(meta.activeSlot);
+    const lastSyncedAtMs = Math.max(
+      Number(cachedInv?.updatedAt ?? 0),
+      Number((analyticsData as { lastSyncedMs?: number }).lastSyncedMs ?? 0),
+    );
+    const analyticsTotals = (analyticsData as { totals: ReturnType<typeof emptyV1Totals> }).totals;
+
+    const automation = {
+      id: AUTOMATION_ID,
+      name: `${AUTOMATION_NAME} (@${this.targetIgUsername()})`,
+      enabled: meta.enabled,
+      queueReady,
+      postedToday: igTodayIst,
+      ytTodayIst: 0,
+      igTodayIst,
+      isRunning: Boolean(runningJob),
+      runningJob,
+      pendingJob: meta.pendingAsins.length > 0 ? { kind: "queued_asins", count: meta.pendingAsins.length, asins: meta.pendingAsins } : null,
+      ytLimit: 0,
+      reportsCount7d: reportsData.count,
+      analytics7d: analyticsTotals,
+      lastSyncedAtMs,
+    };
+
+    return {
+      ok: true,
+      retentionDays: V1_RETENTION_DAYS,
+      server: {
+        studioState: statusData.studioState,
+        appReady: statusData.appReady,
+        startupPhase: statusData.startupPhase,
+        startupPercentage: statusData.startupPercentage,
+        nextSlotLabel: nextEv.slot.label,
+        nextSlotWakeMs: Date.parse(nextEv.nextWakeAt),
+      },
+      automations: [automation],
+      totals: {
+        automations: 1,
+        queueReady,
+        postedToday: igTodayIst,
+        ytTodayIst: 0,
+        igTodayIst,
+        reportsCount7d: reportsData.count,
+        analytics7d: analyticsTotals,
+      },
+      alerts: alertsData.alerts,
+    };
+  }
+
+  async v1UpdateSettings(patch: Record<string, unknown>): Promise<{ ok: boolean; settings: Record<string, unknown> }> {
+    const existing = this.getV1Cache<Record<string, unknown>>("automation_settings")?.value ?? {};
+    const next: Record<string, unknown> = { ...existing };
+    for (const key of ["dailyPrepIst", "maxReelsPerSlot", "maxCarouselsPerSlot", "allowPartial"]) {
+      if (patch[key] !== undefined) next[key] = patch[key];
+    }
+    this.setV1Cache("automation_settings", next);
+    if (Array.isArray(patch.pendingAsins)) {
+      const cleaned = extractAsinsFromText(patch.pendingAsins.join(" "));
+      this.writeMeta({ pendingAsins: cleaned });
+    }
+    if (typeof patch.enabled === "boolean") {
+      await this.setScheduleEnabled(patch.enabled);
+    }
+    return { ok: true, settings: next };
   }
 
   private getHubConfig(key: string): string {
@@ -1349,11 +1960,31 @@ export class LightningAuthVault extends DurableObject<Env> {
       path: options.path || "/app#restock",
       priority: options.priority || "default",
     });
+    const v1Kind = normalizeAlertKind(undefined, `${title} ${message}`);
+    const v1Saved = this.recordV1Alert({
+      source: AUTOMATION_ID,
+      kind: v1Kind,
+      title,
+      body: message,
+      url: `${DEFAULT_WORKER_BASE}${options.path || "/app#restock"}`,
+    });
     void this.dispatchWebhook({
       event: "alert",
-      automationId: "aureon-content-studio",
+      automationId: AUTOMATION_ID,
       ...recorded,
     });
+    void forwardAlertToCentralHub(
+      (this.env.CENTRAL_HUB_URL || DEFAULT_CENTRAL_HUB_URL).trim(),
+      (this.env.CENTRAL_HUB_KEY ?? "").trim(),
+      {
+        source: AUTOMATION_ID,
+        kind: v1Saved.kind,
+        title: v1Saved.title,
+        body: v1Saved.body,
+        url: v1Saved.url,
+        send_push: true,
+      },
+    );
 
     const meta = this.readMeta();
     if (!options.force && Date.now() - meta.lastAlertAt < ALERT_COOLDOWN_MS) {
@@ -1503,6 +2134,8 @@ export class LightningAuthVault extends DurableObject<Env> {
   async resetState(): Promise<{ ok: boolean; cleared: string[]; preserved: string[]; alarmArmedAt: string | null }> {
     this.ctx.storage.sql.exec("DELETE FROM hub_alerts");
     this.ctx.storage.sql.exec("DELETE FROM hub_daily_reports");
+    this.ctx.storage.sql.exec("DELETE FROM v1_alerts");
+    this.ctx.storage.sql.exec("DELETE FROM v1_reports");
     this.writeMeta({
       activeSlot: null,
       pendingAccountsText: null,
@@ -1516,7 +2149,7 @@ export class LightningAuthVault extends DurableObject<Env> {
     const m = this.readMeta();
     return {
       ok: true,
-      cleared: ["active_slot", "pending_accounts", "pending_asins", "history", "last_alert_at", "hub_alerts", "hub_daily_reports"],
+      cleared: ["active_slot", "pending_accounts", "pending_asins", "history", "last_alert_at", "hub_alerts", "hub_daily_reports", "v1_alerts", "v1_reports"],
       preserved: ["oauth_session", "vapid_keys", "push_subscriptions", "enabled", "hub_config"],
       alarmArmedAt: m.nextSlotAlarmAt > 0 ? new Date(m.nextSlotAlarmAt).toISOString() : null,
     };
@@ -1769,9 +2402,45 @@ export class LightningAuthVault extends DurableObject<Env> {
       failedDelta: failedItems.length,
       links,
     });
+    const firstIg = links.find((l) => l.includes("instagram.com")) ?? null;
+    const firstErr = failedItems.find((q) => q.error)?.error ?? null;
+    this.recordV1Report({
+      app_id: AUTOMATION_ID,
+      status: finalStatus,
+      slot_id: slot.slotId,
+      title: slot.label,
+      summary: slot.lastMessage,
+      error: firstErr,
+      ig_url: firstIg,
+      links,
+      metrics: { published: doneItems.length, failed: failedItems.length },
+    });
+    if (doneItems.length > 0) {
+      const v1Posted = this.recordV1Alert({
+        source: AUTOMATION_ID,
+        kind: "posted",
+        title: `Aureon posted ${doneItems.length} item(s)`,
+        body: slot.lastMessage,
+        url: firstIg ?? `${DEFAULT_WORKER_BASE}/app`,
+        ig_url: firstIg,
+      });
+      void forwardAlertToCentralHub(
+        (this.env.CENTRAL_HUB_URL || DEFAULT_CENTRAL_HUB_URL).trim(),
+        (this.env.CENTRAL_HUB_KEY ?? "").trim(),
+        {
+          source: AUTOMATION_ID,
+          kind: "posted",
+          title: v1Posted.title,
+          body: v1Posted.body,
+          url: v1Posted.url,
+          ig_url: firstIg,
+          send_push: true,
+        },
+      );
+    }
     void this.dispatchWebhook({
       event: "slot_finished",
-      automationId: "aureon-content-studio",
+      automationId: AUTOMATION_ID,
       slotId: slot.slotId,
       label: slot.label,
       status: finalStatus,
@@ -2513,6 +3182,108 @@ export default {
     if (request.method === "POST" && url.pathname === "/api/schedule/clear-queue") {
       if (!(await authed())) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
       return Response.json(await vaultStub(env).clearQueue());
+    }
+
+    // === UNIFIED /api/v1/* CONTRACT (shared with lavari-wake for single minimal mobile control app) ===
+    if (url.pathname.startsWith("/api/v1/")) {
+      if (request.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: v1CorsHeaders() });
+      }
+      if (!(await isAuthorizedV1Request(request, env))) {
+        return v1Json({ ok: false, error: "Unauthorized" }, 401);
+      }
+      const vault = vaultStub(env);
+
+      try {
+        if (request.method === "GET" && url.pathname === "/api/v1/hub") {
+          return v1Json(await vault.v1GetHub());
+        }
+        if (request.method === "GET" && url.pathname === "/api/v1/status") {
+          return v1Json(await vault.v1GetStatus());
+        }
+        if (request.method === "GET" && url.pathname === "/api/v1/reports") {
+          const days = clampDays(url.searchParams.get("days"));
+          const app = url.searchParams.get("app") || "all";
+          const sync = url.searchParams.get("sync") === "1";
+          return v1Json(await vault.v1GetReports(days, app, sync));
+        }
+        if (request.method === "GET" && url.pathname === "/api/v1/analytics") {
+          const days = clampDays(url.searchParams.get("days"));
+          const app = url.searchParams.get("app") || "all";
+          const sync = url.searchParams.get("sync") === "1";
+          return v1Json(await vault.v1GetAnalytics(days, app, sync));
+        }
+        if (request.method === "GET" && url.pathname === "/api/v1/alerts") {
+          const limit = Number(url.searchParams.get("limit") ?? "50") || 50;
+          const app = url.searchParams.get("app") || "all";
+          return v1Json(await vault.v1GetAlerts(limit, app));
+        }
+        if (request.method === "POST" && url.pathname === "/api/v1/alerts/ingest") {
+          const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+          if (!body) return v1Json({ ok: false, error: "Invalid JSON body" }, 400);
+          return v1Json(await vault.v1IngestAlert({
+            source: typeof body.source === "string" ? body.source : undefined,
+            kind: typeof body.kind === "string" ? body.kind : undefined,
+            title: typeof body.title === "string" ? body.title : undefined,
+            body: typeof body.body === "string" ? body.body : undefined,
+            url: typeof body.url === "string" ? body.url : undefined,
+            yt_url: typeof body.yt_url === "string" ? body.yt_url : undefined,
+            ig_url: typeof body.ig_url === "string" ? body.ig_url : undefined,
+            send_push: body.send_push !== false,
+          }));
+        }
+        if (request.method === "POST" && url.pathname === "/api/v1/server/wake") {
+          const started = await vault.startStudio();
+          return v1Json(started, started.ok ? 200 : 502);
+        }
+        if (request.method === "POST" && url.pathname === "/api/v1/server/reset") {
+          return v1Json(await vault.resetState());
+        }
+        if (request.method === "GET" && url.pathname === "/api/v1/push/vapid-key") {
+          return v1Json({ ok: true, ...(await vault.getVapidPublicKey()) });
+        }
+        if (request.method === "POST" && url.pathname === "/api/v1/push/subscribe") {
+          const raw = await request.json().catch(() => null);
+          if (!raw) return v1Json({ ok: false, error: "Invalid JSON body" }, 400);
+          return v1Json(await vault.savePushSubscription(raw, request.headers.get("user-agent") ?? ""));
+        }
+        if (request.method === "POST" && url.pathname === "/api/v1/push/test") {
+          return v1Json({ ok: true, ...(await vault.sendTestAlert(workerOrigin)) });
+        }
+
+        const autoMatch = /^\/api\/v1\/automations\/([^/]+)\/([^/]+)$/.exec(url.pathname);
+        if (request.method === "POST" && autoMatch) {
+          const autoId = decodeURIComponent(autoMatch[1]);
+          const act = autoMatch[2];
+          if (!matchesAutomationFilter(autoId)) {
+            return v1Json({ ok: false, error: `Unknown automation id "${autoId}". Use "${AUTOMATION_ID}".` }, 404);
+          }
+          const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+          if (act === "toggle") {
+            return v1Json(await vault.setScheduleEnabled(body.enabled !== false));
+          }
+          if (act === "settings") {
+            return v1Json(await vault.v1UpdateSettings(body));
+          }
+          if (act === "post-now" || act === "run-now") {
+            const slotId = typeof body.slotId === "string" && body.slotId ? body.slotId : nextSlotRunUtc().slot.id;
+            return v1Json(await vault.startScheduledSlot(slotId, "manual", { allowPartial: body.allowPartial === true }));
+          }
+          if (act === "queue") {
+            return v1Json(await vault.submitRestock({
+              asinsText: typeof body.asinsText === "string" ? body.asinsText : Array.isArray(body.asins) ? body.asins.join(" ") : "",
+              accountsText: typeof body.accountsText === "string" ? body.accountsText : "",
+              queueOnly: true,
+            }));
+          }
+          if (act === "clear-queue") {
+            return v1Json(await vault.clearQueue());
+          }
+        }
+        return v1Json({ ok: false, error: "Not found" }, 404);
+      } catch (err) {
+        return v1Json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+      }
     }
 
     // === UNIFIED HUB API v1 (single API for your separate mobile app; CORS + Bearer/X-Hub-Key/X-Wake-Pin) ===

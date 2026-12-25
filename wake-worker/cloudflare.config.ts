@@ -26,6 +26,7 @@ const workerConfig = defineWorker({
     LIGHTNING_API_BASE: bindings.text("https://platform.lightning.ai"),
     TARGET_IG_USERNAME: bindings.text("aureonvendor"),
     META_GRAPH_VERSION: bindings.text("v23.0"),
+    CENTRAL_HUB_URL: bindings.text("https://lavari-wake.aureonecom.workers.dev/api/v1/alerts/ingest"),
     LIGHTNING_PROJECT_ID: bindings.secret(),
     LIGHTNING_STUDIO_ID: bindings.secret(),
     WAKE_PIN: bindings.secret(),
@@ -33,6 +34,7 @@ const workerConfig = defineWorker({
     NTFY_TOPIC: bindings.secret(),
     META_ACCESS_TOKEN: bindings.secret(),
     HUB_API_KEY: bindings.secret(),
+    CENTRAL_HUB_KEY: bindings.secret(),
   },
 });
 
