@@ -133,6 +133,7 @@ type ActiveSlotState = {
     unusedAccounts: number;
   };
   cooldownHit?: boolean;
+  wakeRetries?: number;
 };
 
 type SlotHistoryEntry = {
@@ -2594,12 +2595,26 @@ export class LightningAuthVault extends DurableObject<Env> {
     if (slot.phase === "generating") {
       const stateRes = await this.studioApi<{ running?: boolean; jobs?: Array<{ asin?: string; phase?: string; error?: string; note?: string }> }>("/api/state");
       if (!stateRes.ok) {
+        const retries = Number(slot.wakeRetries ?? 0);
+        const transientSleep = stateRes.status === 503 || stateRes.status === 502 || stateRes.status === 0;
+        if (transientSleep && retries < 2) {
+          slot.wakeRetries = retries + 1;
+          slot.phase = "waking";
+          slot.wakeDeadlineAt = now + WAKE_TIMEOUT_MS;
+          slot.lastMessage = `Studio slept or disconnected during generation (attempt ${slot.wakeRetries}/2) — re-waking Lightning & resuming…`;
+          slot.updatedAt = now;
+          this.writeMeta({ activeSlot: slot });
+          await this.startStudio().catch(() => {});
+          await this.ctx.storage.setAlarm(now + 20_000);
+          return;
+        }
         slot.phase = "error";
         slot.lastMessage = `Lost connection while generating ${slot.genAsin}: ${stateRes.error || stateRes.status}`;
         await this.finishSlot(slot, "error");
         await this.sendPhoneAlert("Aureon: Generation error", slot.lastMessage, { priority: "high" });
         return;
       }
+      if (slot.wakeRetries) slot.wakeRetries = 0;
       if (stateRes.data?.running) {
         if (slot.genStartedAt && now - slot.genStartedAt > GENERATE_TIMEOUT_MS) {
           slot.phase = "checking_stock";
