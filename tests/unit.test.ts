@@ -2446,19 +2446,30 @@ describe("src/audio.ts + parallel Instagram publish + agent batch publish", () =
     expect(search.supported).toBe(true);
     expect(search.tracks[0].audioId).toBe("aud_1");
 
-    const pubCar = await ig.publishToInstagram({
-      token: "EAA_tok",
-      igUserId: "1",
-      caption: "Parallel carousel",
-      media: [
-        { url: "https://cdn.example.com/slide-1.mp4", kind: "video" },
-        { url: "https://cdn.example.com/slide-2.jpg", kind: "image" },
-        { url: "https://cdn.example.com/slide-3.jpg", kind: "image" },
-        { url: "https://cdn.example.com/slide-4.jpg", kind: "image" },
-      ],
-    });
-    expect(maxChildren).toBeGreaterThanOrEqual(2);
-    expect(pubCar.mediaId).toBe("pub_parent_child_1,child_2,child_3,child_4");
+    const prevCarConc = process.env.IG_CAROUSEL_CONCURRENCY;
+    const prevCarDelay = process.env.IG_CAROUSEL_DELAY_MS;
+    process.env.IG_CAROUSEL_CONCURRENCY = "4";
+    process.env.IG_CAROUSEL_DELAY_MS = "0";
+    try {
+      const pubCar = await ig.publishToInstagram({
+        token: "EAA_tok",
+        igUserId: "1",
+        caption: "Parallel carousel",
+        media: [
+          { url: "https://cdn.example.com/slide-1.mp4", kind: "video" },
+          { url: "https://cdn.example.com/slide-2.jpg", kind: "image" },
+          { url: "https://cdn.example.com/slide-3.jpg", kind: "image" },
+          { url: "https://cdn.example.com/slide-4.jpg", kind: "image" },
+        ],
+      });
+      expect(maxChildren).toBeGreaterThanOrEqual(2);
+      expect(pubCar.mediaId).toBe("pub_parent_child_1,child_2,child_3,child_4");
+    } finally {
+      if (prevCarConc === undefined) delete process.env.IG_CAROUSEL_CONCURRENCY;
+      else process.env.IG_CAROUSEL_CONCURRENCY = prevCarConc;
+      if (prevCarDelay === undefined) delete process.env.IG_CAROUSEL_DELAY_MS;
+      else process.env.IG_CAROUSEL_DELAY_MS = prevCarDelay;
+    }
 
     await ig.publishToInstagram({
       token: "EAA_tok",

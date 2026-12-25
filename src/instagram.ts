@@ -465,8 +465,17 @@ export async function publishToInstagram(input: {
     await waitReady(token, creation, 300_000);
   } else {
     let completed = 0;
-    onStage(`Uploading ${media.length} carousel items to Instagram in parallel`);
-    const children = await mapWithConcurrency(media, 4, async (item, index) => {
+    const rawConc = Number(process.env.IG_CAROUSEL_CONCURRENCY ?? "1");
+    const childConcurrency = Number.isFinite(rawConc) && rawConc >= 1 ? Math.min(4, Math.floor(rawConc)) : 1;
+    const rawDelay = Number(process.env.IG_CAROUSEL_DELAY_MS ?? (childConcurrency === 1 ? "1500" : "0"));
+    const childDelayMs = Number.isFinite(rawDelay) && rawDelay > 0 ? Math.min(10_000, Math.floor(rawDelay)) : 0;
+    onStage(
+      childConcurrency > 1
+        ? `Uploading ${media.length} carousel items to Instagram in parallel`
+        : `Uploading ${media.length} carousel items to Instagram (paced)`,
+    );
+    const children = await mapWithConcurrency(media, childConcurrency, async (item, index) => {
+      if (childDelayMs > 0 && index > 0) await new Promise((r) => setTimeout(r, childDelayMs));
       const child = await createContainer(token, igUserId, item, { carousel: true });
       await waitReady(token, child, 300_000);
       completed += 1;

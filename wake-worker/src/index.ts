@@ -356,8 +356,9 @@ function buildPacedQueue(inv: StockInventory, nowMs: number, allowPartial = fals
   const reelPick = inv.unpublishedReels.slice(0, SLOT_REELS_TARGET);
   const items: Array<{ runId: string; asin: string; mode: "carousel" | "reel"; files: string[] }> = [];
 
-  for (const c of carPick) items.push({ runId: c.runId, asin: c.asin, mode: "carousel", files: c.files });
+  // Queue Reels first (higher reach, single-container API call) so a Carousel burst/cooldown never blocks Reels.
   for (const r of reelPick) items.push({ runId: r.runId, asin: r.asin, mode: "reel", files: [r.file] });
+  for (const c of carPick) items.push({ runId: c.runId, asin: c.asin, mode: "carousel", files: c.files });
 
   if (!allowPartial && (carPick.length < SLOT_CAROUSELS_TARGET || reelPick.length < SLOT_REELS_TARGET)) {
     return [];
