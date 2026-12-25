@@ -2424,6 +2424,11 @@ export class LightningAuthVault extends DurableObject<Env> {
         url: firstIg ?? `${DEFAULT_WORKER_BASE}/app`,
         ig_url: firstIg,
       });
+      void this.dispatchWebPushOnly(v1Posted.title, v1Posted.body, {
+        force: true,
+        path: "/app#alerts",
+        tag: "aureon-posted",
+      });
       void forwardAlertToCentralHub(
         (this.env.CENTRAL_HUB_URL || DEFAULT_CENTRAL_HUB_URL).trim(),
         (this.env.CENTRAL_HUB_KEY ?? "").trim(),
@@ -2434,6 +2439,31 @@ export class LightningAuthVault extends DurableObject<Env> {
           body: v1Posted.body,
           url: v1Posted.url,
           ig_url: firstIg,
+          send_push: true,
+        },
+      );
+    } else if (finalStatus === "error" && failedItems.length > 0 && !slot.cooldownHit) {
+      const v1Err = this.recordV1Alert({
+        source: AUTOMATION_ID,
+        kind: "error",
+        title: `Aureon: ${slot.label} failed`,
+        body: slot.lastMessage,
+        url: `${DEFAULT_WORKER_BASE}/app#alerts`,
+      });
+      void this.dispatchWebPushOnly(v1Err.title, v1Err.body, {
+        force: true,
+        path: "/app#alerts",
+        tag: "aureon-error",
+      });
+      void forwardAlertToCentralHub(
+        (this.env.CENTRAL_HUB_URL || DEFAULT_CENTRAL_HUB_URL).trim(),
+        (this.env.CENTRAL_HUB_KEY ?? "").trim(),
+        {
+          source: AUTOMATION_ID,
+          kind: "error",
+          title: v1Err.title,
+          body: v1Err.body,
+          url: v1Err.url,
           send_push: true,
         },
       );
@@ -2495,6 +2525,7 @@ export class LightningAuthVault extends DurableObject<Env> {
         slot.phase = "error";
         slot.lastMessage = "Could not reach Studio APIs (check APP_ACCESS_PIN secret on wake-worker).";
         await this.finishSlot(slot, "error");
+        await this.sendPhoneAlert("Aureon: Studio API error", slot.lastMessage, { priority: "high" });
         return;
       }
       slot.stockSummary = {
@@ -2566,6 +2597,7 @@ export class LightningAuthVault extends DurableObject<Env> {
         slot.phase = "error";
         slot.lastMessage = `Lost connection while generating ${slot.genAsin}: ${stateRes.error || stateRes.status}`;
         await this.finishSlot(slot, "error");
+        await this.sendPhoneAlert("Aureon: Generation error", slot.lastMessage, { priority: "high" });
         return;
       }
       if (stateRes.data?.running) {
