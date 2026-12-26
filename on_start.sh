@@ -79,7 +79,11 @@ if [ -x "$RADAR_UVICORN" ]; then
       fi
       export RADAR_RATE_CARD_PATH="${RADAR_RATE_CARD_PATH:-$RADAR_DIR/config/rate_card.yaml}"
       export RADAR_SETTINGS_PATH="${RADAR_SETTINGS_PATH:-$RADAR_DIR/config/settings.default.yaml}"
+      export RADAR_STORAGE="${RADAR_STORAGE:-sqlite}"
+      export RADAR_SQLITE_PATH="${RADAR_SQLITE_PATH:-$RADAR_DIR/data/radar.db}"
       export RADAR_SEED_DEMO="${RADAR_SEED_DEMO:-0}"
+      mkdir -p "$RADAR_DIR/data/media" "$RADAR_DIR/sessions"
+      chmod 700 "$RADAR_DIR/data" "$RADAR_DIR/sessions" 2>/dev/null || true
       nohup "$RADAR_UVICORN" radar.api:app --host 127.0.0.1 --port "$RADAR_API_PORT" > "$SCRIPT_DIR/.radar-api.log" 2>&1 < /dev/null &
       echo "$!" > "$SCRIPT_DIR/.radar-api.pid"
       echo "Started Product Radar API (PID $!) on 127.0.0.1:${RADAR_API_PORT}. Log: $SCRIPT_DIR/.radar-api.log"

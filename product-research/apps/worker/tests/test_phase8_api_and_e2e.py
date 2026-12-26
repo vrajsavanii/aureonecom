@@ -336,10 +336,12 @@ def test_api_default_empty_vs_explicit_seed_demo(monkeypatch: pytest.MonkeyPatch
     rc = _write_minimal_rate_card(tmp_path)
 
     monkeypatch.delenv("RADAR_SEED_DEMO", raising=False)
+    monkeypatch.setenv("RADAR_SQLITE_PATH", str(tmp_path / "empty.db"))
     with TestClient(create_app(settings=_make_settings(), rate_card_path=rc)) as client:
         assert client.get("/api/product-research/opportunities").json()["total"] == 0
 
     monkeypatch.setenv("RADAR_SEED_DEMO", "1")
+    monkeypatch.setenv("RADAR_SQLITE_PATH", str(tmp_path / "demo.db"))
     with TestClient(create_app(settings=_make_settings(), rate_card_path=rc)) as client:
         opps = client.get("/api/product-research/opportunities").json()
         assert opps["demo_mode"] is True

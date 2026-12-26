@@ -1429,15 +1429,26 @@ def create_app(
     """Create the FastAPI app serving /api/product-research/*."""
     resolved_settings = settings or load_settings()
     pool: AsyncPgPool | None = None
+    sqlite_db: Any = None
     active_state: RadarStateProtocol
 
+    storage_mode = os.getenv("RADAR_STORAGE", "").strip().lower()
     if state is not None:
         active_state = state
-    elif resolved_settings.database_url:
+    elif resolved_settings.database_url and storage_mode != "sqlite":
         pool = AsyncPgPool(resolved_settings.database_url)
         active_state = PostgresRadarState(pool, settings=resolved_settings)
-    else:
+    elif storage_mode == "memory":
         active_state = InMemoryRadarState(
+            settings=resolved_settings,
+            seed_demo=(os.getenv("RADAR_SEED_DEMO") == "1"),
+        )
+    else:
+        from radar.sqlite_store import SqliteRadarDatabase, SqliteRadarState
+
+        sqlite_db = SqliteRadarDatabase()
+        active_state = SqliteRadarState(
+            sqlite_db,
             settings=resolved_settings,
             seed_demo=(os.getenv("RADAR_SEED_DEMO") == "1"),
         )
@@ -1456,6 +1467,8 @@ def create_app(
         finally:
             if pool is not None:
                 await pool.close()
+            if sqlite_db is not None:
+                sqlite_db.close()
 
     app = FastAPI(
         title="AUREON Product Radar API",
